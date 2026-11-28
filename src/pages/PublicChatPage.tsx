@@ -534,6 +534,56 @@ export function getExploreRoomsForSlug(activeSlug: string): Room[] {
   return ROOMS_CONFIG.filter((r) => r.slug !== activeSlug);
 }
 
+export function measureStickyHeaderHeight(
+  doc?: Pick<Document, 'querySelector'> | null
+): number {
+  const headerEl = doc?.querySelector('header.sticky, header') as
+    | { getBoundingClientRect?: () => { height?: number } }
+    | null
+    | undefined;
+  const measured = headerEl?.getBoundingClientRect?.().height;
+  if (typeof measured === 'number' && Number.isFinite(measured) && measured > 0) {
+    return measured;
+  }
+  return 64;
+}
+
+export function computeJoinRoomScrollTop(params: {
+  containerTop: number;
+  currentScrollY: number;
+  stickyHeaderHeight: number;
+  extraGap?: number;
+}): number {
+  const extraGap = params.extraGap ?? 12;
+  const documentContainerTop = params.currentScrollY + params.containerTop;
+  return Math.max(0, Math.round(documentContainerTop - params.stickyHeaderHeight - extraGap));
+}
+
+export function scrollMessageListToBottom(
+  container:
+    | (Pick<HTMLElement, 'scrollHeight' | 'clientHeight' | 'scrollTop'> & {
+        scrollTo?: (options: ScrollToOptions) => void;
+      })
+    | null,
+  smooth = true
+): boolean {
+  if (!container) return false;
+  const targetTop = Math.max(0, container.scrollHeight - container.clientHeight);
+  if (typeof container.scrollTo === 'function') {
+    try {
+      container.scrollTo({
+        top: targetTop,
+        behavior: smooth ? 'smooth' : 'auto',
+      });
+      return true;
+    } catch {
+      // Fallback to direct scrollTop assignment when scrollTo options are unsupported
+    }
+  }
+  container.scrollTop = container.scrollHeight;
+  return true;
+}
+
 /**
  * Pure room-scoped message state reconciler ensuring delayed fetches or previous-room
  * messages never leak across room boundaries and duplicate IDs/nonces are deduplicated.
@@ -649,7 +699,7 @@ export function resolvePresenceRosterUpdate(params: {
 }
 
 export const PublicChatPage: React.FC = () => {
-  const { params, navigate } = useRouter();
+  const { params, navigate, navigationType, navigationSeq } = useRouter();
   const { language, t } = useLanguage();
   const { user, hasActiveSession, isLoading, is18Verified, ageDeclarationAccepted } = useAuth();
   const { openChat, openWindows, minimizeChat, closeChat } = usePrivateChat();
@@ -924,6 +974,8 @@ export const PublicChatPage: React.FC = () => {
   const [reportTargetUser, setReportTargetUser] = useState<{ targetId: string; nickname: string; snippet?: string } | null>(null);
   const [notificationMsg, setNotificationMsg] = useState<string | null>(null);
 
+  const chatroomContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastAutoScrolledJoinKeyRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -951,8 +1003,84 @@ export const PublicChatPage: React.FC = () => {
   });
 
   const scrollToBottom = useCallback((smooth = true) => {
-    messagesEndRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
+    scrollMessageListToBottom(messagesContainerRef.current, smooth);
   }, []);
+
+  // Align the active chatroom cleanly below the sticky navbar once per explicit Join Room / room-switch push navigation
+  useEffect(() => {
+    if (!canAccessRoom || navigationType !== 'push' || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+
+    const joinKey = `${navigationSeq}:${activeRoom.id}`;
+    if (lastAutoScrolledJoinKeyRef.current === joinKey) {
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let attempts = 0;
+
+    const cancelOnManualScroll = () => {
+      cancelled = true;
+      lastAutoScrolledJoinKeyRef.current = joinKey;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+
+    const handleKeyScroll = (e: KeyboardEvent) => {
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
+        cancelOnManualScroll();
+      }
+    };
+
+    window.addEventListener('wheel', cancelOnManualScroll, { passive: true, once: true });
+    window.addEventListener('touchmove', cancelOnManualScroll, { passive: true, once: true });
+    window.addEventListener('keydown', handleKeyScroll, { passive: true });
+
+    const attemptScrollToChatroom = () => {
+      if (cancelled) return;
+      const container = chatroomContainerRef.current;
+      const rect = container?.getBoundingClientRect();
+
+      if (!container || !rect || rect.height <= 0) {
+        if (attempts < 6) {
+          attempts += 1;
+          rafId = requestAnimationFrame(attemptScrollToChatroom);
+        }
+        return;
+      }
+
+      lastAutoScrolledJoinKeyRef.current = joinKey;
+      const stickyHeaderHeight = measureStickyHeaderHeight(document);
+      const currentScrollY = window.scrollY ?? window.pageYOffset ?? 0;
+      const targetScrollY = computeJoinRoomScrollTop({
+        containerTop: rect.top,
+        currentScrollY,
+        stickyHeaderHeight,
+        extraGap: 12,
+      });
+
+      if (Math.abs(targetScrollY - currentScrollY) > 2) {
+        const prefersReducedMotion =
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        window.scrollTo({
+          top: targetScrollY,
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      }
+    };
+
+    rafId = requestAnimationFrame(attemptScrollToChatroom);
+
+    return () => {
+      cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener('wheel', cancelOnManualScroll);
+      window.removeEventListener('touchmove', cancelOnManualScroll);
+      window.removeEventListener('keydown', handleKeyScroll);
+    };
+  }, [canAccessRoom, navigationType, navigationSeq, activeRoom.id]);
 
   // Monitor user scroll position to avoid forcing auto-scroll when user is reviewing history
   const handleScrollMessages = () => {
@@ -1575,6 +1703,7 @@ export const PublicChatPage: React.FC = () => {
       <div className="w-full max-w-7xl mx-auto px-2 sm:px-4 lg:px-6 grid grid-cols-1 grid-rows-[minmax(0,1fr)] h-[clamp(520px,calc(100svh-11.125rem),780px)] md:h-[clamp(600px,calc(100svh-13.625rem),980px)] overflow-hidden">
         {/* Central Chatroom Container */}
         <div
+          ref={chatroomContainerRef}
           data-testid="central-chatroom-container"
           className="h-full w-full flex flex-col overflow-hidden border border-slate-800 rounded-2xl bg-[#090d18] relative shadow-2xl min-w-0 min-h-0 ring-1 ring-slate-800/50"
         >
@@ -2722,8 +2851,11 @@ export const PublicChatPage: React.FC = () => {
     </div>
     </div>
 
-      {/* Ad 5 — Bottom Horizontal Ad (Below chatroom border, equal 16px vertical spacing) */}
-      <div className="w-full max-w-7xl mx-auto px-0 sm:px-4 lg:px-6 shrink-0 flex justify-center">
+      {/* Ad 5 — Bottom Horizontal Ad (Positioned clearly below the complete chatroom border) */}
+      <div
+        data-testid="public-chatroom-bottom-wrapper"
+        className="w-full max-w-7xl mx-auto px-2 sm:px-4 lg:px-6 mt-2 sm:mt-3 mb-1 shrink-0 flex justify-center"
+      >
         <AdPlacementBox
           slotId="public-chatroom-bottom"
           position="bottom"

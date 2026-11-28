@@ -306,9 +306,10 @@ async function runTests() {
           html.includes('data-testid="exoclick-video-slider-container"') &&
           html.includes('data-exoclick-zone="6102494"') &&
           html.includes('data-exoclick-class="eas6a97888e31"') &&
-          html.includes('data-testid="exoclick-sticky-banner-container"') &&
-          html.includes('data-exoclick-zone="6110028"'),
-        `Consented ${route} mounts ExoClick Video Slider (6102494) and Sticky Banner (6110028)`
+          !html.includes('exoclick-sticky-banner-container') &&
+          !html.includes('6110028') &&
+          !coordinatorSource.includes('ExoClickStickyBanner'),
+        `Consented ${route} mounts ExoClick Video Slider (6102494) and excludes removed Sticky Banner (6110028)`
       );
     });
   }
@@ -361,9 +362,13 @@ async function runTests() {
     sliderSource.includes('88px+env(safe-area-inset-bottom,0px)') &&
       sliderSource.includes('w-[min(288px,calc(100vw-16px))] sm:w-[300px] lg:w-[320px]') &&
       !sliderSource.includes('min-h-[160px] h-[180px]') &&
+      !sliderSource.includes('h-0 overflow-hidden opacity-0') &&
+      sliderSource.includes('min-h-[1px] overflow-visible') &&
+      sliderSource.includes('detectVideoSliderCreative') &&
       sliderSource.includes('hasFilledCreative') &&
       sliderSource.includes('isVisuallyCollapsed') &&
       sliderSource.includes('serveExoClickZones') &&
+      sliderSource.includes('inFlightServeInsRef') &&
       sliderSource.includes('orientationchange') &&
       sliderSource.includes('visualViewport') &&
       sliderSource.includes('hasLiveCall') &&
@@ -371,9 +376,8 @@ async function runTests() {
       sliderSource.includes('handleDismiss') &&
       sliderSource.includes('vx_video_slider_dismissed') &&
       sliderSource.includes('toggleMinimize') &&
-      sliderSource.includes('initializedZoneRef') &&
       indexCssSource.includes('[data-testid="exoclick-video-slider-host"] [id*="-msg-video-slider-content"]'),
-    'ExoClick Video Slider (6102494 / eas6a97888e31) adapts across 320px-1920px, collapses when unfilled, and maintains call/chat/keyboard isolation'
+    'ExoClick Video Slider (6102494 / eas6a97888e31) keeps non-collapsed provider viewability, handles dynamic creatives & StrictMode safely, and maintains call/chat/keyboard isolation'
   );
 
   assert(
@@ -381,10 +385,9 @@ async function runTests() {
       stickySource.includes('handleDismiss') &&
       stickySource.includes('winW < 1024 || winH < 580') &&
       stickySource.includes('hasLiveCall') &&
-      indexCssSource.includes('[data-testid="exoclick-sticky-banner-container"] [id*="msg-sticky-container"]') &&
-      indexCssSource.includes('z-index: 38 !important') &&
-      indexCssSource.includes('@media (max-width: 1023px), (max-height: 579px)'),
-    'ExoClick Sticky Banner (6110028) is safe-area anchored, dismissible, capped below modals/calls, and suppressed on compact/mobile viewports'
+      !coordinatorSource.includes('ExoClickStickyBanner') &&
+      !coordinatorSource.includes('sticky'),
+    'ExoClickStickyBanner module remains unmounted from CentralizedAdCoordinator without empty fixed overlay'
   );
 
   // Verify CallContext, VoiceWebcamPage, SecureMediaRenderer, ComposerAttachmentPreview contain zero ad injections
@@ -398,10 +401,10 @@ async function runTests() {
   }
   const callContextSrc = fs.readFileSync(path.resolve('src/context/CallContext.tsx'), 'utf-8');
   assert(
-    callContextSrc.includes('data-vx-call-active') &&
-      callContextSrc.includes('z-[80]') &&
-      !callContextSrc.includes('vast.php'),
-    'CallContext elevates live WebRTC call modal above ads and broadcasts data-vx-call-active'
+    callContextSrc.includes('z-[80]') &&
+      !callContextSrc.includes('vast.php') &&
+      sliderSource.includes('useOptionalCall'),
+    'CallContext elevates live WebRTC call modal above ads (z-[80]) and exposes call state via CallProvider to ExoClickVideoSlider'
   );
 
   // -------------------------------------------------------------------------

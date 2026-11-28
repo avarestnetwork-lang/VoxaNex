@@ -3,7 +3,6 @@ import { useRouter } from '../../context/RouterContext';
 import { useOptionalConsent } from '../../context/ConsentContext';
 import { isEligibleRouteForGlobalAds } from '../../config/adsConfig';
 import { ExoClickVideoSlider } from './ExoClickVideoSlider';
-import { ExoClickStickyBanner } from './ExoClickStickyBanner';
 
 export const CentralizedAdCoordinator: React.FC = () => {
   const { currentRoute } = useRouter();
@@ -28,11 +27,6 @@ export const CentralizedAdCoordinator: React.FC = () => {
       {/* RIGHT SIDE: ExoClick Video Slider (Zone 6102494 / eas6a97888e31) */}
       <div className="pointer-events-auto">
         <ExoClickVideoSlider />
-      </div>
-
-      {/* LEFT SIDE: ExoClick Sticky Banner (Zone 6110028 / eas6a97888e17) */}
-      <div className="pointer-events-auto">
-        <ExoClickStickyBanner />
       </div>
     </div>
   );

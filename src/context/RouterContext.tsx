@@ -40,9 +40,13 @@ export type AppRoute =
   | '/dating'
   | '/shop';
 
+export type NavigationType = 'initial' | 'push' | 'pop';
+
 interface RouterContextType {
   currentRoute: AppRoute;
   params: Record<string, string>;
+  navigationType: NavigationType;
+  navigationSeq: number;
   navigate: (route: AppRoute | string, routeParams?: Record<string, string>) => void;
   goBack: () => void;
 }
@@ -151,9 +155,20 @@ function parsePath(pathname: string): { route: AppRoute; params: Record<string, 
 }
 
 export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [routeState, setRouteState] = useState<{ route: AppRoute; params: Record<string, string> }>(() => {
+  const [routeState, setRouteState] = useState<{
+    route: AppRoute;
+    params: Record<string, string>;
+    navigationType: NavigationType;
+    navigationSeq: number;
+  }>(() => {
     const initial = typeof window !== 'undefined' ? window.location.pathname : '/';
-    return parsePath(initial);
+    const parsed = parsePath(initial);
+    return {
+      route: parsed.route,
+      params: parsed.params,
+      navigationType: 'initial',
+      navigationSeq: 0,
+    };
   });
 
   const navigate = useCallback((to: AppRoute | string, newParams: Record<string, string> = {}) => {
@@ -162,15 +177,18 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cleanPath = `/chat/${newParams.roomId}`;
     }
 
+    const parsed = parsePath(cleanPath);
     if (typeof window !== 'undefined') {
       window.history.pushState(newParams, '', cleanPath);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      const isRoomDestination = parsed.route === '/chat' || parsed.route === '/chat/bangla';
+      window.scrollTo({ top: 0, behavior: isRoomDestination ? 'auto' : 'smooth' });
     }
-    const parsed = parsePath(cleanPath);
-    setRouteState({
+    setRouteState((prev) => ({
       route: parsed.route,
       params: { ...parsed.params, ...newParams },
-    });
+      navigationType: 'push',
+      navigationSeq: prev.navigationSeq + 1,
+    }));
   }, []);
 
   const goBack = useCallback(() => {
@@ -193,10 +211,12 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           }
         }
       }
-      setRouteState({
+      setRouteState((prev) => ({
         route: parsed.route,
         params: { ...parsed.params, ...historyParams },
-      });
+        navigationType: 'pop',
+        navigationSeq: prev.navigationSeq,
+      }));
     };
 
     window.addEventListener('popstate', handlePopState);
@@ -208,6 +228,8 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       value={{
         currentRoute: routeState.route,
         params: routeState.params,
+        navigationType: routeState.navigationType,
+        navigationSeq: routeState.navigationSeq,
         navigate,
         goBack,
       }}

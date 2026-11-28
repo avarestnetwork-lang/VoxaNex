@@ -11,38 +11,101 @@ interface ExoClickVideoSliderProps {
   className?: string;
 }
 
-function detectVideoSliderCreative(hostEl: HTMLElement | null): boolean {
+function isNodeHiddenForCreative(el: Element | null): boolean {
+  if (!el) return true;
+  const htmlEl = el as HTMLElement;
+  const style = htmlEl.style;
+  if (
+    style &&
+    (style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.opacity === '0')
+  ) {
+    return true;
+  }
+  if ((htmlEl as any).hidden === true || el.getAttribute?.('aria-hidden') === 'true') {
+    return true;
+  }
+  return false;
+}
+
+export function detectVideoSliderCreative(hostEl: HTMLElement | null): boolean {
   if (!hostEl) return false;
 
-  const video = hostEl.querySelector('video') as HTMLVideoElement | null;
-  if (video) {
-    const src = video.getAttribute('src') || video.src || '';
-    const hasSource = Boolean(video.querySelector('source[src]'));
-    if ((src && src !== 'about:blank') || hasSource) {
+  const insEl = hostEl.querySelector?.('ins[data-zoneid]');
+  if (insEl?.getAttribute?.('data-ad-status') === 'filled') {
+    return true;
+  }
+
+  const videos = Array.from(hostEl.querySelectorAll?.('video') || []) as HTMLVideoElement[];
+  for (const video of videos) {
+    if (isNodeHiddenForCreative(video)) continue;
+    const src = video.getAttribute?.('src') || video.src || (video as any).currentSrc || '';
+    const hasSource = Boolean(video.querySelector?.('source[src]'));
+    const hasMediaStream = Boolean((video as any).srcObject);
+    const hasVideoFrames = (video.videoWidth || 0) > 0 || (typeof video.readyState === 'number' && video.readyState >= 1);
+    if ((src && src !== 'about:blank') || hasSource || hasMediaStream || hasVideoFrames) {
       return true;
     }
   }
 
-  const iframe = hostEl.querySelector('iframe') as HTMLIFrameElement | null;
-  if (iframe) {
-    const src = iframe.getAttribute('src') || iframe.src || '';
-    const srcdoc = iframe.getAttribute('srcdoc') || (iframe as any).srcdoc || '';
+  const iframes = Array.from(hostEl.querySelectorAll?.('iframe') || []) as HTMLIFrameElement[];
+  for (const iframe of iframes) {
+    if (isNodeHiddenForCreative(iframe)) continue;
+    if (iframe.getAttribute?.('data-ad-error') === 'true') continue;
+    const src = iframe.getAttribute?.('src') || iframe.src || '';
+    const srcdoc = iframe.getAttribute?.('srcdoc') || (iframe as any).srcdoc || '';
     if ((src && src !== 'about:blank') || (srcdoc && srcdoc.trim() !== '')) {
       return true;
     }
   }
 
-  const img = hostEl.querySelector('img') as HTMLImageElement | null;
-  if (img) {
-    const src = img.getAttribute('src') || img.src || '';
-    if (src && src !== 'about:blank' && !src.includes('close-icon')) {
+  const imgs = Array.from(hostEl.querySelectorAll?.('img') || []) as HTMLImageElement[];
+  for (const img of imgs) {
+    if (isNodeHiddenForCreative(img)) continue;
+    const src = img.getAttribute?.('src') || img.src || '';
+    if (!src || src === 'about:blank' || src.includes('close-icon')) continue;
+    const natW = img.naturalWidth || 0;
+    const natH = img.naturalHeight || 0;
+    const renW = img.offsetWidth || img.clientWidth || 0;
+    const renH = img.offsetHeight || img.clientHeight || 0;
+    // Skip 1x1 / 2x2 tracking pixels when dimensions are explicitly known
+    if ((natW > 0 && natH > 0 && natW <= 2 && natH <= 2) || (renW > 0 && renH > 0 && renW <= 2 && renH <= 2)) {
+      continue;
+    }
+    return true;
+  }
+
+  const extraMedia = Array.from(
+    hostEl.querySelectorAll?.('canvas, object, embed') || []
+  ) as HTMLElement[];
+  for (const media of extraMedia) {
+    if (isNodeHiddenForCreative(media)) continue;
+    const w = media.offsetWidth || media.clientWidth || 0;
+    const h = media.offsetHeight || media.clientHeight || 0;
+    if (w > 20 && h > 20) {
       return true;
     }
   }
 
-  return Boolean(
-    hostEl.querySelector('[id*="-msg-video-slider-content"] video, .msg-video-slider-container-wrapper video')
-  );
+  const sliderWrappers = Array.from(
+    hostEl.querySelectorAll?.(
+      '[id*="-msg-video-slider-content"], [id*="msg-video-slider"], .msg-video-slider-container-wrapper'
+    ) || []
+  ) as HTMLElement[];
+  for (const wrapper of sliderWrappers) {
+    if (isNodeHiddenForCreative(wrapper)) continue;
+    if (wrapper.querySelector?.('video, iframe, canvas')) {
+      return true;
+    }
+    const w = wrapper.offsetWidth || wrapper.clientWidth || 0;
+    const h = wrapper.offsetHeight || wrapper.clientHeight || 0;
+    if (w > 20 && h > 20) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ className = '' }) => {
@@ -70,6 +133,7 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
   const containerRef = useRef<HTMLDivElement | null>(null);
   const isMountedRef = useRef(true);
   const initializedZoneRef = useRef<string | null>(null);
+  const inFlightServeInsRef = useRef<HTMLElement | null>(null);
 
   const browserPathname = typeof window !== 'undefined' ? window.location?.pathname || '' : '';
   const isRouteEligible =
@@ -141,19 +205,22 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
     };
   }, []);
 
-  // Measure creative dimensions inside host and adapt height without distortion, clipping, or overflow
+  // Measure creative dimensions inside host and adapt height without distortion, clipping, or observer loops
   useEffect(() => {
     const host = containerRef.current;
     if (!host || isDismissed || !isEligible) return;
+
+    let rafId: number | null = null;
 
     const syncCreativeStateAndSizing = () => {
       const hostEl = containerRef.current;
       if (!hostEl || !isMountedRef.current) return;
 
       const filled = detectVideoSliderCreative(hostEl);
-      setHasFilledCreative(filled);
+      setHasFilledCreative((prev) => (prev === filled ? prev : filled));
 
       if (!filled) {
+        setSliderAspectStyle((prev) => (prev.height === undefined ? prev : {}));
         return;
       }
 
@@ -172,8 +239,8 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
         intrinsicW = img.naturalWidth;
         intrinsicH = img.naturalHeight;
       } else if (iframe) {
-        const styleW = parseInt(iframe.style?.maxWidth || '', 10);
-        const styleH = parseInt(iframe.style?.maxHeight || '', 10);
+        const styleW = parseInt(iframe.style?.maxWidth || '', 10) || parseInt(iframe.getAttribute('width') || '', 10) || 0;
+        const styleH = parseInt(iframe.style?.maxHeight || '', 10) || parseInt(iframe.getAttribute('height') || '', 10) || 0;
         if (styleW > 0 && styleH > 0) {
           intrinsicW = styleW;
           intrinsicH = styleH;
@@ -183,7 +250,20 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
       if (intrinsicW > 0 && intrinsicH > 0) {
         const maxAllowedH = typeof window !== 'undefined' && window.innerWidth >= 1024 ? 260 : 200;
         const scaledH = Math.max(48, Math.min(maxAllowedH, Math.round((hostWidth * intrinsicH) / intrinsicW)));
-        setSliderAspectStyle({ height: `${scaledH}px` });
+        const nextHeight = `${scaledH}px`;
+        setSliderAspectStyle((prev) => (prev.height === nextHeight ? prev : { height: nextHeight }));
+      }
+    };
+
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          syncCreativeStateAndSizing();
+        });
+      } else {
+        syncCreativeStateAndSizing();
       }
     };
 
@@ -191,23 +271,42 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
 
     const mutObserver =
       typeof MutationObserver !== 'undefined'
-        ? new MutationObserver(syncCreativeStateAndSizing)
+        ? new MutationObserver((records) => {
+            // Ignore attribute mutations on the React-managed host element itself (e.g. style/class updates)
+            if (records.every((r) => r.type === 'attributes' && r.target === host)) {
+              return;
+            }
+            scheduleSync();
+          })
         : null;
-    mutObserver?.observe(host, { childList: true, subtree: true, attributes: true });
+    mutObserver?.observe(host, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src', 'srcdoc', 'style', 'class', 'hidden', 'data-processed', 'data-ad-status', 'aria-hidden'],
+    });
 
     const resizeObserver =
       typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(syncCreativeStateAndSizing)
+        ? new ResizeObserver(() => scheduleSync())
         : null;
     resizeObserver?.observe(host);
 
-    const handleLoadedMetadata = () => syncCreativeStateAndSizing();
-    host.addEventListener('loadedmetadata', handleLoadedMetadata, true);
+    const handleMediaEvent = () => scheduleSync();
+    host.addEventListener('loadedmetadata', handleMediaEvent, true);
+    host.addEventListener('loadeddata', handleMediaEvent, true);
+    host.addEventListener('load', handleMediaEvent, true);
 
     return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       mutObserver?.disconnect();
       resizeObserver?.disconnect();
-      host.removeEventListener('loadedmetadata', handleLoadedMetadata, true);
+      host.removeEventListener('loadedmetadata', handleMediaEvent, true);
+      host.removeEventListener('loadeddata', handleMediaEvent, true);
+      host.removeEventListener('load', handleMediaEvent, true);
     };
   }, [isDismissed, isEligible]);
 
@@ -236,7 +335,9 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
         }
       });
     }
+    inFlightServeInsRef.current = null;
     setHasFilledCreative(false);
+    setSliderAspectStyle({});
     setIsDismissed(true);
     try {
       if (typeof window !== 'undefined' && window.sessionStorage) {
@@ -249,12 +350,15 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
 
   // Initialize ExoClick Video Slider (Zone 6102494 / eas6a97888e31) once when eligible & accepted
   useEffect(() => {
+    let effectActive = true;
     isMountedRef.current = true;
     const host = containerRef.current;
 
     if (isDismissed || !isEligible) {
       initializedZoneRef.current = null;
+      inFlightServeInsRef.current = null;
       setHasFilledCreative(false);
+      setSliderAspectStyle({});
       if (host) {
         host.querySelectorAll('video').forEach((v) => {
           try {
@@ -274,26 +378,47 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
 
     const zoneId = EXOCLICK_CONFIG.videoSliderZoneId; // 6102494
     const elementClass = EXOCLICK_CONFIG.videoSliderElementClass; // eas6a97888e31
+    let insElement = host.querySelector?.(
+      `ins.${elementClass}[data-zoneid="${zoneId}"]`
+    ) as HTMLElement | null;
 
-    if (
-      initializedZoneRef.current !== zoneId ||
-      !host.querySelector(`ins.${elementClass}[data-zoneid="${zoneId}"]`)
-    ) {
+    if (initializedZoneRef.current !== zoneId || !insElement) {
       const domId = `exoclick-slider-${zoneId}`;
       host.innerHTML = `<ins class="${elementClass}" data-zoneid="${zoneId}" id="${domId}"></ins>`;
       initializedZoneRef.current = zoneId;
-      const insElement = host.querySelector?.(
+      insElement = host.querySelector?.(
         `ins.${elementClass}[data-zoneid="${zoneId}"]`
       ) as HTMLElement | null;
+    }
+
+    const alreadyProcessed =
+      insElement?.getAttribute?.('data-processed') === 'true' ||
+      insElement?.getAttribute?.('data-processed') === 'domain-restricted';
+
+    if (insElement && !alreadyProcessed && inFlightServeInsRef.current !== insElement) {
+      const targetIns = insElement;
+      inFlightServeInsRef.current = targetIns;
 
       void serveExoClickZones({
-        element: insElement,
-        isStillValid: () => isMountedRef.current && !isDismissed && isEligible,
+        element: targetIns,
+        isStillValid: () =>
+          effectActive &&
+          isMountedRef.current &&
+          !isDismissed &&
+          isEligible &&
+          targetIns.isConnected !== false,
         onScriptError: () => {
-          if (isMountedRef.current) {
+          if (inFlightServeInsRef.current === targetIns) {
+            inFlightServeInsRef.current = null;
+          }
+          if (effectActive && isMountedRef.current) {
             setHasFilledCreative(false);
           }
         },
+      }).then(() => {
+        if (inFlightServeInsRef.current === targetIns) {
+          inFlightServeInsRef.current = null;
+        }
       });
     }
 
@@ -306,7 +431,9 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
     host.addEventListener('click', handleNativeClose);
 
     return () => {
+      effectActive = false;
       isMountedRef.current = false;
+      inFlightServeInsRef.current = null;
       host.removeEventListener('click', handleNativeClose);
     };
   }, [isDismissed, isEligible]);
@@ -337,12 +464,12 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
       data-exoclick-zone={EXOCLICK_CONFIG.videoSliderZoneId}
       data-exoclick-class={EXOCLICK_CONFIG.videoSliderElementClass}
       data-ad-status={hasFilledCreative ? 'filled' : 'idle'}
-      aria-hidden={shouldTemporarilyHide || isVisuallyCollapsed ? 'true' : undefined}
+      aria-hidden={shouldTemporarilyHide ? 'true' : undefined}
       className={
         shouldTemporarilyHide
           ? 'hidden'
           : isVisuallyCollapsed
-          ? `fixed right-2 sm:right-4 ${bottomPlacementClass} z-40 w-[min(288px,calc(100vw-16px))] sm:w-[300px] lg:w-[320px] xl:w-[340px] max-w-[calc(100vw-16px)] h-0 overflow-hidden opacity-0 pointer-events-none`.trim()
+          ? `fixed right-2 sm:right-4 ${bottomPlacementClass} z-40 w-[min(288px,calc(100vw-16px))] sm:w-[300px] lg:w-[320px] xl:w-[340px] max-w-[calc(100vw-16px)] min-h-[1px] overflow-visible pointer-events-none`.trim()
           : `fixed right-2 sm:right-4 ${bottomPlacementClass} z-40 w-[min(288px,calc(100vw-16px))] sm:w-[300px] lg:w-[320px] xl:w-[340px] max-w-[calc(100vw-16px)] transition-all duration-300 ${className}`.trim()
       }
       style={{ paddingBottom: isVisuallyCollapsed ? undefined : 'env(safe-area-inset-bottom, 0px)' }}
@@ -350,7 +477,7 @@ export const ExoClickVideoSlider: React.FC<ExoClickVideoSliderProps> = ({ classN
       <div
         className={
           isVisuallyCollapsed
-            ? 'w-full overflow-hidden'
+            ? 'w-full'
             : 'bg-[#0b1222]/95 border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden ring-1 ring-white/10'
         }
       >
