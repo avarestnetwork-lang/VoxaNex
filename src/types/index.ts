@@ -110,6 +110,8 @@ export interface DirectConversation {
   lastMessage: string;
   lastMessageTimestamp: string;
   unreadCount: number;
+  partnerIsGuest?: boolean;
+  partnerGender?: string;
 }
 
 export interface RandomMatchPreference {

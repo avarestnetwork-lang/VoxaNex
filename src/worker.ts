@@ -1104,6 +1104,19 @@ async function readBoundedRequestBody(
   return { success: true, bytes: combined };
 }
 
+function isMissingColumnError(status: number, bodyText: string, columnName: string): boolean {
+  if (status !== 400 && status !== 404) return false;
+  const lower = (bodyText || '').toLowerCase();
+  return (
+    lower.includes(columnName.toLowerCase()) &&
+    (lower.includes('does not exist') ||
+      lower.includes('42703') ||
+      lower.includes('pgrst204') ||
+      lower.includes('schema cache') ||
+      lower.includes('could not find'))
+  );
+}
+
 async function verifyConversationParticipant(
   conversationId: string,
   authResult: { verifiedUserId: string; isGuestCaller: boolean },
@@ -1132,12 +1145,35 @@ async function verifyConversationParticipant(
 
   try {
     const partsUrl = `${dbEnv.supabaseUrl}/rest/v1/conversation_participants?conversation_id=eq.${encodeURIComponent(cleanConvId)}&select=user_id,guest_id`;
-    const partsRes = await fetch(partsUrl, {
+    let partsRes = await fetch(partsUrl, {
       headers: {
         'apikey': dbEnv.supabaseServiceKey,
         'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
       },
     });
+
+    if (!partsRes.ok) {
+      const errText = await partsRes.text().catch(() => '');
+      if (isMissingColumnError(partsRes.status, errText, 'guest_id')) {
+        partsRes = await fetch(
+          `${dbEnv.supabaseUrl}/rest/v1/conversation_participants?conversation_id=eq.${encodeURIComponent(cleanConvId)}&select=user_id`,
+          {
+            headers: {
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+          }
+        );
+      } else {
+        return {
+          authorized: false,
+          errorResponse: jsonResponse({
+            success: false,
+            error: `Database error verifying conversation membership (HTTP ${partsRes.status}).`,
+          }, 502),
+        };
+      }
+    }
 
     if (!partsRes.ok) {
       return {
@@ -1262,12 +1298,35 @@ async function verifyCallConversationMembership(
 
   try {
     const partsUrl = `${dbEnv.supabaseUrl}/rest/v1/conversation_participants?conversation_id=eq.${encodeURIComponent(cleanConvId)}&select=user_id,guest_id`;
-    const partsRes = await fetch(partsUrl, {
+    let partsRes = await fetch(partsUrl, {
       headers: {
         'apikey': dbEnv.supabaseServiceKey,
         'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
       },
     });
+
+    if (!partsRes.ok) {
+      const errText = await partsRes.text().catch(() => '');
+      if (isMissingColumnError(partsRes.status, errText, 'guest_id')) {
+        partsRes = await fetch(
+          `${dbEnv.supabaseUrl}/rest/v1/conversation_participants?conversation_id=eq.${encodeURIComponent(cleanConvId)}&select=user_id`,
+          {
+            headers: {
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+          }
+        );
+      } else {
+        return {
+          authorized: false,
+          errorResponse: jsonResponse({
+            success: false,
+            error: `Database error verifying call participants (HTTP ${partsRes.status}).`,
+          }, 502),
+        };
+      }
+    }
 
     if (!partsRes.ok) {
       return {
@@ -2873,52 +2932,104 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           }
         }
 
-        if (baseSupabaseUrl && supabaseAnonKey) {
+        const readKey = supabaseServiceKey || supabaseAnonKey;
+        if (baseSupabaseUrl && readKey) {
           try {
             // Resolve slug to real UUID for database query
-            const realRoomId = await databaseService.resolveRoomId(roomId, supabaseClient);
-            
-            let restUrl = `${baseSupabaseUrl}/rest/v1/messages?room_id=eq.${realRoomId}&order=created_at.desc&limit=${limit}`;
+            const resolvedRoom = await databaseService.resolveRoomIdDetailed(roomId, supabaseClient);
+            let realRoomId = resolvedRoom.id || roomId;
+
+            if (!resolvedRoom.resolved && !UUID_REGEX.test(realRoomId)) {
+              const cleanSlug = roomId.replace(/^room-/, '');
+              const roomLookupRes = await fetch(
+                `${baseSupabaseUrl}/rest/v1/chat_rooms?slug=eq.${encodeURIComponent(cleanSlug)}&select=id`,
+                {
+                  headers: {
+                    'apikey': readKey,
+                    'Authorization': `Bearer ${readKey}`,
+                  },
+                }
+              );
+              if (roomLookupRes.ok) {
+                const roomLookupData: any = await roomLookupRes.json().catch(() => null);
+                const firstRow = Array.isArray(roomLookupData) ? roomLookupData[0] : roomLookupData;
+                if (firstRow?.id) {
+                  realRoomId = firstRow.id;
+                }
+              }
+            }
+
+            let restUrl = `${baseSupabaseUrl}/rest/v1/messages?room_id=eq.${encodeURIComponent(realRoomId)}&order=created_at.desc&limit=${limit}`;
             if (before) {
               restUrl += `&created_at=lt.${encodeURIComponent(before)}`;
             }
+
             const headers: Record<string, string> = {
-              'apikey': supabaseAnonKey,
+              'apikey': readKey,
             };
-            // Pass user's JWT for RLS enforcement
-            if (request.headers.has('Authorization')) {
-              headers['Authorization'] = request.headers.get('Authorization')!;
+            if (supabaseServiceKey) {
+              // Worker has already enforced room & adult-room authorization; use privileged key so guests without Supabase JWTs can read history
+              headers['Authorization'] = `Bearer ${supabaseServiceKey}`;
             } else {
-              headers['Authorization'] = `Bearer ${supabaseAnonKey}`;
+              const reqAuth = request.headers.get('Authorization') || '';
+              const rawBearer = reqAuth.startsWith('Bearer ') ? reqAuth.slice(7).trim() : '';
+              const isValidMemberJwt = Boolean(rawBearer && !rawBearer.startsWith('vx_gst_') && rawBearer.split('.').length === 3);
+              headers['Authorization'] = `Bearer ${isValidMemberJwt ? rawBearer : readKey}`;
             }
 
             const res = await fetch(restUrl, { headers });
-            if (res.ok) {
-              const data = await res.json();
-              const messages = (Array.isArray(data) ? data : []).reverse().map((m: any) => ({
-                id: m.id,
-                roomId: m.room_id,
-                senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',
-                senderNickname: m.sender_nickname,
-                senderAvatar: m.sender_avatar,
-                content: m.content,
-                mediaUrl: m.media_url,
-                mediaType: m.media_type,
-                linkPreview: m.link_preview,
-                clientNonce: m.client_nonce,
-                timestamp: m.created_at,
-                isSystem: m.is_system || false,
-                status: 'delivered',
-              }));
-              
-              return jsonResponse({ success: true, messages });
+            if (!res.ok) {
+              const errStatus = res.status;
+              console.error(`[Worker] Supabase room history fetch failed HTTP ${errStatus}`);
+              return jsonResponse(
+                { success: false, error: `Database error fetching room history (HTTP ${errStatus}).` },
+                502
+              );
             }
+
+            const data = await res.json().catch(() => null as any);
+            if (!Array.isArray(data)) {
+              console.error('[Worker] Supabase room history returned malformed JSON payload');
+              return jsonResponse(
+                { success: false, error: 'Database error: malformed room history response.' },
+                502
+              );
+            }
+
+            const messages = [...data].reverse().map((m: any) => ({
+              id: m.id,
+              roomId: m.room_id,
+              senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',
+              senderNickname: m.sender_nickname,
+              senderAvatar: m.sender_avatar,
+              content: m.content,
+              mediaUrl: m.media_url,
+              mediaType: m.media_type,
+              linkPreview: m.link_preview,
+              clientNonce: m.client_nonce,
+              timestamp: m.created_at,
+              isSystem: m.is_system || false,
+              status: 'delivered',
+            }));
+
+            return jsonResponse({ success: true, messages, source: 'database' });
           } catch (e) {
-            console.warn('Supabase fetch error, falling back to local isolate messages:', e);
+            console.error('[Worker] Supabase room history fetch exception:', e);
+            return jsonResponse(
+              { success: false, error: 'Database error fetching room message history.' },
+              502
+            );
           }
         }
-        
-        // Fallback if Supabase not configured or query returned non-200
+
+        if (!guestSecretInfo.isDevFallback) {
+          return jsonResponse({
+            success: false,
+            error: 'Server configuration error: Database bindings missing in production.',
+          }, 503);
+        }
+
+        // Local dev fallback only when database bindings are unconfigured
         let list = roomMessages.get(roomId) || [];
         if (before) {
           const beforeMs = new Date(before).getTime();
@@ -2927,7 +3038,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           }
         }
         const paginated = list.slice(-limit);
-        return jsonResponse({ success: true, messages: paginated });
+        return jsonResponse({ success: true, messages: paginated, source: 'memory' });
       }
 
       // POST: Send new message
@@ -3392,19 +3503,192 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
       
       if (baseSupabaseUrl && supabaseServiceKey) {
         try {
-          const participantFilter = guestToken
+          const isGuestCaller = Boolean(guestToken);
+          const participantFilter = isGuestCaller
             ? `guest_id=eq.${encodeURIComponent(userId)}`
             : `user_id=eq.${encodeURIComponent(userId)}`;
           const convListRestUrl = `${baseSupabaseUrl}/rest/v1/conversation_participants?${participantFilter}&select=conversation_id`;
           const res = await fetch(convListRestUrl, {
             headers: {
               'apikey': supabaseServiceKey,
-              'Authorization': `Bearer ${supabaseServiceKey}`
-            }
+              'Authorization': `Bearer ${supabaseServiceKey}`,
+            },
           });
-          const data = await res.json();
-          const userConvs = (Array.isArray(data) ? data : []).map((p: any) => p.conversation_id);
-          return jsonResponse({ success: true, conversations: userConvs });
+
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            if (isGuestCaller && isMissingColumnError(res.status, errText, 'guest_id')) {
+              return jsonResponse({ success: true, conversations: [], conversationDetails: [] });
+            }
+            console.error(`[Worker] Supabase conv list failed HTTP ${res.status}`);
+            return jsonResponse(
+              { success: false, error: `Database error listing conversations (HTTP ${res.status}).` },
+              500
+            );
+          }
+
+          const data = await res.json().catch(() => null as any);
+          if (!Array.isArray(data)) {
+            return jsonResponse({ success: false, error: 'Database error parsing conversation list.' }, 500);
+          }
+
+          const userConvs = Array.from(
+            new Set(data.map((p: any) => p?.conversation_id).filter((id): id is string => typeof id === 'string' && id.length > 0))
+          );
+
+          if (userConvs.length === 0) {
+            return jsonResponse({ success: true, conversations: [], conversationDetails: [] });
+          }
+
+          // Enrich conversationDetails cleanly (best-effort metadata + latest message)
+          const encodedConvIds = userConvs.map((id) => encodeURIComponent(id)).join(',');
+          const serviceHeaders = {
+            'apikey': supabaseServiceKey,
+            'Authorization': `Bearer ${supabaseServiceKey}`,
+          };
+
+          const partnerByConv = new Map<string, { id: string; isGuest: boolean }>();
+          try {
+            let allPartsRes = await fetch(
+              `${baseSupabaseUrl}/rest/v1/conversation_participants?conversation_id=in.(${encodedConvIds})&select=conversation_id,user_id,guest_id`,
+              { headers: serviceHeaders }
+            );
+            if (!allPartsRes.ok) {
+              const errText = await allPartsRes.text().catch(() => '');
+              if (isMissingColumnError(allPartsRes.status, errText, 'guest_id')) {
+                allPartsRes = await fetch(
+                  `${baseSupabaseUrl}/rest/v1/conversation_participants?conversation_id=in.(${encodedConvIds})&select=conversation_id,user_id`,
+                  { headers: serviceHeaders }
+                );
+              }
+            }
+            if (allPartsRes.ok) {
+              const partRows = await allPartsRes.json().catch(() => []);
+              if (Array.isArray(partRows)) {
+                for (const row of partRows) {
+                  if (!row?.conversation_id) continue;
+                  const regId = typeof row.user_id === 'string' ? row.user_id.trim() : '';
+                  const gstId = typeof row.guest_id === 'string' ? row.guest_id.trim() : '';
+                  if (regId && regId !== userId) {
+                    partnerByConv.set(row.conversation_id, { id: regId, isGuest: false });
+                  } else if (gstId && gstId !== userId) {
+                    partnerByConv.set(row.conversation_id, { id: gstId, isGuest: true });
+                  }
+                }
+              }
+            }
+          } catch {
+            // non-fatal enrichment failure
+          }
+
+          const regPartnerIds = Array.from(
+            new Set(Array.from(partnerByConv.values()).filter((p) => !p.isGuest).map((p) => p.id))
+          );
+          const guestPartnerIds = Array.from(
+            new Set(Array.from(partnerByConv.values()).filter((p) => p.isGuest).map((p) => p.id))
+          );
+
+          const profileMap = new Map<string, { nickname?: string; avatar_url?: string }>();
+          if (regPartnerIds.length > 0) {
+            try {
+              const encodedPartnerIds = regPartnerIds.map((id) => encodeURIComponent(id)).join(',');
+              const profRes = await fetch(
+                `${baseSupabaseUrl}/rest/v1/profiles?id=in.(${encodedPartnerIds})&select=id,nickname,avatar_url`,
+                { headers: serviceHeaders }
+              );
+              if (profRes.ok) {
+                const profRows = await profRes.json().catch(() => []);
+                if (Array.isArray(profRows)) {
+                  for (const p of profRows) {
+                    if (p?.id) profileMap.set(p.id, p);
+                  }
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+
+          const guestProfileMap = new Map<string, { nickname?: string; avatar?: string }>();
+          if (guestPartnerIds.length > 0) {
+            try {
+              const encodedGuestIds = guestPartnerIds.map((id) => encodeURIComponent(id)).join(',');
+              const gstRes = await fetch(
+                `${baseSupabaseUrl}/rest/v1/guest_sessions?id=in.(${encodedGuestIds})&select=id,nickname,avatar`,
+                { headers: serviceHeaders }
+              );
+              if (gstRes.ok) {
+                const gstRows = await gstRes.json().catch(() => []);
+                if (Array.isArray(gstRows)) {
+                  for (const g of gstRows) {
+                    if (g?.id) guestProfileMap.set(g.id, g);
+                  }
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+
+          const latestMsgByConv = new Map<string, any>();
+          try {
+            const msgRes = await fetch(
+              `${baseSupabaseUrl}/rest/v1/messages?conversation_id=in.(${encodedConvIds})&order=created_at.desc&select=id,conversation_id,sender_user_id,sender_guest_id,sender_nickname,sender_avatar,content,media_type,created_at`,
+              { headers: serviceHeaders }
+            );
+            if (msgRes.ok) {
+              const msgRows = await msgRes.json().catch(() => []);
+              if (Array.isArray(msgRows)) {
+                for (const m of msgRows) {
+                  if (m?.conversation_id && !latestMsgByConv.has(m.conversation_id)) {
+                    latestMsgByConv.set(m.conversation_id, m);
+                  }
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+
+          const conversationDetails = userConvs.map((cId) => {
+            const partner = partnerByConv.get(cId);
+            const partnerId = partner?.id || '';
+            const prof = partner && !partner.isGuest ? profileMap.get(partner.id) : undefined;
+            const gst = partner && partner.isGuest ? guestProfileMap.get(partner.id) : undefined;
+            const latest = latestMsgByConv.get(cId);
+            const latestSenderId = latest?.sender_user_id || latest?.sender_guest_id || '';
+            const lastMessage = latest?.content || (latest?.media_type ? `[${latest.media_type}]` : '');
+            const lastMessageTimestamp = latest?.created_at || new Date(0).toISOString();
+
+            return {
+              id: cId,
+              partnerId,
+              partnerNickname:
+                prof?.nickname ||
+                gst?.nickname ||
+                (latestSenderId && latestSenderId === partnerId ? latest?.sender_nickname : undefined) ||
+                (partnerId ? `User ${partnerId.slice(0, 6)}` : 'Direct Chat'),
+              partnerAvatar:
+                prof?.avatar_url ||
+                gst?.avatar ||
+                (latestSenderId && latestSenderId === partnerId ? latest?.sender_avatar : undefined) ||
+                '👤',
+              partnerIsGuest: partner?.isGuest,
+              lastMessage,
+              lastMessageTimestamp,
+              unreadCount: 0,
+            };
+          });
+
+          conversationDetails.sort(
+            (a, b) => new Date(b.lastMessageTimestamp).getTime() - new Date(a.lastMessageTimestamp).getTime()
+          );
+
+          return jsonResponse({
+            success: true,
+            conversations: conversationDetails.map((d) => d.id),
+            conversationDetails,
+          });
         } catch (e) {
           console.error('Supabase conv list error:', e);
           return jsonResponse({ success: false, error: 'Database error' }, 500);
@@ -3607,6 +3891,12 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
 
               if (!checkRes.ok) {
                 const errText = await checkRes.text().catch(() => '');
+                if (p.type === 'guest' && isMissingColumnError(checkRes.status, errText, 'guest_id')) {
+                  return jsonResponse({
+                    success: false,
+                    error: 'Guest direct messaging persistence requires database guest_id column support.',
+                  }, 501);
+                }
                 console.error(`[Worker] Participant check failed HTTP ${checkRes.status}:`, errText);
                 return jsonResponse({ success: false, error: `Database error verifying conversation participant (HTTP ${checkRes.status}).` }, 500);
               }
@@ -3628,7 +3918,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
 
                 if (!insertRes.ok) {
                   // Concurrent insert race condition handling: re-verify if participant row was persisted concurrently
-                  const recheckRes = await fetch(
+                  let recheckRes = await fetch(
                     `${baseSupabaseUrl}/rest/v1/conversation_participants?${filter}&select=conversation_id,user_id,guest_id`,
                     {
                       headers: {
@@ -3637,6 +3927,21 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
                       },
                     }
                   );
+
+                  if (!recheckRes.ok && p.type === 'registered') {
+                    const reErrText = await recheckRes.text().catch(() => '');
+                    if (isMissingColumnError(recheckRes.status, reErrText, 'guest_id')) {
+                      recheckRes = await fetch(
+                        `${baseSupabaseUrl}/rest/v1/conversation_participants?${filter}&select=conversation_id,user_id`,
+                        {
+                          headers: {
+                            'apikey': supabaseServiceKey,
+                            'Authorization': `Bearer ${supabaseServiceKey}`,
+                          },
+                        }
+                      );
+                    }
+                  }
 
                   let recheckExists = false;
                   if (recheckRes.ok) {
@@ -3756,12 +4061,33 @@ async function authorizeConversationAccess(
   if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
     try {
       const partsUrl = `${dbEnv.supabaseUrl}/rest/v1/conversation_participants?conversation_id=eq.${encodeURIComponent(dbConvId)}&select=user_id,guest_id`;
-      const partsRes = await fetch(partsUrl, {
+      let partsRes = await fetch(partsUrl, {
         headers: {
           'apikey': dbEnv.supabaseServiceKey,
           'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
         },
       });
+
+      if (!partsRes.ok) {
+        const errText = await partsRes.text().catch(() => '');
+        if (isMissingColumnError(partsRes.status, errText, 'guest_id')) {
+          partsRes = await fetch(
+            `${dbEnv.supabaseUrl}/rest/v1/conversation_participants?conversation_id=eq.${encodeURIComponent(dbConvId)}&select=user_id`,
+            {
+              headers: {
+                'apikey': dbEnv.supabaseServiceKey,
+                'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+              },
+            }
+          );
+        } else {
+          console.error(`[Worker] Participant lookup HTTP error ${partsRes.status}`);
+          return {
+            authorized: false,
+            errorResponse: jsonResponse({ success: false, error: `Database error verifying membership (HTTP ${partsRes.status}).` }, 500),
+          };
+        }
+      }
 
       if (!partsRes.ok) {
         console.error(`[Worker] Participant lookup HTTP error ${partsRes.status}`);

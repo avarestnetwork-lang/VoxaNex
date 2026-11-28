@@ -1,6 +1,8 @@
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 import { ROOMS_CONFIG } from '../config/voxanexConfig';
-import { Room, ChatMessage, SafetyReport, ForumTopic, BlogArticle } from '../types';
+import { Room, ChatMessage, DirectConversation, SafetyReport, ForumTopic, BlogArticle } from '../types';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const CANONICAL_ROOM_IDS = new Set<string>(ROOMS_CONFIG.map((r) => r.id));
 
@@ -221,30 +223,76 @@ export const databaseService = {
   },
 
   /**
-   * Resolve a roomId (which could be a slug or a UUID) to the authoritative UUID
+   * Resolve a roomId (slug or UUID) with explicit resolution status so callers
+   * can avoid passing non-UUID slugs into PostgreSQL UUID filters.
    */
-  async resolveRoomId(roomId: string, overrideClient?: any): Promise<string> {
-    if (!roomId) return roomId;
-    // If it's already a UUID, return as is
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId)) {
-      return roomId;
+  async resolveRoomIdDetailed(
+    roomId: string,
+    overrideClient?: any
+  ): Promise<{ id: string; resolved: boolean; error?: string }> {
+    const cleanRoomId = (roomId || '').trim();
+    if (!cleanRoomId) {
+      return { id: '', resolved: false, error: 'Missing room identifier' };
+    }
+    if (UUID_REGEX.test(cleanRoomId)) {
+      return { id: cleanRoomId, resolved: true };
     }
 
     const supabase = overrideClient || getSupabaseClient();
-    if (!supabase) return roomId;
+    if (!supabase) {
+      return { id: cleanRoomId, resolved: false, error: 'Supabase client not configured' };
+    }
 
     try {
-      const slug = roomId.replace(/^room-/, '');
-      const { data } = await supabase
+      const slug = cleanRoomId.replace(/^room-/, '');
+      const { data, error } = await supabase
         .from('chat_rooms')
         .select('id')
         .eq('slug', slug)
         .single();
-      
-      return data?.id || roomId;
-    } catch {
-      return roomId;
+
+      if (data?.id) {
+        return { id: data.id, resolved: true };
+      }
+
+      if (slug !== cleanRoomId) {
+        const { data: fullSlugData, error: fullSlugError } = await supabase
+          .from('chat_rooms')
+          .select('id')
+          .eq('slug', cleanRoomId)
+          .single();
+
+        if (fullSlugData?.id) {
+          return { id: fullSlugData.id, resolved: true };
+        }
+
+        return {
+          id: cleanRoomId,
+          resolved: false,
+          error: fullSlugError?.message || error?.message || `Room slug "${cleanRoomId}" could not be resolved`,
+        };
+      }
+
+      return {
+        id: cleanRoomId,
+        resolved: false,
+        error: error?.message || `Room slug "${cleanRoomId}" could not be resolved`,
+      };
+    } catch (err: any) {
+      return {
+        id: cleanRoomId,
+        resolved: false,
+        error: err?.message || 'Error resolving room identifier',
+      };
     }
+  },
+
+  /**
+   * Resolve a roomId (which could be a slug or a UUID) to the authoritative UUID
+   */
+  async resolveRoomId(roomId: string, overrideClient?: any): Promise<string> {
+    const resolved = await this.resolveRoomIdDetailed(roomId, overrideClient);
+    return resolved.id || roomId;
   },
 
   /**
@@ -277,20 +325,30 @@ export const databaseService = {
   },
 
   /**
-   * Fetch messages for a specific room
+   * Fetch messages for a specific room, distinguishing DB errors from empty history.
    */
-  async getRoomMessages(
+  async getRoomMessagesDetailed(
     roomId: string,
     limit: number = 50,
     before?: string,
     overrideClient?: any
-  ): Promise<ChatMessage[]> {
+  ): Promise<{ success: boolean; messages: ChatMessage[]; error?: string }> {
     const supabase = overrideClient || getSupabaseClient();
-    if (!supabase) return [];
+    if (!supabase) {
+      return { success: false, messages: [], error: 'Supabase client not configured' };
+    }
 
     try {
-      // Ensure we use the real UUID for the query
-      const realId = await this.resolveRoomId(roomId, overrideClient);
+      const resolved = await this.resolveRoomIdDetailed(roomId, overrideClient);
+      const realId = resolved.id;
+      if (!resolved.resolved && !UUID_REGEX.test(realId)) {
+        return {
+          success: false,
+          messages: [],
+          error: resolved.error || `Room "${roomId}" could not be resolved to a valid room identifier`,
+        };
+      }
+
       const boundedLimit = Math.min(Math.max(limit, 1), 100);
 
       let query = supabase
@@ -306,9 +364,15 @@ export const databaseService = {
 
       const { data, error } = await query;
 
-      if (error || !data) return [];
+      if (error) {
+        return { success: false, messages: [], error: error.message || 'Database error fetching room messages' };
+      }
 
-      return [...data].reverse().map((m: any) => ({
+      if (!Array.isArray(data)) {
+        return { success: true, messages: [] };
+      }
+
+      const messages = [...data].reverse().map((m: any) => ({
         id: m.id,
         roomId: m.room_id,
         senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',
@@ -323,27 +387,51 @@ export const databaseService = {
         isSystem: m.is_system,
         status: 'delivered' as const,
       }));
-    } catch {
-      return [];
+
+      return { success: true, messages };
+    } catch (err: any) {
+      return { success: false, messages: [], error: err?.message || 'Error fetching room messages' };
     }
   },
 
   /**
-   * Fetch messages for a specific conversation
+   * Fetch messages for a specific room
    */
-  async getConversationMessages(convId: string, userId?: string, overrideClient?: any): Promise<ChatMessage[]> {
+  async getRoomMessages(
+    roomId: string,
+    limit: number = 50,
+    before?: string,
+    overrideClient?: any
+  ): Promise<ChatMessage[]> {
+    const res = await this.getRoomMessagesDetailed(roomId, limit, before, overrideClient);
+    return res.messages;
+  },
+
+  /**
+   * Fetch messages for a specific conversation, distinguishing DB errors from empty history.
+   */
+  async getConversationMessagesDetailed(
+    convId: string,
+    userId?: string,
+    overrideClient?: any
+  ): Promise<{ success: boolean; messages: ChatMessage[]; error?: string }> {
     const supabase = overrideClient || getSupabaseClient();
-    if (!supabase) return [];
+    if (!supabase) {
+      return { success: false, messages: [], error: 'Supabase client not configured' };
+    }
 
     try {
-      // Resolve deterministic identity if legacy string provided
       let dbConvId = convId;
-      if (userId && convId.startsWith('conv_') && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(convId)) {
-          const parts = convId.replace('conv_', '').split('_');
-          const partnerId = parts.find(p => p !== userId);
-          if (partnerId) {
-              dbConvId = await this.getDeterministicConvId(userId, partnerId);
-          }
+      if (userId && convId.startsWith('conv_') && !UUID_REGEX.test(convId)) {
+        const parts = convId.replace('conv_', '').split('_');
+        const partnerId = parts.find((p) => p !== userId);
+        if (partnerId) {
+          dbConvId = await this.getDeterministicConvId(userId, partnerId);
+        }
+      }
+
+      if (!UUID_REGEX.test(dbConvId)) {
+        return { success: false, messages: [], error: 'Invalid conversation identifier format' };
       }
 
       const { data, error } = await supabase
@@ -352,9 +440,15 @@ export const databaseService = {
         .eq('conversation_id', dbConvId)
         .order('created_at', { ascending: true });
 
-      if (error || !data) return [];
+      if (error) {
+        return { success: false, messages: [], error: error.message || 'Database error fetching conversation messages' };
+      }
 
-      return data.map((m: any) => ({
+      if (!Array.isArray(data)) {
+        return { success: true, messages: [] };
+      }
+
+      const messages: ChatMessage[] = data.map((m: any) => ({
         id: m.id,
         conversationId: m.conversation_id,
         senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',
@@ -369,8 +463,125 @@ export const databaseService = {
         isDirect: true,
         status: 'delivered',
       }));
-    } catch {
-      return [];
+
+      return { success: true, messages };
+    } catch (err: any) {
+      return { success: false, messages: [], error: err?.message || 'Error fetching conversation messages' };
+    }
+  },
+
+  /**
+   * Fetch messages for a specific conversation
+   */
+  async getConversationMessages(convId: string, userId?: string, overrideClient?: any): Promise<ChatMessage[]> {
+    const res = await this.getConversationMessagesDetailed(convId, userId, overrideClient);
+    return res.messages;
+  },
+
+  /**
+   * Direct RLS-authenticated fallback to fetch persisted conversations for registered users.
+   */
+  async getUserConversationsDetailed(
+    userId: string,
+    overrideClient?: any
+  ): Promise<{ success: boolean; conversationIds: string[]; conversations: DirectConversation[]; error?: string }> {
+    const supabase = overrideClient || getSupabaseClient();
+    if (!supabase || !userId || !UUID_REGEX.test(userId)) {
+      return { success: false, conversationIds: [], conversations: [], error: 'Authenticated Supabase session unavailable' };
+    }
+
+    try {
+      const { data: myRows, error: myErr } = await supabase
+        .from('conversation_participants')
+        .select('conversation_id')
+        .eq('user_id', userId);
+
+      if (myErr) {
+        return { success: false, conversationIds: [], conversations: [], error: myErr.message };
+      }
+
+      const convIds = Array.from(
+        new Set((Array.isArray(myRows) ? myRows : []).map((r: any) => r?.conversation_id).filter(Boolean))
+      ) as string[];
+
+      if (convIds.length === 0) {
+        return { success: true, conversationIds: [], conversations: [] };
+      }
+
+      const { data: allParticipants } = await supabase
+        .from('conversation_participants')
+        .select('conversation_id,user_id')
+        .in('conversation_id', convIds);
+
+      const partnerByConv = new Map<string, string>();
+      for (const row of Array.isArray(allParticipants) ? allParticipants : []) {
+        if (row?.conversation_id && row?.user_id && row.user_id !== userId) {
+          partnerByConv.set(row.conversation_id, row.user_id);
+        }
+      }
+
+      const partnerIds = Array.from(new Set(Array.from(partnerByConv.values())));
+      const profileMap = new Map<string, { nickname?: string; avatar_url?: string }>();
+      if (partnerIds.length > 0) {
+        const { data: profilesData } = await supabase
+          .from('profiles')
+          .select('id,nickname,avatar_url')
+          .in('id', partnerIds);
+        for (const p of Array.isArray(profilesData) ? profilesData : []) {
+          if (p?.id) profileMap.set(p.id, p);
+        }
+      }
+
+      const { data: recentMsgs } = await supabase
+        .from('messages')
+        .select('id,conversation_id,sender_user_id,sender_nickname,sender_avatar,content,media_type,created_at')
+        .in('conversation_id', convIds)
+        .order('created_at', { ascending: false });
+
+      const latestMsgByConv = new Map<string, any>();
+      for (const m of Array.isArray(recentMsgs) ? recentMsgs : []) {
+        if (m?.conversation_id && !latestMsgByConv.has(m.conversation_id)) {
+          latestMsgByConv.set(m.conversation_id, m);
+        }
+      }
+
+      const conversations: DirectConversation[] = convIds.map((cId) => {
+        const partnerId = partnerByConv.get(cId) || '';
+        const profile = partnerId ? profileMap.get(partnerId) : undefined;
+        const latest = latestMsgByConv.get(cId);
+        const lastMsgText = latest?.content || (latest?.media_type ? `[${latest.media_type}]` : '');
+        const ts = latest?.created_at || new Date(0).toISOString();
+
+        return {
+          id: cId,
+          partnerId,
+          partnerNickname:
+            profile?.nickname ||
+            (latest?.sender_user_id === partnerId ? latest?.sender_nickname : undefined) ||
+            (partnerId ? `User ${partnerId.slice(0, 6)}` : 'Direct Chat'),
+          partnerAvatar:
+            profile?.avatar_url ||
+            (latest?.sender_user_id === partnerId ? latest?.sender_avatar : undefined) ||
+            '👤',
+          partnerOnlineStatus: 'idle',
+          lastMessage: lastMsgText,
+          lastMessageTimestamp: ts,
+          unreadCount: 0,
+          partnerIsGuest: false,
+        };
+      });
+
+      conversations.sort(
+        (a, b) => new Date(b.lastMessageTimestamp).getTime() - new Date(a.lastMessageTimestamp).getTime()
+      );
+
+      return {
+        success: true,
+        conversationIds: conversations.map((c) => c.id),
+        conversations,
+      };
+    } catch (err: any) {
+      return { success: false, conversationIds: [], conversations: [], error: err?.message || 'Database error' };
     }
   },
 

@@ -1,4 +1,4 @@
-import { ChatMessage } from '../types';
+import { ChatMessage, DirectConversation } from '../types';
 import { guestSessionService } from './guestSessionService';
 import { databaseService } from './databaseService';
 import { isSupabaseConfigured, getSupabaseClient } from '../lib/supabaseClient';
@@ -267,13 +267,17 @@ export function connectCustomSSE(options: CustomSSEOptions): () => void {
 
 export const messagingService = {
   /**
-   * Fetch paginated message history for a public room with Supabase fallback
+   * Fetch paginated message history for a public room with explicit error distinction
+   * and Supabase fallback when Worker history is unexpectedly empty or unavailable.
    */
   async fetchRoomHistory(
     roomId: string,
     limit = 50,
     before?: string
   ): Promise<{ success: boolean; messages: ChatMessage[]; error?: string }> {
+    let workerError: string | undefined;
+    let workerConfirmedEmpty = false;
+
     try {
       const origin = (typeof window !== 'undefined' && window.location?.origin) || API_BASE;
       const endpoint = `${API_BASE}/api/chat/rooms/${roomId}/messages`;
@@ -288,30 +292,69 @@ export const messagingService = {
       }
 
       const res = await fetch(url.toString(), { headers });
+
+      // Never bypass adult-room or session authorization rejections via direct DB fallback
+      if (res.status === 401 || res.status === 403) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        return {
+          success: false,
+          messages: [],
+          error: errData?.error || `Unauthorized to access room history (HTTP ${res.status})`,
+        };
+      }
+
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
-          const data = (await res.json()) as { success?: boolean; messages?: ChatMessage[] };
-          if (Array.isArray(data.messages) && (data.messages.length > 0 || data.success === true)) {
-            return { success: true, messages: data.messages };
+          const data = (await res.json().catch(() => ({}))) as {
+            success?: boolean;
+            messages?: ChatMessage[];
+            error?: string;
+            source?: string;
+          };
+
+          if (data.success !== false && Array.isArray(data.messages)) {
+            if (data.messages.length > 0) {
+              return { success: true, messages: data.messages };
+            }
+            workerConfirmedEmpty = data.success === true;
+          } else {
+            workerError = data.error || 'Malformed room history payload';
           }
+        } else {
+          workerError = 'Unexpected non-JSON response from message service';
         }
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        workerError = errData?.error || `Failed to load room history (HTTP ${res.status})`;
       }
 
-      // Fallback to Supabase directly if server route returned non-OK or non-JSON
+      // Fallback to direct Supabase query if Worker returned empty or failed
       if (isSupabaseConfigured()) {
-        const dbMsgs = await databaseService.getRoomMessages(roomId, limit, before);
-        if (dbMsgs.length > 0) {
-          return { success: true, messages: dbMsgs };
+        const dbRes = await databaseService.getRoomMessagesDetailed(roomId, limit, before);
+        if (dbRes.success) {
+          if (dbRes.messages.length > 0 || !workerError) {
+            return { success: true, messages: dbRes.messages };
+          }
+        } else if (workerError) {
+          return { success: false, messages: [], error: dbRes.error || workerError };
         }
       }
 
-      return { success: true, messages: [] };
+      if (workerConfirmedEmpty && !workerError) {
+        return { success: true, messages: [] };
+      }
+
+      return {
+        success: false,
+        messages: [],
+        error: workerError || 'Failed to load room message history',
+      };
     } catch {
       if (isSupabaseConfigured()) {
-        const dbMsgs = await databaseService.getRoomMessages(roomId, limit, before);
-        if (dbMsgs.length > 0) {
-          return { success: true, messages: dbMsgs };
+        const dbRes = await databaseService.getRoomMessagesDetailed(roomId, limit, before);
+        if (dbRes.success) {
+          return { success: true, messages: dbRes.messages };
         }
       }
       return { success: false, messages: [], error: 'Network error connecting to message service' };
@@ -641,8 +684,10 @@ export const messagingService = {
     userId: string,
     options?: AuthTokenOptions | boolean
   ): Promise<{ success: boolean; messages: ChatMessage[]; error?: string; status?: number }> {
+    const opts = typeof options === 'boolean' ? { isGuest: options, userId } : { userId, ...options };
+    const isGuestCaller = opts.isGuest === true || (typeof userId === 'string' && userId.startsWith('guest_'));
+
     try {
-      const opts = typeof options === 'boolean' ? { isGuest: options, userId } : { userId, ...options };
       const token = await getAuthToken(opts);
       if (!token) {
         return { success: false, messages: [], error: 'Unauthorized: Authentication token required for direct messages.', status: 401 };
@@ -659,13 +704,33 @@ export const messagingService = {
         data = {};
       }
 
-      if (!res.ok || data.success === false) {
-        const errorMsg = data.error || `Failed to fetch direct messages (HTTP ${res.status})`;
+      if (res.ok && data.success !== false) {
+        return { success: true, messages: Array.isArray(data.messages) ? data.messages : [] };
+      }
+
+      const errorMsg = data.error || `Failed to fetch direct messages (HTTP ${res.status})`;
+
+      // Preserve authorization/validation errors immediately without fallback
+      if (res.status >= 400 && res.status < 500) {
         return { success: false, messages: [], error: errorMsg, status: res.status };
       }
 
-      return { success: true, messages: Array.isArray(data.messages) ? data.messages : [] };
+      // Registered members can fall back to RLS-protected direct Supabase read on 5xx Worker failure
+      if (!isGuestCaller && isSupabaseConfigured()) {
+        const dbRes = await databaseService.getConversationMessagesDetailed(convId, userId);
+        if (dbRes.success) {
+          return { success: true, messages: dbRes.messages };
+        }
+      }
+
+      return { success: false, messages: [], error: errorMsg, status: res.status };
     } catch (err: any) {
+      if (!isGuestCaller && isSupabaseConfigured()) {
+        const dbRes = await databaseService.getConversationMessagesDetailed(convId, userId);
+        if (dbRes.success) {
+          return { success: true, messages: dbRes.messages };
+        }
+      }
       return { success: false, messages: [], error: err.message || 'Failed to fetch direct messages' };
     }
   },
@@ -763,19 +828,139 @@ export const messagingService = {
     }
   },
 
-  async fetchUserConversations(userId: string, options?: AuthTokenOptions | boolean): Promise<string[]> {
+  async fetchUserConversationsDetailed(
+    userId: string,
+    options?: AuthTokenOptions | boolean
+  ): Promise<{
+    success: boolean;
+    conversationIds: string[];
+    conversations: DirectConversation[];
+    error?: string;
+    status?: number;
+  }> {
+    const opts = typeof options === 'boolean' ? { isGuest: options, userId } : { userId, ...options };
+    const isGuestCaller = opts.isGuest === true || (typeof userId === 'string' && userId.startsWith('guest_'));
+
     try {
-      const opts = typeof options === 'boolean' ? { isGuest: options, userId } : { userId, ...options };
       const authToken = await getAuthToken(opts);
-      if (!authToken) return [];
+      if (!authToken) {
+        return {
+          success: false,
+          conversationIds: [],
+          conversations: [],
+          error: 'Unauthorized: Authentication token required.',
+          status: 401,
+        };
+      }
+
       const url = `${API_BASE}/api/chat/conversations/list?userId=${encodeURIComponent(userId)}`;
-      const headers: Record<string, string> = { 'Authorization': `Bearer ${authToken}` };
+      const headers: Record<string, string> = { Authorization: `Bearer ${authToken}` };
       const res = await fetch(url, { headers });
-      const data = (await res.json()) as { success?: boolean; conversations?: string[] };
-      return data.success && Array.isArray(data.conversations) ? data.conversations : [];
-    } catch {
-      return [];
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        conversations?: string[];
+        conversationDetails?: Array<{
+          id: string;
+          partnerId?: string;
+          partnerNickname?: string;
+          partnerAvatar?: string;
+          partnerIsGuest?: boolean;
+          partnerGender?: string;
+          lastMessage?: string;
+          lastMessageTimestamp?: string;
+          unreadCount?: number;
+        }>;
+        error?: string;
+      };
+
+      if (res.ok && data.success) {
+        const ids = Array.isArray(data.conversations) ? data.conversations : [];
+        let conversations: DirectConversation[];
+
+        if (Array.isArray(data.conversationDetails)) {
+          conversations = data.conversationDetails.map((d) => ({
+            id: d.id,
+            partnerId: d.partnerId || '',
+            partnerNickname:
+              d.partnerNickname || (d.partnerId ? `User ${d.partnerId.slice(0, 6)}` : 'Direct Chat'),
+            partnerAvatar: d.partnerAvatar || '👤',
+            partnerOnlineStatus: 'idle',
+            lastMessage: d.lastMessage || '',
+            lastMessageTimestamp: d.lastMessageTimestamp || '',
+            unreadCount: d.unreadCount || 0,
+            partnerIsGuest: d.partnerIsGuest,
+            partnerGender: d.partnerGender,
+          }));
+        } else {
+          conversations = ids.map((cId) => {
+            let partnerId = '';
+            if (cId.startsWith('conv_')) {
+              const parts = cId.slice('conv_'.length).split('_');
+              partnerId = parts.find((p) => p !== userId) || '';
+            }
+            return {
+              id: cId,
+              partnerId,
+              partnerNickname: partnerId ? `User ${partnerId.slice(0, 6)}` : 'Direct Chat',
+              partnerAvatar: '👤',
+              partnerOnlineStatus: 'idle',
+              lastMessage: '',
+              lastMessageTimestamp: '',
+              unreadCount: 0,
+            };
+          });
+        }
+
+        return {
+          success: true,
+          conversationIds: ids,
+          conversations,
+        };
+      }
+
+      if (res.status >= 400 && res.status < 500) {
+        return {
+          success: false,
+          conversationIds: [],
+          conversations: [],
+          error: data.error || `Failed to load conversations (HTTP ${res.status})`,
+          status: res.status,
+        };
+      }
+
+      if (!isGuestCaller && isSupabaseConfigured()) {
+        const dbRes = await databaseService.getUserConversationsDetailed(userId);
+        if (dbRes.success) {
+          return dbRes;
+        }
+      }
+
+      return {
+        success: false,
+        conversationIds: [],
+        conversations: [],
+        error: data.error || `Failed to load conversations (HTTP ${res.status})`,
+        status: res.status,
+      };
+    } catch (err: any) {
+      if (!isGuestCaller && isSupabaseConfigured()) {
+        const dbRes = await databaseService.getUserConversationsDetailed(userId);
+        if (dbRes.success) {
+          return dbRes;
+        }
+      }
+      return {
+        success: false,
+        conversationIds: [],
+        conversations: [],
+        error: err?.message || 'Failed to load conversations',
+      };
     }
+  },
+
+  async fetchUserConversations(userId: string, options?: AuthTokenOptions | boolean): Promise<string[]> {
+    const res = await this.fetchUserConversationsDetailed(userId, options);
+    return res.success ? res.conversationIds : [];
   },
 
   async sendConversationTyping(
