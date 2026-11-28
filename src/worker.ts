@@ -77,6 +77,7 @@ const workerActiveCalls = new Map<string, any>();
 const workerUserActiveCall = new Map<string, string>();
 const workerCallSignals = new Map<string, any[]>();
 const workerUserSignalingStreams = new Map<string, Set<ReadableStreamDefaultController<Uint8Array>>>();
+const workerRoomBroadcasts = new Map<string, any>();
 
 function broadcastToWorkerUser(userId: string, eventName: string, data: any) {
   const controllers = workerUserSignalingStreams.get(userId);
@@ -117,6 +118,14 @@ function isAuthorizedForAdultRoom(authResult: { verifiedUserId: string; isGuestC
   }
   // Guest caller must have signed dec18 claim (ageDeclarationAccepted) or v18 claim (is18Verified)
   return Boolean(authResult.guestSession?.ageDeclarationAccepted || authResult.guestSession?.is18Verified);
+}
+
+const VALID_PROFILE_GENDERS = new Set(['male', 'female', 'couple', 'other', 'non_binary', 'prefer_not_to_say']);
+
+function normalizeVerifiedGender(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase();
+  return VALID_PROFILE_GENDERS.has(clean) ? clean : undefined;
 }
 
 function getGuestSecret(env: any): { secret: string | null; isDevFallback: boolean } {
@@ -464,7 +473,7 @@ async function authenticateRequest(
   supabaseClient?: any,
   env?: any,
   bodyToken?: string
-): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession } | { errorResponse: Response }> {
+): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession; memberGender?: string } | { errorResponse: Response }> {
   const authHeader = request.headers.get('Authorization');
   const bearerToken = authHeader && authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
@@ -486,6 +495,7 @@ async function authenticateRequest(
     }
 
     let verifiedUserId: string | null = null;
+    let verifiedMemberGender: string | undefined;
     if (dbEnv.supabaseUrl) {
       try {
         const userRes = await fetch(`${dbEnv.supabaseUrl}/auth/v1/user`, {
@@ -498,6 +508,7 @@ async function authenticateRequest(
           const userData: any = await userRes.json();
           if (userData && userData.id) {
             verifiedUserId = userData.id;
+            verifiedMemberGender = normalizeVerifiedGender(userData?.user_metadata?.gender);
           }
         }
       } catch (err) {
@@ -510,6 +521,7 @@ async function authenticateRequest(
         const { data: userData, error: userErr } = await supabaseClient.auth.getUser(memberJwt);
         if (!userErr && userData?.user?.id) {
           verifiedUserId = userData.user.id;
+          verifiedMemberGender = normalizeVerifiedGender(userData.user?.user_metadata?.gender);
         }
       } catch {
         // ignore
@@ -517,7 +529,7 @@ async function authenticateRequest(
     }
 
     if (verifiedUserId) {
-      return { verifiedUserId, isGuestCaller: false };
+      return { verifiedUserId, isGuestCaller: false, memberGender: verifiedMemberGender };
     }
     
     // If a member JWT was provided but could not be verified, reject immediately.
@@ -2835,6 +2847,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
       if (request.method === 'GET') {
         const limitParam = parseInt(url.searchParams.get('limit') || '50', 10);
         const limit = Math.min(Math.max(limitParam, 1), 100);
+        const before = url.searchParams.get('before');
 
         if (isAdultRoom(roomId)) {
           const guestTokenParam = url.searchParams.get('guestToken') || request.headers.get('x-guest-token');
@@ -2865,7 +2878,10 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             // Resolve slug to real UUID for database query
             const realRoomId = await databaseService.resolveRoomId(roomId, supabaseClient);
             
-            const restUrl = `${baseSupabaseUrl}/rest/v1/messages?room_id=eq.${realRoomId}&order=created_at.desc&limit=${limit}`;
+            let restUrl = `${baseSupabaseUrl}/rest/v1/messages?room_id=eq.${realRoomId}&order=created_at.desc&limit=${limit}`;
+            if (before) {
+              restUrl += `&created_at=lt.${encodeURIComponent(before)}`;
+            }
             const headers: Record<string, string> = {
               'apikey': supabaseAnonKey,
             };
@@ -2903,7 +2919,13 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         }
         
         // Fallback if Supabase not configured or query returned non-200
-        const list = roomMessages.get(roomId) || [];
+        let list = roomMessages.get(roomId) || [];
+        if (before) {
+          const beforeMs = new Date(before).getTime();
+          if (Number.isFinite(beforeMs)) {
+            list = list.filter((m) => new Date(m.timestamp).getTime() < beforeMs);
+          }
+        }
         const paginated = list.slice(-limit);
         return jsonResponse({ success: true, messages: paginated });
       }
@@ -3171,7 +3193,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           if (authResult.isGuestCaller && authResult.guestSession) {
             verifiedNickname = authResult.guestSession.nickname || 'Guest';
             verifiedAvatar = authResult.guestSession.avatar || '⚡';
-            verifiedGender = authResult.guestSession.gender || 'prefer_not_to_say';
+            verifiedGender = normalizeVerifiedGender(authResult.guestSession.gender);
           } else {
             const profile = await fetchMemberProfile(authResult.verifiedUserId, {
               supabaseUrl: baseSupabaseUrl,
@@ -3179,7 +3201,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             });
             verifiedNickname = profile.nickname;
             verifiedAvatar = profile.avatar;
-            verifiedGender = undefined; // Do not invent or fabricate profile gender if unavailable
+            verifiedGender = authResult.memberGender; // Authoritative Supabase user_metadata gender; undefined if unavailable (never fabricated)
           }
 
           membersMap.set(authResult.verifiedUserId, {
@@ -4693,6 +4715,123 @@ async function authorizeConversationAccess(
       }
     }
 
+    if (url.pathname === '/api/guest/session/age-declaration' && request.method === 'POST') {
+      try {
+        const body: any = await request.json().catch(() => ({}));
+        const authHeader = request.headers.get('Authorization');
+        const bearerToken = authHeader && authHeader.startsWith('Bearer ')
+          ? authHeader.slice(7).trim()
+          : null;
+        const rawToken =
+          (typeof body?.token === 'string' && body.token.trim()) ||
+          (typeof body?.guestToken === 'string' && body.guestToken.trim()) ||
+          (bearerToken && bearerToken.startsWith('vx_gst_') ? bearerToken : null);
+
+        if (!rawToken) {
+          return jsonResponse({ success: false, error: 'Unauthorized: Valid guest session token is required.' }, 401);
+        }
+
+        const rawAccepted = body?.accepted ?? body?.ageDeclarationAccepted;
+        if (typeof rawAccepted !== 'boolean') {
+          return jsonResponse({ success: false, error: 'Bad Request: Boolean age declaration status is required.' }, 400);
+        }
+
+        if (!guestSecretInfo.secret) {
+          return jsonResponse({
+            success: false,
+            error: 'Server configuration error: Missing required environment configuration.',
+          }, 500);
+        }
+
+        if (!baseSupabaseUrl || !supabaseServiceKey) {
+          return jsonResponse({
+            success: false,
+            error: 'Server configuration error: Database bindings missing.',
+          }, 503);
+        }
+
+        const dbEnv = { supabaseUrl: baseSupabaseUrl, supabaseServiceKey };
+        const authCheck = await verifyGuestToken(rawToken, guestSecretInfo, dbEnv);
+        if (!authCheck.valid || !authCheck.session) {
+          const status = authCheck.isConfigError ? 503 : 401;
+          return jsonResponse({
+            success: false,
+            error: authCheck.isConfigError
+              ? authCheck.reason
+              : `Unauthorized: ${authCheck.reason || 'Invalid or expired guest session.'}`,
+          }, status);
+        }
+
+        const existing = authCheck.session;
+        const oldTokenHash = await computeTokenHash(rawToken);
+        const newPayload = {
+          sid: existing.id,
+          nick: existing.nickname,
+          av: existing.avatar,
+          gen: existing.gender || 'prefer_not_to_say',
+          lng: existing.languagePref || 'en',
+          v18: false,
+          dec18: rawAccepted,
+          iat: existing.createdAt,
+          exp: existing.expiresAt,
+        };
+
+        const newToken = await signGuestToken(newPayload, guestSecretInfo.secret);
+        const newTokenHash = await computeTokenHash(newToken);
+
+        const patchRes = await fetch(
+          `${baseSupabaseUrl}/rest/v1/guest_sessions?id=eq.${encodeURIComponent(existing.id)}&session_token_hash=eq.${encodeURIComponent(oldTokenHash)}&is_revoked=eq.false`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': supabaseServiceKey,
+              'Authorization': `Bearer ${supabaseServiceKey}`,
+              'Prefer': 'return=representation',
+            },
+            body: JSON.stringify({
+              session_token_hash: newTokenHash,
+              last_active_at: new Date().toISOString(),
+            }),
+          }
+        );
+
+        if (!patchRes.ok) {
+          return jsonResponse({
+            success: false,
+            error: `Database age declaration update failed (HTTP ${patchRes.status}).`,
+          }, 500);
+        }
+
+        const patchedRows: any = await patchRes.json().catch(() => null);
+        if (!Array.isArray(patchedRows) || patchedRows.length !== 1 || patchedRows[0]?.session_token_hash !== newTokenHash) {
+          return jsonResponse({
+            success: false,
+            error: 'Unauthorized: Guest session is no longer active for update.',
+          }, 401);
+        }
+
+        guestSessions.delete(rawToken);
+        const updatedSession: GuestSession = {
+          id: existing.id,
+          token: newToken,
+          nickname: existing.nickname,
+          avatar: existing.avatar,
+          gender: existing.gender,
+          languagePref: existing.languagePref,
+          is18Verified: false,
+          ageDeclarationAccepted: rawAccepted,
+          createdAt: existing.createdAt,
+          expiresAt: existing.expiresAt,
+        };
+        guestSessions.set(newToken, updatedSession);
+
+        return jsonResponse({ success: true, session: updatedSession });
+      } catch {
+        return jsonResponse({ success: false, error: 'Malformed age declaration request.' }, 400);
+      }
+    }
+
     if (url.pathname === '/api/guest/validate') {
       const token = url.searchParams.get('token') || (request.method === 'POST' ? ((await request.json().catch(() => ({}))) as any)?.token : null);
       if (token) {
@@ -5417,6 +5556,9 @@ async function authorizeConversationAccess(
         supabaseClient
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot participate in calls.' }, 403);
+      }
 
       try {
         const body: any = await request.json();
@@ -5457,6 +5599,9 @@ async function authorizeConversationAccess(
         supabaseClient
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot participate in calls.' }, 403);
+      }
 
       try {
         const body: any = await request.json();
@@ -5498,6 +5643,9 @@ async function authorizeConversationAccess(
         supabaseClient
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot participate in calls.' }, 403);
+      }
 
       try {
         const body: any = await request.json();
@@ -5563,6 +5711,9 @@ async function authorizeConversationAccess(
         supabaseClient
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot access calls.' }, 403);
+      }
 
       const activeCallId = workerUserActiveCall.get(authResult.verifiedUserId);
       const call = activeCallId ? workerActiveCalls.get(activeCallId) : null;
@@ -5581,6 +5732,9 @@ async function authorizeConversationAccess(
         supabaseClient
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot access call sessions.' }, 403);
+      }
 
       const call = workerActiveCalls.get(callId);
       if (!call) {
@@ -5606,6 +5760,9 @@ async function authorizeConversationAccess(
         supabaseClient
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot access call sessions.' }, 403);
+      }
 
       const call = workerActiveCalls.get(callId);
       if (!call) {
@@ -5615,6 +5772,333 @@ async function authorizeConversationAccess(
         return jsonResponse({ success: false, error: 'Unauthorized: You are not a participant in this call.' }, 403);
       }
       return jsonResponse({ success: true, call });
+    }
+
+    // -------------------------------------------------------------------------
+    // ROOM LIVE BROADCAST (CLOUDFLARE CALLS / REALTIME SFU) API ROUTES
+    // -------------------------------------------------------------------------
+
+    // GET /api/broadcast/status
+    if (url.pathname === '/api/broadcast/status' && request.method === 'GET') {
+      const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
+      const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
+      const isConfigured = Boolean(callsAppId && callsAppSecret);
+      const missingBindings: string[] = [];
+      if (!callsAppId) missingBindings.push('CALLS_APP_ID');
+      if (!callsAppSecret) missingBindings.push('CALLS_APP_SECRET');
+      return jsonResponse({
+        success: true,
+        sfuConfigured: isConfigured,
+        missingBindings: isConfigured ? [] : missingBindings,
+      });
+    }
+
+    // GET /api/broadcast/room/:roomId
+    const broadcastRoomMatch = url.pathname.match(/^\/api\/broadcast\/room\/([^/]+)\/?$/);
+    if (broadcastRoomMatch && request.method === 'GET') {
+      const rawRoomId = decodeURIComponent(broadcastRoomMatch[1]);
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      // Age assurance check for adult rooms
+      if (ADULT_ROOM_IDENTIFIERS.has(rawRoomId.toLowerCase()) && !isAuthorizedForAdultRoom(authResult)) {
+        return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
+      }
+
+      const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
+      const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
+      const isConfigured = Boolean(callsAppId && callsAppSecret);
+
+      const broadcasts: any[] = [];
+      for (const b of workerRoomBroadcasts.values()) {
+        if (b.roomId.toLowerCase() === rawRoomId.toLowerCase() && b.status === 'live') {
+          broadcasts.push(b);
+        }
+      }
+
+      return jsonResponse({
+        success: true,
+        sfuConfigured: isConfigured,
+        broadcasts,
+      });
+    }
+
+    // POST /api/broadcast/start
+    if (url.pathname === '/api/broadcast/start' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      // Registered member requirement
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot start a room live broadcast.' }, 403);
+      }
+
+      try {
+        const body: any = await request.json();
+        const { roomId, sourceType, videoFileName } = body;
+        if (!roomId || typeof roomId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid roomId is required.' }, 400);
+        }
+
+        // Age check for adult room
+        if (ADULT_ROOM_IDENTIFIERS.has(roomId.toLowerCase()) && !isAuthorizedForAdultRoom(authResult)) {
+          return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required to broadcast in this room.' }, 403);
+        }
+
+        const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
+        const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
+
+        // If Cloudflare SFU application credentials are not configured, return safe unavailable state
+        if (!callsAppId || !callsAppSecret) {
+          const missingBindings: string[] = [];
+          if (!callsAppId) missingBindings.push('CALLS_APP_ID');
+          if (!callsAppSecret) missingBindings.push('CALLS_APP_SECRET');
+          return jsonResponse({
+            success: false,
+            unavailable: true,
+            missingBindings,
+            error: 'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured on this Worker environment.',
+          }, 503);
+        }
+
+        // SFU session creation with bounded 4-second timeout
+        let sfuSessionId: string | undefined;
+        const abortController = new AbortController();
+        const timeoutId = setTimeout(() => abortController.abort(), 4000);
+        try {
+          const sfuRes = await fetch(`https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsAppId)}/sessions/new`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${callsAppSecret}`,
+              'Content-Type': 'application/json',
+            },
+            signal: abortController.signal,
+          });
+
+          if (sfuRes.ok) {
+            const sfuData: any = await sfuRes.json().catch(() => null);
+            if (sfuData && sfuData.sessionId) {
+              sfuSessionId = sfuData.sessionId;
+            }
+          }
+        } catch {
+          // Upstream network or timeout error
+        } finally {
+          clearTimeout(timeoutId);
+        }
+
+        if (!sfuSessionId) {
+          return jsonResponse({
+            success: false,
+            error: 'Failed to create Cloudflare Realtime SFU session upstream.',
+          }, 502);
+        }
+
+        // Authoritative profile lookup
+        const broadcasterProfile = await fetchMemberProfile(authResult.verifiedUserId, {
+          supabaseUrl: baseSupabaseUrl,
+          supabaseServiceKey,
+        });
+
+        const isLocalVideo = sourceType === 'local_video';
+        const cleanFileName = videoFileName && typeof videoFileName === 'string'
+          ? sanitizeDisplayFileName(videoFileName).slice(0, 100)
+          : undefined;
+
+        const broadcastId = `bcast_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+        const broadcastObj = {
+          id: broadcastId,
+          roomId: roomId.trim(),
+          broadcasterId: authResult.verifiedUserId,
+          broadcasterNickname: broadcasterProfile.nickname,
+          broadcasterAvatar: broadcasterProfile.avatar,
+          sessionId: sfuSessionId,
+          status: 'live',
+          startedAt: Date.now(),
+          viewerCount: 0,
+          sourceType: isLocalVideo ? ('local_video' as const) : ('camera' as const),
+          videoFileName: cleanFileName,
+          isLooping: isLocalVideo,
+        };
+
+        workerRoomBroadcasts.set(broadcastId, broadcastObj);
+
+        return jsonResponse({ success: true, broadcast: broadcastObj });
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err.message || 'Malformed start broadcast request.' }, 400);
+      }
+    }
+
+    // POST /api/broadcast/tracks/new
+    if (url.pathname === '/api/broadcast/tracks/new' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
+      const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
+
+      if (!callsAppId || !callsAppSecret) {
+        return jsonResponse({
+          success: false,
+          unavailable: true,
+          error: 'Cloudflare Realtime SFU credentials are not configured.',
+        }, 503);
+      }
+
+      try {
+        const body: any = await request.json();
+        const { sessionId, sessionDescription, tracks } = body;
+        if (!sessionId || !sessionDescription) {
+          return jsonResponse({ success: false, error: 'Session ID and session description are required.' }, 400);
+        }
+
+        const abortController = new AbortController();
+        const timeoutId = setTimeout(() => abortController.abort(), 4000);
+        try {
+          const sfuRes = await fetch(`https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsAppId)}/sessions/${encodeURIComponent(sessionId)}/tracks/new`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${callsAppSecret}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ sessionDescription, tracks }),
+            signal: abortController.signal,
+          });
+
+          if (!sfuRes.ok) {
+            return jsonResponse({ success: false, error: `SFU track negotiation failed (HTTP ${sfuRes.status}).` }, 502);
+          }
+
+          const sfuData = await sfuRes.json();
+          return jsonResponse({ success: true, data: sfuData });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err.message || 'Malformed tracks request.' }, 400);
+      }
+    }
+
+    // POST /api/broadcast/end
+    if (url.pathname === '/api/broadcast/end' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      try {
+        const body: any = await request.json();
+        const { broadcastId } = body;
+        const broadcast = workerRoomBroadcasts.get(broadcastId);
+        if (!broadcast) {
+          return jsonResponse({ success: false, error: 'Broadcast session not found.' }, 404);
+        }
+
+        // Authoritative broadcaster check: only the broadcaster can end their publication
+        if (broadcast.broadcasterId !== authResult.verifiedUserId) {
+          return jsonResponse({ success: false, error: 'Unauthorized: Only the broadcaster can end this stream.' }, 403);
+        }
+
+        broadcast.status = 'ended';
+        workerRoomBroadcasts.delete(broadcastId);
+
+        return jsonResponse({ success: true, message: 'Broadcast ended successfully.' });
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err.message || 'Malformed end broadcast request.' }, 400);
+      }
+    }
+
+    // POST /api/broadcast/subscribe
+    if (url.pathname === '/api/broadcast/subscribe' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      try {
+        const body: any = await request.json();
+        const { broadcastId } = body;
+        const broadcast = workerRoomBroadcasts.get(broadcastId);
+        if (!broadcast || broadcast.status !== 'live') {
+          return jsonResponse({ success: false, error: 'Broadcast is not currently live.' }, 404);
+        }
+
+        // Age check for viewer
+        if (ADULT_ROOM_IDENTIFIERS.has(broadcast.roomId.toLowerCase()) && !isAuthorizedForAdultRoom(authResult)) {
+          return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required to view this broadcast.' }, 403);
+        }
+
+        // Broadcaster cannot subscribe to their own stream as viewer
+        if (broadcast.broadcasterId === authResult.verifiedUserId) {
+          return jsonResponse({ success: false, error: 'Broadcasters cannot subscribe to their own broadcast as viewer.' }, 400);
+        }
+
+        const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
+        const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
+
+        if (!callsAppId || !callsAppSecret) {
+          return jsonResponse({
+            success: false,
+            unavailable: true,
+            error: 'Cloudflare Realtime SFU credentials are not configured on this Worker environment.',
+          }, 503);
+        }
+
+        // Create subscriber session on Cloudflare Calls SFU
+        const abortController = new AbortController();
+        const timeoutId = setTimeout(() => abortController.abort(), 4000);
+        try {
+          const sfuRes = await fetch(`https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsAppId)}/sessions/new`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${callsAppSecret}`,
+              'Content-Type': 'application/json',
+            },
+            signal: abortController.signal,
+          });
+
+          if (!sfuRes.ok) {
+            return jsonResponse({ success: false, error: 'Failed to create subscriber session on SFU.' }, 502);
+          }
+
+          const sfuData: any = await sfuRes.json().catch(() => null);
+          return jsonResponse({
+            success: true,
+            sessionId: sfuData?.sessionId,
+            broadcasterSessionId: broadcast.sessionId,
+          });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err.message || 'Malformed subscribe request.' }, 400);
+      }
     }
 
     // -------------------------------------------------------------------------

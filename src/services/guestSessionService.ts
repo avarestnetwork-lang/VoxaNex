@@ -53,6 +53,7 @@ export const guestSessionService = {
           token: fallbackToken,
           nickname: params.nickname,
           avatar: params.avatar,
+          gender: params.gender,
           languagePref: params.languagePref,
           is18Verified: false,
           ageDeclarationAccepted: Boolean(params.ageDeclarationAccepted ?? params.is18Verified),
@@ -122,6 +123,55 @@ export const guestSessionService = {
         valid: false,
         status: 'network_error',
         error: 'Network error validating guest session.',
+      };
+    }
+  },
+
+  /**
+   * Update and persist 18+ self-declaration claim inside the server-signed guest session token
+   */
+  async updateAgeDeclaration(
+    accepted: boolean,
+    token?: string
+  ): Promise<{ success: boolean; session?: ValidatedGuestSession; status?: number; error?: string }> {
+    const targetToken =
+      token || (typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null);
+    if (!targetToken) {
+      return { success: false, status: 401, error: 'No active guest session token found.' };
+    }
+
+    try {
+      const response = await fetch('/api/guest/session/age-declaration', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${targetToken}`,
+        },
+        body: JSON.stringify({ token: targetToken, accepted: Boolean(accepted) }),
+      });
+
+      const data = (await response.json().catch(() => ({}))) as {
+        success?: boolean;
+        session?: ValidatedGuestSession;
+        error?: string;
+      };
+
+      if (!response.ok || !data?.success || !data?.session) {
+        return {
+          success: false,
+          status: response.status,
+          error: data?.error || `Failed to confirm 18+ age declaration (HTTP ${response.status}).`,
+        };
+      }
+
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_KEY, data.session.token);
+      }
+      return { success: true, session: data.session };
+    } catch {
+      return {
+        success: false,
+        error: 'Network error confirming 18+ age declaration. Please try again.',
       };
     }
   },

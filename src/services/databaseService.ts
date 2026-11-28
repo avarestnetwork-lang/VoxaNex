@@ -279,24 +279,36 @@ export const databaseService = {
   /**
    * Fetch messages for a specific room
    */
-  async getRoomMessages(roomId: string): Promise<ChatMessage[]> {
-    const supabase = getSupabaseClient();
+  async getRoomMessages(
+    roomId: string,
+    limit: number = 50,
+    before?: string,
+    overrideClient?: any
+  ): Promise<ChatMessage[]> {
+    const supabase = overrideClient || getSupabaseClient();
     if (!supabase) return [];
 
     try {
       // Ensure we use the real UUID for the query
-      const realId = await this.resolveRoomId(roomId);
+      const realId = await this.resolveRoomId(roomId, overrideClient);
+      const boundedLimit = Math.min(Math.max(limit, 1), 100);
 
-      const { data, error } = await supabase
+      let query = supabase
         .from('messages')
         .select('*')
         .eq('room_id', realId)
-        .order('created_at', { ascending: true })
-        .limit(50);
+        .order('created_at', { ascending: false })
+        .limit(boundedLimit);
+
+      if (before) {
+        query = query.lt('created_at', before);
+      }
+
+      const { data, error } = await query;
 
       if (error || !data) return [];
 
-      return data.map((m: any) => ({
+      return [...data].reverse().map((m: any) => ({
         id: m.id,
         roomId: m.room_id,
         senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',

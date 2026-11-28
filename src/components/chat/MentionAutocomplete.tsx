@@ -67,16 +67,18 @@ export const MentionAutocomplete: React.FC<MentionAutocompleteProps> = ({
                   @{member.nickname}
                 </span>
               </div>
-              <span
-                className="text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0"
-                style={{
-                  color: genderInfo.colorHex,
-                  borderColor: `${genderInfo.colorHex}40`,
-                  backgroundColor: `${genderInfo.colorHex}15`,
-                }}
-              >
-                {genderInfo.icon} {genderInfo.label}
-              </span>
+              {genderInfo.isDisclosed && genderInfo.icon && (
+                <span
+                  className="text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0"
+                  style={{
+                    color: genderInfo.colorHex,
+                    borderColor: `${genderInfo.colorHex}40`,
+                    backgroundColor: `${genderInfo.colorHex}15`,
+                  }}
+                >
+                  {genderInfo.icon} {genderInfo.label}
+                </span>
+              )}
             </button>
           );
         })}

@@ -24,6 +24,7 @@ export const GuestEntryPage: React.FC = () => {
     registerWithAccount,
     requestPasswordReset,
     verify18,
+    confirmAgeDeclaration,
     revoke18,
   } = useAuth();
 
@@ -331,7 +332,7 @@ export const GuestEntryPage: React.FC = () => {
     }
   };
 
-  const handleAuthenticatedAgeSubmit = (e: React.FormEvent) => {
+  const handleAuthenticatedAgeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const isNumericAge = /^\d+$/.test(age);
     const parsedAge = isNumericAge ? parseInt(age, 10) : NaN;
@@ -355,7 +356,23 @@ export const GuestEntryPage: React.FC = () => {
     }
 
     setGuestError(null);
-    verify18();
+    if (confirmAgeDeclaration) {
+      setLoading(true);
+      const confirmRes = await confirmAgeDeclaration(true);
+      setLoading(false);
+      if (!confirmRes.success) {
+        setGuestError(
+          confirmRes.error ||
+            (language === 'bn'
+              ? '১৮+ বয়স নিশ্চিতকরণ ব্যর্থ হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+              : 'Failed to confirm 18+ age declaration. Please try again.')
+        );
+        return;
+      }
+    } else {
+      verify18();
+    }
+
     if (targetRoomSlug) {
       navigate('/chat', { roomId: targetRoom?.slug || targetRoomSlug });
     } else {
@@ -479,8 +496,8 @@ export const GuestEntryPage: React.FC = () => {
                 <Button type="button" variant="outline" size="md" onClick={() => navigate('/rooms')}>
                   Back to Rooms
                 </Button>
-                <Button type="submit" variant="primary" size="md" fullWidth>
-                  <span>{targetRoom ? `Confirm & Join ${targetRoom.name.en}` : 'Confirm 18+ Eligibility'}</span>
+                <Button type="submit" variant="primary" size="md" fullWidth disabled={loading}>
+                  <span>{loading ? 'Confirming...' : targetRoom ? `Confirm & Join ${targetRoom.name.en}` : 'Confirm 18+ Eligibility'}</span>
                   <ArrowRight className="w-4 h-4 ml-2" />
                 </Button>
               </div>

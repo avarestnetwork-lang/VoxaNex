@@ -173,6 +173,61 @@ function sanitizeAuthError(rawError: any): string {
   return 'An unexpected authentication error occurred. Please try again.';
 }
 
+const MEMBER_AGE_DECL_STORAGE_PREFIX = 'vx_member_age_dec_';
+
+export function persistMemberAgeDeclaration(userId: string, accepted: boolean): void {
+  if (!userId || typeof localStorage === 'undefined') return;
+  const key = `${MEMBER_AGE_DECL_STORAGE_PREFIX}${userId}`;
+  try {
+    if (!accepted) {
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        userId,
+        accepted: true,
+        updatedAt: Date.now(),
+      })
+    );
+  } catch {
+    // ignore storage failures safely
+  }
+}
+
+export function getPersistedMemberAgeDeclaration(userId: string): boolean {
+  if (!userId || typeof localStorage === 'undefined') return false;
+  try {
+    const raw = localStorage.getItem(`${MEMBER_AGE_DECL_STORAGE_PREFIX}${userId}`);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && parsed.userId === userId && parsed.accepted === true);
+  } catch {
+    return false;
+  }
+}
+
+export function clearPersistedMemberAgeDeclaration(userId?: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (userId) {
+      localStorage.removeItem(`${MEMBER_AGE_DECL_STORAGE_PREFIX}${userId}`);
+      return;
+    }
+    const keysToDelete: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(MEMBER_AGE_DECL_STORAGE_PREFIX)) {
+        keysToDelete.push(key);
+      }
+    }
+    keysToDelete.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore
+  }
+}
+
 export const authService = {
   /**
    * Register a new user with Supabase Auth.
@@ -307,6 +362,7 @@ export const authService = {
    * Sign out current user from Supabase Auth
    */
   async logout(): Promise<void> {
+    clearPersistedMemberAgeDeclaration();
     const supabase = getSupabaseClient();
     if (supabase) {
       await supabase.auth.signOut();
@@ -318,6 +374,7 @@ export const authService = {
    * without affecting independent guest sessions or other devices.
    */
   async clearRecoverySession(): Promise<void> {
+    clearPersistedMemberAgeDeclaration();
     const supabase = getSupabaseClient();
     if (supabase) {
       try {
@@ -537,8 +594,13 @@ export const authService = {
   /**
    * Fetch profile record from public.profiles
    */
-  async getProfile(userId: string, authUser?: any, requireDatabaseRecord: boolean = false): Promise<UserProfile | null> {
-    const supabase = getSupabaseClient();
+  async getProfile(
+    userId: string,
+    authUser?: any,
+    requireDatabaseRecord: boolean = false,
+    overrideClient?: any
+  ): Promise<UserProfile | null> {
+    const supabase = overrideClient || getSupabaseClient();
     if (!supabase) return null;
 
     try {
@@ -548,8 +610,21 @@ export const authService = {
         .eq('id', userId)
         .single();
 
-      // Get metadata from authUser if provided, or try to fetch current user
+      // Get metadata from authUser if provided, or try to fetch current authenticated user
       let metadata = authUser?.user_metadata || {};
+      if (!metadata?.gender && typeof supabase.auth?.getUser === 'function') {
+        try {
+          const { data: userRes } = await supabase.auth.getUser();
+          if (userRes?.user?.id === userId && userRes.user.user_metadata) {
+            metadata = { ...userRes.user.user_metadata, ...metadata };
+          }
+        } catch {
+          // non-fatal fallback if auth user metadata fetch fails
+        }
+      }
+
+      const restoredAgeDeclaration =
+        !requireDatabaseRecord && getPersistedMemberAgeDeclaration(userId);
 
       if (error) {
         // Detailed logging for PostgREST errors (e.g. PGRST205 / 404)
@@ -578,6 +653,8 @@ export const authService = {
                gender: user.user_metadata?.gender,
                isGuest: false,
                is18Verified: false,
+               ageDeclarationAccepted: restoredAgeDeclaration,
+               verificationMethod: restoredAgeDeclaration ? 'self_declaration' : 'pending',
                languagePreference: 'en',
                safeFilterEnabled: true,
                notificationSounds: true,
@@ -590,6 +667,7 @@ export const authService = {
 
       if (!data) return null;
 
+      const isDb18Verified = Boolean(data.is_18_verified);
       return {
         id: data.id,
         nickname: data.nickname,
@@ -597,9 +675,14 @@ export const authService = {
         gender: metadata.gender,
         bio: data.bio || '',
         isGuest: false,
-        is18Verified: Boolean(data.is_18_verified),
+        is18Verified: isDb18Verified,
+        ageDeclarationAccepted: restoredAgeDeclaration,
         verifiedAt: data.verified_at,
-        verificationMethod: data.verification_method,
+        verificationMethod: isDb18Verified
+          ? data.verification_method
+          : restoredAgeDeclaration
+          ? 'self_declaration'
+          : data.verification_method,
         languagePreference: 'en',
         safeFilterEnabled: Boolean(data.safe_filter_enabled),
         notificationSounds: Boolean(data.notification_sounds),

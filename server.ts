@@ -9,6 +9,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   createGuestSession,
   validateGuestToken,
+  updateGuestAgeDeclaration,
   revokeGuestSession,
   cleanupExpiredSessions,
 } from './src/server/guestSessionManager';
@@ -140,7 +141,7 @@ export async function authenticateRequest(
   req: express.Request,
   dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string; supabaseAnonKey?: string },
   bodyToken?: string
-): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: any } | { errorCode: number; error: string }> {
+): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: any; memberGender?: string } | { errorCode: number; error: string }> {
   const authHeader = req.headers['authorization'];
   const bearerToken = authHeader && authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
@@ -157,6 +158,7 @@ export async function authenticateRequest(
     }
 
     let verifiedUserId: string | null = null;
+    let memberGender: string | undefined;
     try {
       const userRes = await fetch(`${dbEnv.supabaseUrl}/auth/v1/user`, {
         headers: {
@@ -168,6 +170,10 @@ export async function authenticateRequest(
         const userData: any = await userRes.json();
         if (userData && userData.id) {
           verifiedUserId = userData.id;
+          const rawGender = typeof userData?.user_metadata?.gender === 'string' ? userData.user_metadata.gender.trim().toLowerCase() : '';
+          if (['male', 'female', 'couple', 'other', 'non_binary', 'prefer_not_to_say'].includes(rawGender)) {
+            memberGender = rawGender;
+          }
         }
       }
     } catch {
@@ -175,7 +181,7 @@ export async function authenticateRequest(
     }
 
     if (verifiedUserId) {
-      return { verifiedUserId, isGuestCaller: false };
+      return { verifiedUserId, isGuestCaller: false, memberGender };
     }
     
     // Explicit rejection if JWT provided but invalid (prevent silent downgrade)
@@ -345,6 +351,7 @@ export function createExpressApp(dbEnvOverride?: {
       avatar: avatar || '⚡',
       languagePref: languagePref === 'bn' ? 'bn' : 'en',
       is18Verified: Boolean(is18Verified),
+      ageDeclarationAccepted: Boolean(ageDeclarationAccepted ?? is18Verified),
       ipAddress,
       gender: gender || 'prefer_not_to_say',
     });
@@ -402,13 +409,86 @@ export function createExpressApp(dbEnvOverride?: {
         token: result.session.token,
         nickname: result.session.nickname,
         avatar: result.session.avatar,
+        gender: result.session.gender,
         languagePref: result.session.languagePref,
         is18Verified: result.session.is18Verified,
-        ageDeclarationAccepted: Boolean(ageDeclarationAccepted),
+        ageDeclarationAccepted: result.session.ageDeclarationAccepted,
         expiresAt: result.session.expiresAt,
       },
       disclaimer:
         'Guest credentials grant server-validated access to public rooms only. Guest sessions are temporary and do not provide absolute cryptographic anonymity against unlawful conduct.',
+    });
+  });
+
+  app.post('/api/guest/session/age-declaration', async (req, res) => {
+    const { token: bodyToken, guestToken, accepted, ageDeclarationAccepted } = req.body || {};
+    const authHeader = req.headers['authorization'];
+    const bearerToken =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : null;
+    const rawToken =
+      (typeof bodyToken === 'string' && bodyToken.trim()) ||
+      (typeof guestToken === 'string' && guestToken.trim()) ||
+      (bearerToken && bearerToken.startsWith('vx_gst_') ? bearerToken : null);
+
+    if (!rawToken) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: Valid guest session token is required.' });
+    }
+
+    const rawAccepted = accepted ?? ageDeclarationAccepted;
+    if (typeof rawAccepted !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'Bad Request: Boolean age declaration status is required.' });
+    }
+
+    const rotated = updateGuestAgeDeclaration(rawToken, rawAccepted);
+    if (!rotated.success || !rotated.session || !rotated.oldTokenHash) {
+      return res.status(401).json({ success: false, error: rotated.reason || 'Invalid or expired guest session' });
+    }
+
+    if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
+      try {
+        const dbRes = await fetch(
+          `${dbEnv.supabaseUrl}/rest/v1/guest_sessions?id=eq.${encodeURIComponent(rotated.session.id)}&session_token_hash=eq.${encodeURIComponent(rotated.oldTokenHash)}&is_revoked=eq.false`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+              'Prefer': 'return=representation',
+            },
+            body: JSON.stringify({
+              session_token_hash: rotated.session.tokenHash,
+              last_active_at: new Date().toISOString(),
+            }),
+          }
+        );
+        if (!dbRes.ok) {
+          return res.status(500).json({ success: false, error: `Database update failed (HTTP ${dbRes.status}).` });
+        }
+        const rows: any = await dbRes.json().catch(() => null);
+        if (!Array.isArray(rows) || rows.length !== 1) {
+          return res.status(401).json({ success: false, error: 'Unauthorized: Guest session is no longer active.' });
+        }
+      } catch {
+        return res.status(500).json({ success: false, error: 'Database connection error updating age declaration.' });
+      }
+    }
+
+    return res.json({
+      success: true,
+      session: {
+        id: rotated.session.id,
+        token: rotated.session.token,
+        nickname: rotated.session.nickname,
+        avatar: rotated.session.avatar,
+        gender: rotated.session.gender,
+        languagePref: rotated.session.languagePref,
+        is18Verified: rotated.session.is18Verified,
+        ageDeclarationAccepted: rotated.session.ageDeclarationAccepted,
+        expiresAt: rotated.session.expiresAt,
+      },
     });
   });
 
@@ -630,12 +710,12 @@ export function createExpressApp(dbEnvOverride?: {
     if (authResult.isGuestCaller && authResult.guestSession) {
       verifiedNickname = authResult.guestSession.nickname || 'Guest';
       verifiedAvatar = authResult.guestSession.avatar || '⚡';
-      verifiedGender = authResult.guestSession.gender || 'prefer_not_to_say';
+      verifiedGender = authResult.guestSession.gender;
     } else {
       const profile = await fetchMemberProfile(authResult.verifiedUserId, dbEnv);
       verifiedNickname = profile.nickname;
       verifiedAvatar = profile.avatar;
-      verifiedGender = undefined;
+      verifiedGender = authResult.memberGender;
     }
 
     updateRoomPresence(roomId, {

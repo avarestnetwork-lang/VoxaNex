@@ -391,16 +391,18 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
                 <h2 className={`font-bold text-sm tracking-tight truncate ${partnerGender.textColor}`}>
                   {partner.nickname}
                 </h2>
-                <span
-                  className="text-[9px] px-1.5 py-0.2 rounded border font-mono shrink-0 hidden xs:inline-block"
-                  style={{
-                    color: partnerGender.colorHex,
-                    borderColor: `${partnerGender.colorHex}50`,
-                    backgroundColor: `${partnerGender.colorHex}15`,
-                  }}
-                >
-                  {partnerGender.icon} {partnerGender.label}
-                </span>
+                {partnerGender.isDisclosed && partnerGender.icon && (
+                  <span
+                    className="text-[9px] px-1.5 py-0.2 rounded border font-mono shrink-0 hidden xs:inline-block"
+                    style={{
+                      color: partnerGender.colorHex,
+                      borderColor: `${partnerGender.colorHex}50`,
+                      backgroundColor: `${partnerGender.colorHex}15`,
+                    }}
+                  >
+                    {partnerGender.icon} {partnerGender.label}
+                  </span>
+                )}
                 <span className="text-[9px] text-slate-400 border border-slate-700/80 px-1 py-0.2 rounded bg-slate-800/40 shrink-0 hidden sm:inline-block">
                   {partner.isGuest ? 'Guest' : 'Member'}
                 </span>

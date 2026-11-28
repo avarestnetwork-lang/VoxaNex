@@ -1,6 +1,11 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { UserProfile, AppLanguage, UserGender } from '../types';
-import { authService, inspectRecoveryUrl } from '../services/authService';
+import {
+  authService,
+  inspectRecoveryUrl,
+  persistMemberAgeDeclaration,
+  clearPersistedMemberAgeDeclaration,
+} from '../services/authService';
 import { guestSessionService } from '../services/guestSessionService';
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 
@@ -13,6 +18,7 @@ interface AuthContextType {
   is18Verified: boolean;
   ageDeclarationAccepted: boolean;
   verify18: () => void;
+  confirmAgeDeclaration?: (accepted?: boolean) => Promise<{ success: boolean; error?: string }>;
   revoke18: () => void;
   setNickname: (nickname: string) => Promise<{ success: boolean; error?: string }>;
   setAvatar: (avatar: string) => Promise<{ success: boolean; error?: string }>;
@@ -95,6 +101,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isSupabaseActive = isSupabaseConfigured();
   const restoreSeqRef = useRef<number>(0);
   const isRecoveryModeRef = useRef<boolean>(false);
+  const latestUserRef = useRef<UserProfile>(user);
+  latestUserRef.current = user;
 
   // Restore authenticated session & inspect recovery callback on initial mount
   useEffect(() => {
@@ -170,6 +178,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           // Strictly clear only registered member sessions to preserve independent guest access
           setUser((curr) => {
             if (!curr.isGuest) {
+              clearPersistedMemberAgeDeclaration(curr.id);
               setHasActiveSession(false);
               try {
                 localStorage.removeItem('voxanex_user_profile');
@@ -273,10 +282,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         // 3. Neither member nor guest session present
         setHasActiveSession(false);
-        setUser((prev) => ({
-          ...prev,
-          ageDeclarationAccepted: prev.isGuest ? false : prev.ageDeclarationAccepted,
-        }));
+        if (isSupabaseActive) {
+          clearPersistedMemberAgeDeclaration();
+          try {
+            localStorage.removeItem('voxanex_user_profile');
+          } catch {
+            // ignore
+          }
+          setUser(createDefaultVisitorProfile());
+        } else {
+          setUser((prev) => ({
+            ...prev,
+            ageDeclarationAccepted: prev.isGuest ? false : prev.ageDeclarationAccepted,
+          }));
+        }
       } catch (err) {
         console.warn('[AuthContext] Session restoration error:', err);
         if (isMounted && restoreSeqRef.current === currentSeq) {
@@ -316,23 +335,102 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [user, hasActiveSession]);
 
   const verify18 = () => {
-    setUser((prev) => ({
-      ...prev,
-      ageDeclarationAccepted: true,
-      is18Verified: prev.isGuest ? false : prev.is18Verified,
-      verifiedAt: prev.isGuest ? undefined : prev.verifiedAt,
-      verificationMethod: prev.isGuest ? ('self_declaration' as const) : prev.verificationMethod,
-    }));
+    setUser((prev) => {
+      if (!prev.isGuest && prev.id) {
+        persistMemberAgeDeclaration(prev.id, true);
+      }
+      const next: UserProfile = {
+        ...prev,
+        ageDeclarationAccepted: true,
+        is18Verified: prev.isGuest ? false : prev.is18Verified,
+        verifiedAt: prev.isGuest ? undefined : prev.verifiedAt,
+        verificationMethod: prev.is18Verified
+          ? prev.verificationMethod
+          : ('self_declaration' as const),
+      };
+      latestUserRef.current = next;
+      return next;
+    });
+  };
+
+  const confirmAgeDeclaration = async (accepted: boolean = true): Promise<{ success: boolean; error?: string }> => {
+    const current = latestUserRef.current;
+    if (current.isGuest) {
+      const storedToken = guestSessionService.getStoredToken();
+      if (import.meta.env.DEV && storedToken?.startsWith('vx_gst_local_')) {
+        setUser((prev) => {
+          const next: UserProfile = {
+            ...prev,
+            ageDeclarationAccepted: Boolean(accepted),
+            is18Verified: false,
+            verifiedAt: undefined,
+            verificationMethod: accepted ? ('self_declaration' as const) : ('pending' as const),
+          };
+          latestUserRef.current = next;
+          return next;
+        });
+        return { success: true };
+      }
+
+      const res = await guestSessionService.updateAgeDeclaration(Boolean(accepted));
+      if (!res.success || !res.session) {
+        return { success: false, error: res.error || 'Failed to confirm 18+ age declaration.' };
+      }
+
+      setUser((prev) => {
+        const next: UserProfile = {
+          ...prev,
+          id: res.session!.id || prev.id,
+          nickname: res.session!.nickname || prev.nickname,
+          avatar: res.session!.avatar || prev.avatar,
+          gender: (res.session!.gender ?? prev.gender) as UserGender,
+          isGuest: true,
+          is18Verified: Boolean(res.session!.is18Verified),
+          ageDeclarationAccepted: Boolean(res.session!.ageDeclarationAccepted),
+          verifiedAt: undefined,
+          verificationMethod: res.session!.ageDeclarationAccepted ? ('self_declaration' as const) : ('pending' as const),
+        };
+        latestUserRef.current = next;
+        return next;
+      });
+      return { success: true };
+    }
+
+    if (!current.id) {
+      return { success: false, error: 'No active authenticated member session found.' };
+    }
+    persistMemberAgeDeclaration(current.id, Boolean(accepted));
+    setUser((prev) => {
+      const next: UserProfile = {
+        ...prev,
+        ageDeclarationAccepted: Boolean(accepted),
+        verificationMethod: prev.is18Verified
+          ? prev.verificationMethod
+          : accepted
+          ? ('self_declaration' as const)
+          : ('pending' as const),
+      };
+      latestUserRef.current = next;
+      return next;
+    });
+    return { success: true };
   };
 
   const revoke18 = () => {
-    setUser((prev) => ({
-      ...prev,
-      ageDeclarationAccepted: false,
-      is18Verified: false,
-      verifiedAt: undefined,
-      verificationMethod: 'pending' as const,
-    }));
+    setUser((prev) => {
+      if (!prev.isGuest && prev.id) {
+        clearPersistedMemberAgeDeclaration(prev.id);
+      }
+      const next: UserProfile = {
+        ...prev,
+        ageDeclarationAccepted: false,
+        is18Verified: false,
+        verifiedAt: undefined,
+        verificationMethod: 'pending' as const,
+      };
+      latestUserRef.current = next;
+      return next;
+    });
   };
 
   const setNickname = async (nickname: string): Promise<{ success: boolean; error?: string }> => {
@@ -384,25 +482,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     if (res.success && res.session) {
       ++restoreSeqRef.current;
-      setUser({
+      const nextGuest: UserProfile = {
         id: res.session.id,
         nickname: res.session.nickname,
         isGuest: true,
         is18Verified: false,
         ageDeclarationAccepted: Boolean(res.session.ageDeclarationAccepted),
         avatar: res.session.avatar,
-        gender: gender as UserGender,
+        gender: (res.session.gender ?? gender) as UserGender,
         languagePreference: res.session.languagePref,
         safeFilterEnabled: true,
         notificationSounds: true,
         createdAt: new Date().toISOString(),
-      });
+      };
+      latestUserRef.current = nextGuest;
+      setUser(nextGuest);
       setHasActiveSession(true);
       return { success: true };
     } else {
       if (import.meta.env.DEV) {
         ++restoreSeqRef.current;
-        setUser({
+        const devGuest: UserProfile = {
           id: `guest_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
           nickname: chosenNick,
           isGuest: true,
@@ -414,7 +514,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           safeFilterEnabled: true,
           notificationSounds: true,
           createdAt: new Date().toISOString(),
-        });
+        };
+        latestUserRef.current = devGuest;
+        setUser(devGuest);
         setHasActiveSession(true);
         return { success: true };
       }
@@ -427,6 +529,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const res = await authService.login(email, password);
     if (res.success && res.user) {
       ++restoreSeqRef.current;
+      latestUserRef.current = res.user;
       setUser(res.user);
       setHasActiveSession(true);
       return { success: true };
@@ -440,6 +543,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (res.success) {
       if (res.user) {
         ++restoreSeqRef.current;
+        latestUserRef.current = res.user;
         setUser(res.user);
         setHasActiveSession(true);
       }
@@ -514,6 +618,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async (): Promise<{ success: boolean; error?: string }> => {
     if (!user.isGuest) {
+      clearPersistedMemberAgeDeclaration(user.id);
       try {
         await authService.logout();
       } catch (err: any) {
@@ -536,8 +641,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // ignore
     }
 
+    const visitor = createDefaultVisitorProfile();
+    latestUserRef.current = visitor;
     setHasActiveSession(false);
-    setUser(createDefaultVisitorProfile());
+    setUser(visitor);
 
     return { success: true };
   };
@@ -591,6 +698,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         is18Verified: user.is18Verified,
         ageDeclarationAccepted: Boolean(user.ageDeclarationAccepted),
         verify18,
+        confirmAgeDeclaration,
         revoke18,
         setNickname,
         setAvatar,

@@ -4,7 +4,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { usePrivateChat } from '../context/PrivateChatContext';
 import { ROOMS_CONFIG } from '../config/voxanexConfig';
-import { ChatMessage, Room } from '../types';
+import { ChatMessage, Room, RoomBroadcast } from '../types';
 import { formatDhakaTime } from '../utils/date';
 import { databaseService, isCanonicalRoomId } from '../services/databaseService';
 import { guestSessionService } from '../services/guestSessionService';
@@ -32,6 +32,8 @@ import { Button } from '../components/ui/Button';
 import { SEOHead } from '../components/common/SEOHead';
 import { PrivateChatPane } from '../components/chat/PrivateChatPane';
 import { AdPlacementBox } from '../components/ads/AdPlacementBox';
+import { broadcastService } from '../services/broadcastService';
+import { FloatingBroadcastViewer } from '../components/chat/FloatingBroadcastViewer';
 import {
   messagingService,
   RealtimePresenceMember,
@@ -67,6 +69,10 @@ import {
   Video,
   Shuffle,
   Globe2,
+  Camera,
+  Radio,
+  Film,
+  Repeat,
 } from 'lucide-react';
 
 interface ExtendedChatMessage extends ChatMessage {
@@ -192,8 +198,9 @@ export async function revalidateRoomSessionAndAccess(
       return { status: 'invalid', reason: 'Guest identity changed.' };
     }
 
+    // Enforce adult-room eligibility strictly from server-validated token claims (never trust localStorage override)
     const hasVerifiedAdultAccess = Boolean(
-      check.session.is18Verified || check.session.ageDeclarationAccepted || params.hasLocalAgeAccess
+      check.session.is18Verified || check.session.ageDeclarationAccepted
     );
     if (params.roomIs18Plus && !hasVerifiedAdultAccess) {
       return { status: 'denied', reason: 'Adult room access verification required.' };
@@ -445,7 +452,7 @@ export function createRoomPresenceLifecycle(
 }
 
 export const getGenderInfo = (gender?: string) => {
-  const norm = (gender || 'male').toLowerCase();
+  const norm = typeof gender === 'string' ? gender.trim().toLowerCase() : '';
   switch (norm) {
     case 'female':
       return {
@@ -454,6 +461,16 @@ export const getGenderInfo = (gender?: string) => {
         textColor: 'text-[#FF69B4]',
         colorHex: '#FF69B4',
         badgeBg: 'bg-[#FF69B4]/15 border-[#FF69B4]/30',
+        isDisclosed: true,
+      };
+    case 'male':
+      return {
+        label: 'Male',
+        icon: '♂',
+        textColor: 'text-[#3498DB]',
+        colorHex: '#3498DB',
+        badgeBg: 'bg-[#3498DB]/15 border-[#3498DB]/30',
+        isDisclosed: true,
       };
     case 'couple':
       return {
@@ -462,6 +479,7 @@ export const getGenderInfo = (gender?: string) => {
         textColor: 'text-[#9B59B6]',
         colorHex: '#9B59B6',
         badgeBg: 'bg-[#9B59B6]/15 border-[#9B59B6]/30',
+        isDisclosed: true,
       };
     case 'other':
     case 'non_binary':
@@ -471,15 +489,25 @@ export const getGenderInfo = (gender?: string) => {
         textColor: 'text-[#20B2AA]',
         colorHex: '#20B2AA',
         badgeBg: 'bg-[#20B2AA]/15 border-[#20B2AA]/30',
+        isDisclosed: true,
       };
-    case 'male':
+    case 'prefer_not_to_say':
+      return {
+        label: 'Prefer not to say',
+        icon: '',
+        textColor: 'text-slate-200',
+        colorHex: '#94A3B8',
+        badgeBg: 'bg-slate-800/60 border-slate-700',
+        isDisclosed: false,
+      };
     default:
       return {
-        label: norm === 'prefer_not_to_say' ? 'Member' : 'Male',
-        icon: '♂',
-        textColor: 'text-[#3498DB]',
-        colorHex: '#3498DB',
-        badgeBg: 'bg-[#3498DB]/15 border-[#3498DB]/30',
+        label: '',
+        icon: '',
+        textColor: 'text-slate-200',
+        colorHex: '#94A3B8',
+        badgeBg: 'bg-slate-800/60 border-slate-700',
+        isDisclosed: false,
       };
   }
 };
@@ -490,6 +518,7 @@ export const getGenderColor = (gender?: string): string => {
 
 export const GenderBadge = ({ gender }: { gender?: string }) => {
   const g = getGenderInfo(gender);
+  if (!g.isDisclosed || !g.icon) return null;
   return (
     <span
       className={`text-xs font-bold ${g.textColor} ${g.badgeBg} border px-1.5 py-0.5 rounded ml-1.5 inline-flex items-center gap-1 select-none`}
@@ -503,6 +532,120 @@ export const GenderBadge = ({ gender }: { gender?: string }) => {
 
 export function getExploreRoomsForSlug(activeSlug: string): Room[] {
   return ROOMS_CONFIG.filter((r) => r.slug !== activeSlug);
+}
+
+/**
+ * Pure room-scoped message state reconciler ensuring delayed fetches or previous-room
+ * messages never leak across room boundaries and duplicate IDs/nonces are deduplicated.
+ */
+export function reconcileRoomMessages(params: {
+  prevMessages: any[];
+  incomingMessages: any[];
+  capturedRoomId: string;
+  activeRoomId: string;
+  mode: 'history_initial' | 'history_older' | 'realtime_append';
+}): any[] | null {
+  const { prevMessages, incomingMessages, capturedRoomId, activeRoomId, mode } = params;
+  if (!capturedRoomId || capturedRoomId !== activeRoomId) {
+    return null;
+  }
+
+  const belongsToCapturedRoom = (m: any) =>
+    !m?.roomId || m.roomId === capturedRoomId || !String(m.roomId).startsWith('room-');
+
+  if (mode === 'realtime_append') {
+    let next = prevMessages.filter(belongsToCapturedRoom);
+    for (const rawMsg of incomingMessages) {
+      if (!rawMsg || (rawMsg.roomId && String(rawMsg.roomId).startsWith('room-') && rawMsg.roomId !== capturedRoomId)) {
+        continue;
+      }
+      const normalizedIncoming = {
+        ...rawMsg,
+        roomId: rawMsg.roomId || capturedRoomId,
+        status: rawMsg.status || ('delivered' as const),
+      };
+      if (next.some((m) => m.id === normalizedIncoming.id)) {
+        continue;
+      }
+      if (normalizedIncoming.clientNonce && next.some((m) => m.clientNonce === normalizedIncoming.clientNonce)) {
+        next = next.map((m) =>
+          m.clientNonce === normalizedIncoming.clientNonce
+            ? {
+                ...normalizedIncoming,
+                linkPreview: m.linkPreview || normalizedIncoming.linkPreview,
+                mediaUrl: m.mediaUrl || normalizedIncoming.mediaUrl,
+                mediaType: m.mediaType || normalizedIncoming.mediaType,
+              }
+            : m
+        );
+        continue;
+      }
+      const pendingMatch = next.find(
+        (m) =>
+          m.status === 'sending' &&
+          m.senderId === normalizedIncoming.senderId &&
+          m.content === normalizedIncoming.content
+      );
+      if (pendingMatch) {
+        next = next.map((m) =>
+          m.id === pendingMatch.id
+            ? {
+                ...normalizedIncoming,
+                linkPreview: m.linkPreview || normalizedIncoming.linkPreview,
+                mediaUrl: m.mediaUrl || normalizedIncoming.mediaUrl,
+                mediaType: m.mediaType || normalizedIncoming.mediaType,
+              }
+            : m
+        );
+        continue;
+      }
+      next = [...next, normalizedIncoming];
+    }
+    return next;
+  }
+
+  const cleanIncoming = incomingMessages
+    .filter((m) => m && belongsToCapturedRoom(m))
+    .map((m) => ({
+      ...m,
+      roomId: m.roomId || capturedRoomId,
+      status: 'delivered' as const,
+    }));
+
+  const currentRoomMsgs = prevMessages.filter(
+    (m) => (mode === 'history_initial' ? m.id !== 'sys-welcome' : true) && belongsToCapturedRoom(m)
+  );
+  const combined = [...cleanIncoming, ...currentRoomMsgs];
+  const unique = Array.from(new Map(combined.map((m) => [m.id, m])).values());
+  return unique.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+}
+
+/**
+ * Pure presence roster authority resolver:
+ * - Rejects updates from inactive/previous rooms
+ * - Makes Supabase Realtime Presence authoritative (including empty `[]` syncs)
+ * - Prevents isolate-local Worker SSE/HTTP presence responses from overwriting or resurrecting members
+ */
+export function resolvePresenceRosterUpdate(params: {
+  source: 'realtime' | 'worker_sse' | 'worker_http';
+  isRealtimeAuthoritative: boolean;
+  capturedRoomId: string;
+  activeRoomId: string;
+  members: RealtimePresenceMember[] | null | undefined;
+}): RealtimePresenceMember[] | null {
+  const { source, isRealtimeAuthoritative, capturedRoomId, activeRoomId, members } = params;
+  if (!capturedRoomId || capturedRoomId !== activeRoomId || !Array.isArray(members)) {
+    return null;
+  }
+  if (isRealtimeAuthoritative && source !== 'realtime') {
+    return null;
+  }
+  const deduped = new Map<string, RealtimePresenceMember>();
+  for (const member of members) {
+    if (!member?.id) continue;
+    deduped.set(member.id, member);
+  }
+  return Array.from(deduped.values());
 }
 
 export const PublicChatPage: React.FC = () => {
@@ -585,7 +728,7 @@ export const PublicChatPage: React.FC = () => {
   const [inputText, setInputText] = useState('');
   const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'connected' | 'reconnecting' | 'disconnected'>('connecting');
   const [onlineMembers, setOnlineMembers] = useState<RealtimePresenceMember[]>(() => {
-    if (user?.id && user?.onlineVisibility !== 'stealth_invisible') {
+    if (!isSupabaseConfigured() && user?.id && user?.onlineVisibility !== 'stealth_invisible') {
       return [
         {
           id: user.id,
@@ -602,11 +745,145 @@ export const PublicChatPage: React.FC = () => {
   const [typers, setTypers] = useState<string[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [hasMoreHistory, setHasMoreHistory] = useState(true);
+  const activeRoomIdRef = useRef<string>(activeRoom.id);
+  activeRoomIdRef.current = activeRoom.id;
+  const historyReqSeqRef = useRef<number>(0);
 
   // Chatroom View State & Sidebar Tabs
-  const [sidebarTab, setSidebarTab] = useState<'users' | 'private' | 'rooms'>('users');
+  const [sidebarTab, setSidebarTab] = useState<'users' | 'private' | 'rooms' | 'broadcast'>('users');
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
+
+  // Room Live Broadcast (Cloudflare Calls SFU) State
+  const [roomBroadcasts, setRoomBroadcasts] = useState<RoomBroadcast[]>([]);
+  const [sfuConfigured, setSfuConfigured] = useState(false);
+  const [activeViewerBroadcast, setActiveViewerBroadcast] = useState<RoomBroadcast | null>(null);
+  const [isMyBroadcastActive, setIsMyBroadcastActive] = useState(false);
+  const [isStartingBroadcast, setIsStartingBroadcast] = useState(false);
+  const [broadcastActionMsg, setBroadcastActionMsg] = useState<string | null>(null);
+  const [previewVideoFile, setPreviewVideoFile] = useState<File | null>(null);
+  const [isPreviewingBroadcast, setIsPreviewingBroadcast] = useState(false);
+  const videoFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Poll / fetch live broadcasts in current room
+  useEffect(() => {
+    let cancel = false;
+    async function loadBroadcasts() {
+      const res = await broadcastService.fetchRoomBroadcasts(activeRoom.id);
+      if (!cancel) {
+        setSfuConfigured(res.sfuConfigured);
+        setRoomBroadcasts(res.broadcasts || []);
+        const myActive = res.broadcasts?.some((b) => b.broadcasterId === user.id && b.status === 'live');
+        setIsMyBroadcastActive(Boolean(myActive));
+      }
+    }
+    loadBroadcasts();
+    const interval = setInterval(loadBroadcasts, 7000);
+    return () => {
+      cancel = true;
+      clearInterval(interval);
+    };
+  }, [activeRoom.id, user.id]);
+
+  const handleSelectLocalVideoClick = () => {
+    if (user.isGuest) {
+      setBroadcastActionMsg('Guests cannot start broadcasts. Please log in with a registered account.');
+      return;
+    }
+    setBroadcastActionMsg(null);
+    videoFileInputRef.current?.click();
+  };
+
+  const handleVideoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+
+    const lower = file.name.toLowerCase();
+    const isMp4OrWebm =
+      file.type === 'video/mp4' ||
+      file.type === 'video/webm' ||
+      lower.endsWith('.mp4') ||
+      lower.endsWith('.webm');
+
+    if (!isMp4OrWebm) {
+      setBroadcastActionMsg('Please select a valid local MP4 or WebM video file.');
+      return;
+    }
+
+    setPreviewVideoFile(file);
+    setIsPreviewingBroadcast(true);
+    setBroadcastActionMsg(null);
+  };
+
+  const handleGoLiveWithVideo = async () => {
+    if (!previewVideoFile) return;
+    if (user.isGuest) {
+      setBroadcastActionMsg('Guests cannot start broadcasts. Please log in with a registered account.');
+      return;
+    }
+    setIsStartingBroadcast(true);
+    setBroadcastActionMsg(null);
+    const res = await broadcastService.startBroadcast(activeRoom.id, {
+      sourceType: 'local_video',
+      videoFileName: previewVideoFile.name,
+    });
+    setIsStartingBroadcast(false);
+    if (res.success && res.broadcast) {
+      setRoomBroadcasts((prev) => [res.broadcast!, ...prev.filter((b) => b.id !== res.broadcast!.id)]);
+      setIsMyBroadcastActive(true);
+      setActiveViewerBroadcast(res.broadcast);
+      setIsPreviewingBroadcast(false);
+    } else if (res.unavailable) {
+      setBroadcastActionMsg(
+        res.error ||
+          'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured in this Worker environment.'
+      );
+    } else {
+      setBroadcastActionMsg(res.error || 'Failed to start broadcast.');
+    }
+  };
+
+  const handleStartCameraBroadcast = async () => {
+    if (user.isGuest) {
+      setBroadcastActionMsg('Guests cannot start broadcasts. Please log in with a registered account.');
+      return;
+    }
+    setIsStartingBroadcast(true);
+    setBroadcastActionMsg(null);
+    const res = await broadcastService.startBroadcast(activeRoom.id, {
+      sourceType: 'camera',
+    });
+    setIsStartingBroadcast(false);
+    if (res.success && res.broadcast) {
+      setRoomBroadcasts((prev) => [res.broadcast!, ...prev.filter((b) => b.id !== res.broadcast!.id)]);
+      setIsMyBroadcastActive(true);
+      setActiveViewerBroadcast(res.broadcast);
+      setIsPreviewingBroadcast(false);
+      setPreviewVideoFile(null);
+    } else if (res.unavailable) {
+      setBroadcastActionMsg(
+        res.error ||
+          'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured in this Worker environment.'
+      );
+    } else {
+      setBroadcastActionMsg(res.error || 'Failed to start broadcast.');
+    }
+  };
+
+  const handleEndMyBroadcast = async () => {
+    const myBroadcast = roomBroadcasts.find((b) => b.broadcasterId === user.id && b.status === 'live');
+    if (myBroadcast) {
+      await broadcastService.endBroadcast(myBroadcast.id);
+      setRoomBroadcasts((prev) => prev.filter((b) => b.id !== myBroadcast.id));
+      setIsMyBroadcastActive(false);
+      if (activeViewerBroadcast?.id === myBroadcast.id) {
+        setActiveViewerBroadcast(null);
+      }
+    }
+    setPreviewVideoFile(null);
+    setIsPreviewingBroadcast(false);
+  };
 
   // Direct conversations list for the Private tab
   const [directConversations, setDirectConversations] = useState<
@@ -684,98 +961,96 @@ export const PublicChatPage: React.FC = () => {
     isNearBottomRef.current = scrollHeight - scrollTop - clientHeight < 120;
   };
 
-  // 1. Initial message history load with deduplication
+  // 1. Initial message history load with strict room isolation & deduplication
   useEffect(() => {
     if (!canAccessRoom) return;
     let cancel = false;
+    const capturedRoomId = activeRoom.id;
+    const capturedRoomNameEn = activeRoom.name.en;
+    const capturedRoomNameBn = activeRoom.name.bn;
+    const reqSeq = ++historyReqSeqRef.current;
+
+    // Immediately clear previous room messages, typers, and pagination cursor on room change
+    setMessages([]);
+    setTypers([]);
+    setHasMoreHistory(true);
+    setLoadingHistory(true);
+
     async function loadHistory() {
-      setLoadingHistory(true);
-      const res = await messagingService.fetchRoomHistory(activeRoom.id, 50);
-      if (!cancel) {
-        if (res.success && res.messages.length > 0) {
-          const fetchedMessages = res.messages.map((m) => ({ ...m, status: 'delivered' as const }));
-          setMessages((prev) => {
-            const combined = [...fetchedMessages, ...prev];
-            const unique = Array.from(new Map(combined.map((m) => [m.id, m])).values());
-            return unique.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+      const res = await messagingService.fetchRoomHistory(capturedRoomId, 50);
+      if (cancel || activeRoomIdRef.current !== capturedRoomId || historyReqSeqRef.current !== reqSeq) {
+        return;
+      }
+      if (res.success && res.messages.length > 0) {
+        setMessages((prev) => {
+          const next = reconcileRoomMessages({
+            prevMessages: prev,
+            incomingMessages: res.messages,
+            capturedRoomId,
+            activeRoomId: activeRoomIdRef.current,
+            mode: 'history_initial',
           });
-        } else if (res.messages.length === 0) {
-          setMessages([
+          return next ?? prev;
+        });
+        setHasMoreHistory(res.messages.length >= 50);
+      } else {
+        setHasMoreHistory(false);
+        setMessages((prev) => {
+          const currentRoomLiveMsgs = prev.filter(
+            (m) => m.id !== 'sys-welcome' && (!m.roomId || m.roomId === capturedRoomId || !m.roomId.startsWith('room-'))
+          );
+          if (currentRoomLiveMsgs.length > 0) {
+            return currentRoomLiveMsgs;
+          }
+          return [
             {
               id: 'sys-welcome',
-              roomId: activeRoom.id,
+              roomId: capturedRoomId,
               senderId: 'system',
               senderNickname: 'ChatLustora Guard',
               senderAvatar: '🛡️',
               content:
                 language === 'bn'
-                  ? `স্বাগতম "${activeRoom.name.bn}" চ্যাটরুমে! সবাইকে পারস্পরিক শ্রদ্ধা প্রদর্শন করুন। ক্লিক করে যেকোনো ইউজারের সাথে প্রাইভেট চ্যাট শুরু করুন।`
-                  : `Welcome to "${activeRoom.name.en}". Follow community guidelines. Click any user to open a private 1-on-1 chat.`,
+                  ? `স্বাগতম "${capturedRoomNameBn}" চ্যাটরুমে! সবাইকে পারস্পরিক শ্রদ্ধা প্রদর্শন করুন। ক্লিক করে যেকোনো ইউজারের সাথে প্রাইভেট চ্যাট শুরু করুন।`
+                  : `Welcome to "${capturedRoomNameEn}". Follow community guidelines. Click any user to open a private 1-on-1 chat.`,
               timestamp: new Date().toISOString(),
               isSystem: true,
               status: 'delivered',
             },
-          ]);
-        }
-        setLoadingHistory(false);
-        setTimeout(() => scrollToBottom(false), 50);
+          ];
+        });
       }
+      setLoadingHistory(false);
+      setTimeout(() => {
+        if (!cancel && activeRoomIdRef.current === capturedRoomId) {
+          scrollToBottom(false);
+        }
+      }, 50);
     }
     loadHistory();
     return () => {
       cancel = true;
     };
-  }, [canAccessRoom, activeRoom.id, language, scrollToBottom]);
+  }, [canAccessRoom, activeRoom.id, activeRoom.name.en, activeRoom.name.bn, language, scrollToBottom]);
 
   // 2. Realtime SSE & Supabase Realtime stream subscription
   useEffect(() => {
     if (!canAccessRoom) return;
-    const unsubscribe = messagingService.subscribeToRoom(activeRoom.id, {
+    const capturedRoomId = activeRoom.id;
+    const realtimeAuthoritative = isSupabaseConfigured();
+
+    const unsubscribe = messagingService.subscribeToRoom(capturedRoomId, {
       onMessage: (newMsg) => {
+        if (activeRoomIdRef.current !== capturedRoomId) return;
         setMessages((prev) => {
-          // 1. Deduplicate by exact confirmed message ID
-          if (prev.some((m) => m.id === newMsg.id)) {
-            return prev;
-          }
-
-          // 2. Reconcile optimistic message by clientNonce
-          if (newMsg.clientNonce && prev.some((m) => m.clientNonce === newMsg.clientNonce)) {
-            return prev.map((m) =>
-              m.clientNonce === newMsg.clientNonce
-                ? {
-                    ...newMsg,
-                    status: 'delivered',
-                    linkPreview: m.linkPreview || newMsg.linkPreview,
-                    mediaUrl: m.mediaUrl || newMsg.mediaUrl,
-                    mediaType: m.mediaType || newMsg.mediaType,
-                  }
-                : m
-            );
-          }
-
-          // 3. Reconcile optimistic message by matching sender and content in 'sending' status
-          const pendingMatch = prev.find(
-            (m) =>
-              m.status === 'sending' &&
-              m.senderId === newMsg.senderId &&
-              m.content === newMsg.content
-          );
-          if (pendingMatch) {
-            return prev.map((m) =>
-              m.id === pendingMatch.id
-                ? {
-                    ...newMsg,
-                    status: 'delivered',
-                    linkPreview: m.linkPreview || newMsg.linkPreview,
-                    mediaUrl: m.mediaUrl || newMsg.mediaUrl,
-                    mediaType: m.mediaType || newMsg.mediaType,
-                  }
-                : m
-            );
-          }
-
-          // 4. Genuine incoming message
-          return [...prev, { ...newMsg, status: 'delivered' }];
+          const next = reconcileRoomMessages({
+            prevMessages: prev,
+            incomingMessages: [newMsg],
+            capturedRoomId,
+            activeRoomId: activeRoomIdRef.current,
+            mode: 'realtime_append',
+          });
+          return next ?? prev;
         });
 
         // Only auto-scroll if near bottom
@@ -784,21 +1059,23 @@ export const PublicChatPage: React.FC = () => {
         }
       },
       onPresence: (members) => {
-        console.log('[DIAGNOSTIC] presence_sync_received', { roomId: activeRoom.id, count: members?.length || 0 });
-        if (Array.isArray(members)) {
-          setOnlineMembers((prev) => {
-            if (members.length === 0 && user?.id) {
-              return prev;
-            }
-            return members;
-          });
+        const nextMembers = resolvePresenceRosterUpdate({
+          source: 'worker_sse',
+          isRealtimeAuthoritative: realtimeAuthoritative,
+          capturedRoomId,
+          activeRoomId: activeRoomIdRef.current,
+          members,
+        });
+        if (nextMembers !== null) {
+          setOnlineMembers(nextMembers);
         }
-        console.log('[DIAGNOSTIC] active_user_list_updated', { count: members?.length || 0 });
       },
       onTyping: (activeTypers) => {
+        if (activeRoomIdRef.current !== capturedRoomId) return;
         setTypers(activeTypers.filter((name) => name !== user.nickname));
       },
       onStatusChange: (status) => {
+        if (activeRoomIdRef.current !== capturedRoomId) return;
         setConnectionStatus(status);
       },
     });
@@ -818,6 +1095,23 @@ export const PublicChatPage: React.FC = () => {
     const capturedRoomId = activeRoom.id;
     const capturedRoomSlug = activeRoom.slug;
     const capturedRoomIs18Plus = activeRoom.is18Plus;
+    const realtimeAuthoritative = isSupabaseConfigured();
+
+    // Clear previous room roster on room switch so stale participants never linger
+    setOnlineMembers(
+      !realtimeAuthoritative && !isStealth
+        ? [
+            {
+              id: capturedUserId,
+              nickname: user.nickname || 'You',
+              avatar: user.avatar || '👤',
+              isGuest: capturedIsGuest,
+              gender: user.gender,
+              lastSeen: Date.now(),
+            },
+          ]
+        : []
+    );
 
     const isStillCurrentContext = () =>
       isMounted &&
@@ -858,8 +1152,16 @@ export const PublicChatPage: React.FC = () => {
             onlineVisibility: user.onlineVisibility,
           },
           (members) => {
-            if (isMounted && Array.isArray(members) && (members.length > 0 || isStealth)) {
-              setOnlineMembers(members);
+            if (!isMounted) return;
+            const nextMembers = resolvePresenceRosterUpdate({
+              source: 'realtime',
+              isRealtimeAuthoritative: realtimeAuthoritative,
+              capturedRoomId,
+              activeRoomId: activeRoomIdRef.current,
+              members,
+            });
+            if (nextMembers !== null) {
+              setOnlineMembers(nextMembers);
             }
           }
         ),
@@ -873,15 +1175,16 @@ export const PublicChatPage: React.FC = () => {
             isGuest: capturedIsGuest,
             gender: user.gender,
           });
-          if (isMounted && Array.isArray(members) && members.length > 0) {
-            setOnlineMembers((prev) => {
-              // Merge gracefully without wiping out real-time presence
-              const merged = [...members];
-              prev.forEach((m) => {
-                if (!merged.some((x) => x.id === m.id)) merged.push(m);
-              });
-              return merged;
-            });
+          if (!isMounted) return;
+          const nextMembers = resolvePresenceRosterUpdate({
+            source: 'worker_http',
+            isRealtimeAuthoritative: realtimeAuthoritative,
+            capturedRoomId,
+            activeRoomId: activeRoomIdRef.current,
+            members,
+          });
+          if (nextMembers !== null) {
+            setOnlineMembers(nextMembers);
           }
         } catch (err) {
           console.warn('Presence heartbeat non-fatal error:', err);
@@ -898,7 +1201,19 @@ export const PublicChatPage: React.FC = () => {
       isMounted = false;
       lifecycle.dispose();
     };
-  }, [canAccessRoom, activeRoom.id, activeRoom.slug, activeRoom.is18Plus, user, navigate]);
+  }, [
+    canAccessRoom,
+    activeRoom.id,
+    activeRoom.slug,
+    activeRoom.is18Plus,
+    user.id,
+    user.nickname,
+    user.avatar,
+    user.isGuest,
+    user.gender,
+    user.onlineVisibility,
+    navigate,
+  ]);
 
   // Handle typing input with mention autocomplete detection
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1085,17 +1400,30 @@ export const PublicChatPage: React.FC = () => {
     const prevScrollHeight = container?.scrollHeight || 0;
     const prevScrollTop = container?.scrollTop || 0;
 
+    const capturedRoomId = activeRoom.id;
+    const reqSeq = historyReqSeqRef.current;
     const oldestTimestamp = messages[0].timestamp;
     setLoadingHistory(true);
 
-    const res = await messagingService.fetchRoomHistory(activeRoom.id, 30, oldestTimestamp);
+    const res = await messagingService.fetchRoomHistory(capturedRoomId, 30, oldestTimestamp);
+    if (activeRoomIdRef.current !== capturedRoomId || historyReqSeqRef.current !== reqSeq) {
+      return;
+    }
+
     if (res.success && res.messages.length > 0) {
-      const fetchedMessages = res.messages.map((m) => ({ ...m, status: 'delivered' as const }));
       setMessages((prev) => {
-        const combined = [...fetchedMessages, ...prev];
-        const unique = Array.from(new Map(combined.map((m) => [m.id, m])).values());
-        return unique.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+        const next = reconcileRoomMessages({
+          prevMessages: prev,
+          incomingMessages: res.messages,
+          capturedRoomId,
+          activeRoomId: activeRoomIdRef.current,
+          mode: 'history_older',
+        });
+        return next ?? prev;
       });
+      if (res.messages.length < 30) {
+        setHasMoreHistory(false);
+      }
 
       // Restore exact scroll offset
       requestAnimationFrame(() => {
@@ -1196,6 +1524,9 @@ export const PublicChatPage: React.FC = () => {
   };
 
   const handleLeaveRoom = () => {
+    if (user.onlineVisibility !== 'stealth_invisible') {
+      messagingService.leaveRoom(activeRoom.id, user.id);
+    }
     databaseService.broadcastPresence(activeRoom.id, {
       type: 'presence',
       payload: { id: user.id, status: 'offline' },
@@ -1514,6 +1845,10 @@ export const PublicChatPage: React.FC = () => {
                     );
                   }
 
+                  const senderMember = onlineMembers.find((m) => m.id === msg.senderId);
+                  const senderGender = senderMember?.gender ?? (isMe ? user.gender : undefined);
+                  const senderIsGuest = senderMember?.isGuest ?? (isMe ? user.isGuest : undefined);
+
                   // Normal message row with alternating subtle background
                   return (
                     <div
@@ -1532,6 +1867,8 @@ export const PublicChatPage: React.FC = () => {
                             id: msg.senderId,
                             nickname: msg.senderNickname,
                             avatar: msg.senderAvatar,
+                            gender: senderGender,
+                            isGuest: senderIsGuest,
                           })
                         }
                         className="w-8 h-8 rounded-xl bg-slate-800 border border-slate-700/80 flex items-center justify-center text-sm shrink-0 select-none hover:scale-105 hover:border-cyan-500 transition-all cursor-pointer shadow-sm"
@@ -1553,19 +1890,19 @@ export const PublicChatPage: React.FC = () => {
                                   id: msg.senderId,
                                   nickname: msg.senderNickname,
                                   avatar: msg.senderAvatar,
+                                  gender: senderGender,
+                                  isGuest: senderIsGuest,
                                 })
                               }
                               className={`font-bold text-xs truncate hover:underline cursor-pointer text-left ${getGenderColor(
-                                onlineMembers.find((m) => m.id === msg.senderId)?.gender
+                                senderGender
                               )}`}
                             >
                               {msg.senderNickname}
                             </button>
 
                             {/* Gender sign */}
-                            <GenderBadge
-                              gender={onlineMembers.find((m) => m.id === msg.senderId)?.gender}
-                            />
+                            <GenderBadge gender={senderGender} />
 
                             {isMe && (
                               <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-violet-950 text-violet-300 border border-violet-800">
@@ -1870,11 +2207,11 @@ export const PublicChatPage: React.FC = () => {
         >
           {/* Complete Users/Participants Panel - 100% Ad-Free Internally with its own border */}
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#0c1220]">
-            <div className="p-3 border-b border-slate-800 bg-[#090d18] flex items-center justify-between">
-              <div className="flex items-center gap-1 bg-[#101729] p-1 rounded-xl border border-slate-800">
+            <div className="p-2.5 border-b border-slate-800 bg-[#090d18] flex items-center justify-between gap-1">
+              <div className="flex items-center gap-1 bg-[#101729] p-0.5 rounded-xl border border-slate-800 flex-1 min-w-0 overflow-x-auto">
                 <button
                   onClick={() => setSidebarTab('users')}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
                     sidebarTab === 'users'
                       ? 'bg-cyan-600 text-white'
                       : 'text-slate-400 hover:text-white'
@@ -1884,7 +2221,7 @@ export const PublicChatPage: React.FC = () => {
                 </button>
                 <button
                   onClick={() => setSidebarTab('private')}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer relative ${
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer relative shrink-0 ${
                     sidebarTab === 'private'
                       ? 'bg-violet-600 text-white'
                       : 'text-slate-400 hover:text-white'
@@ -1897,13 +2234,26 @@ export const PublicChatPage: React.FC = () => {
                 </button>
                 <button
                   onClick={() => setSidebarTab('rooms')}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
                     sidebarTab === 'rooms'
                       ? 'bg-cyan-600 text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
                   Rooms
+                </button>
+                <button
+                  onClick={() => setSidebarTab('broadcast')}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer relative shrink-0 flex items-center gap-1 ${
+                    sidebarTab === 'broadcast'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span>Broadcast</span>
+                  {roomBroadcasts.length > 0 && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  )}
                 </button>
               </div>
 
@@ -1912,7 +2262,7 @@ export const PublicChatPage: React.FC = () => {
                 type="button"
                 aria-label="Close participants sidebar"
                 onClick={() => setShowMobileSidebar(false)}
-                className="lg:hidden p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                className="lg:hidden p-1.5 text-slate-400 hover:text-white cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1954,6 +2304,20 @@ export const PublicChatPage: React.FC = () => {
                         <span className={`font-bold truncate text-xs ${getGenderColor(user?.gender)}`}>
                           {user?.nickname || 'You'}
                         </span>
+                        {isMyBroadcastActive && (
+                          <span
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const myB = roomBroadcasts.find((b) => b.broadcasterId === user.id && b.status === 'live');
+                              if (myB) setActiveViewerBroadcast(myB);
+                            }}
+                            className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-950/80 border border-emerald-500/60 text-emerald-400 text-[10px] font-bold hover:bg-emerald-900/80 transition-colors shadow-sm cursor-pointer shrink-0"
+                            title="Your active broadcast"
+                          >
+                            <Camera className="w-3 h-3 text-emerald-400 animate-pulse" />
+                            <span>LIVE</span>
+                          </span>
+                        )}
                       </div>
                       <GenderBadge gender={user?.gender} />
                     </div>
@@ -1977,38 +2341,56 @@ export const PublicChatPage: React.FC = () => {
                   {/* Active room members */}
                   {filteredMembers
                     .filter((m) => m.id !== user.id)
-                    .map((member) => (
-                      <div
-                        key={member.id}
-                        onClick={(e) => handleUserClick(e, member)}
-                        className="p-2.5 rounded-xl bg-[#101729] hover:bg-[#151f38] border border-slate-800/80 hover:border-cyan-500/50 transition-all cursor-pointer group shadow-sm"
-                      >
-                        <div className="flex items-center justify-between gap-1.5 mb-1">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="text-lg select-none shrink-0 group-hover:scale-110 transition-transform">
-                              {member.avatar || '👤'}
+                    .map((member) => {
+                      const memberBroadcast = roomBroadcasts.find(
+                        (b) => b.broadcasterId === member.id && b.status === 'live'
+                      );
+                      return (
+                        <div
+                          key={member.id}
+                          onClick={(e) => handleUserClick(e, member)}
+                          className="p-2.5 rounded-xl bg-[#101729] hover:bg-[#151f38] border border-slate-800/80 hover:border-cyan-500/50 transition-all cursor-pointer group shadow-sm"
+                        >
+                          <div className="flex items-center justify-between gap-1.5 mb-1">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-lg select-none shrink-0 group-hover:scale-110 transition-transform">
+                                {member.avatar || '👤'}
+                              </span>
+                              <span
+                                className={`font-semibold truncate text-xs group-hover:underline ${getGenderColor(
+                                  member.gender
+                                )}`}
+                              >
+                                {member.nickname}
+                              </span>
+                              {memberBroadcast && (
+                                <span
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveViewerBroadcast(memberBroadcast);
+                                  }}
+                                  className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-950/80 border border-emerald-500/60 text-emerald-400 text-[10px] font-bold hover:bg-emerald-900/80 transition-colors shadow-sm cursor-pointer shrink-0"
+                                  title="Watch Live Stream"
+                                >
+                                  <Camera className="w-3 h-3 text-emerald-400 animate-pulse" />
+                                  <span>View</span>
+                                </span>
+                              )}
+                            </div>
+                            <GenderBadge gender={member.gender} />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-800/60 font-mono">
+                            <span className="flex items-center gap-1.5">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                              <span>{member.isGuest ? 'Guest Session' : 'Member'}</span>
                             </span>
-                            <span
-                              className={`font-semibold truncate text-xs group-hover:underline ${getGenderColor(
-                                member.gender
-                              )}`}
-                            >
-                              {member.nickname}
+                            <span className="text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity">
+                              Options →
                             </span>
                           </div>
-                          <GenderBadge gender={member.gender} />
                         </div>
-                        <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-800/60 font-mono">
-                          <span className="flex items-center gap-1.5">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                            <span>{member.isGuest ? 'Guest Session' : 'Member'}</span>
-                          </span>
-                          <span className="text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity">
-                            Options →
-                          </span>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
 
                   {/* Empty state when no other members are in this room */}
                   {filteredMembers.filter((m) => m.id !== user.id).length === 0 && (
@@ -2111,6 +2493,200 @@ export const PublicChatPage: React.FC = () => {
                       </button>
                     );
                   })}
+                </div>
+              </div>
+            )}
+
+            {/* TAB CONTENT 4: ROOM LIVE BROADCAST */}
+            {sidebarTab === 'broadcast' && (
+              <div className="flex-1 min-h-0 flex flex-col p-3 overflow-hidden">
+                {/* SFU Configuration Notice if Credentials Missing */}
+                {!sfuConfigured && (
+                  <div className="mb-3 p-2.5 rounded-xl bg-amber-950/40 border border-amber-800/60 text-amber-300 text-xs">
+                    <div className="flex items-center gap-1.5 font-bold mb-1">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span>SFU Credentials Notice</span>
+                    </div>
+                    <p className="text-[11px] text-amber-200/80 leading-relaxed">
+                      Cloudflare Realtime SFU credentials (<code className="bg-black/40 px-1 rounded">CALLS_APP_ID</code>, <code className="bg-black/40 px-1 rounded">CALLS_APP_SECRET</code>) are not configured in this Worker environment.
+                    </p>
+                  </div>
+                )}
+
+                {broadcastActionMsg && (
+                  <div className="mb-3 p-2 rounded-lg bg-rose-950/60 border border-rose-800/60 text-rose-300 text-xs flex items-center justify-between">
+                    <span className="truncate">{broadcastActionMsg}</span>
+                    <button onClick={() => setBroadcastActionMsg(null)} className="text-rose-400 hover:text-white ml-2">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Broadcaster Action Bar */}
+                <div className="mb-3 pb-3 border-b border-slate-800 shrink-0">
+                  {/* Hidden file input for selecting local computer video */}
+                  <input
+                    type="file"
+                    ref={videoFileInputRef}
+                    onChange={handleVideoFileChange}
+                    accept="video/mp4,video/webm"
+                    className="hidden"
+                    tabIndex={-1}
+                    aria-hidden="true"
+                  />
+                  {user.isGuest ? (
+                    <div className="p-2.5 rounded-xl bg-[#101729] border border-slate-800/80 text-[11px] text-slate-400">
+                      <p className="font-semibold text-slate-300 mb-0.5">Guest Viewer Mode</p>
+                      <p className="text-[10px] text-slate-500">
+                        Guests can watch live room broadcasts. Sign in with a registered account to start your own live stream.
+                      </p>
+                    </div>
+                  ) : isMyBroadcastActive ? (
+                    <div className="flex items-center justify-between gap-2 p-2 rounded-xl bg-emerald-950/40 border border-emerald-800/60">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                          <span>You are broadcasting live</span>
+                        </div>
+                        <span className="text-[10px] text-emerald-400 font-mono">Stream active in {activeRoom.name[language]}</span>
+                      </div>
+                      <button
+                        onClick={handleEndMyBroadcast}
+                        className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer transition-colors shrink-0"
+                      >
+                        End Broadcast
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold text-slate-300">
+                        Start Room Broadcast
+                      </div>
+                      <div className="grid grid-cols-1 gap-2">
+                        {/* Option 1: Downloaded Video (MP4/WebM with Infinite Auto-Repeat) */}
+                        <button
+                          type="button"
+                          onClick={handleSelectLocalVideoClick}
+                          disabled={isStartingBroadcast || !sfuConfigured}
+                          className={`p-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                            !sfuConfigured
+                              ? 'bg-[#101729]/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                              : 'bg-gradient-to-r from-violet-950/60 to-indigo-950/40 border-violet-800/70 hover:border-violet-500 text-slate-200 hover:text-white cursor-pointer shadow-sm hover:shadow-violet-900/20'
+                          }`}
+                          title={!sfuConfigured ? 'Cloudflare Calls SFU credentials required' : 'Select a downloaded MP4 or WebM video to broadcast continuously with infinite auto-repeat'}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg bg-violet-900/50 border border-violet-700/60 flex items-center justify-center shrink-0">
+                              <Film className="w-4 h-4 text-violet-300" />
+                            </div>
+                            <div className="min-w-0">
+                              <span className="text-xs font-bold block truncate">Downloaded Video</span>
+                              <span className="text-[10px] text-violet-300/80 block leading-tight">
+                                MP4 / WebM with Infinite Auto-Repeat
+                              </span>
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-mono text-violet-400 shrink-0">Select</span>
+                        </button>
+
+                        {/* Option 2: Live Camera */}
+                        <button
+                          type="button"
+                          onClick={handleStartCameraBroadcast}
+                          disabled={isStartingBroadcast || !sfuConfigured}
+                          className={`p-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                            !sfuConfigured
+                              ? 'bg-[#101729]/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                              : 'bg-[#101729] hover:bg-[#141d33] border-slate-800 hover:border-emerald-600/70 text-slate-200 hover:text-white cursor-pointer shadow-sm'
+                          }`}
+                          title={!sfuConfigured ? 'Cloudflare Calls SFU credentials required' : 'Broadcast live camera and microphone'}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg bg-slate-800/80 border border-slate-700/60 flex items-center justify-center shrink-0">
+                              <Camera className="w-4 h-4 text-emerald-400" />
+                            </div>
+                            <div className="min-w-0">
+                              <span className="text-xs font-bold block truncate">Live Camera</span>
+                              <span className="text-[10px] text-slate-400 block leading-tight">
+                                Webcam & Microphone Stream
+                              </span>
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-mono text-emerald-400 shrink-0">Live</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* List of Active Broadcasts */}
+                <div className="flex-1 overflow-y-auto overscroll-contain space-y-2">
+                  <div className="text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1">
+                    Active Broadcasters ({roomBroadcasts.length})
+                  </div>
+
+                  {roomBroadcasts.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-400">
+                      <Radio className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+                      <p className="font-medium text-slate-300">No active live broadcasts</p>
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        Eligible members can start broadcasting video live to everyone in {activeRoom.name[language]}.
+                      </p>
+                    </div>
+                  ) : (
+                    roomBroadcasts.map((bcast) => {
+                      const isMe = bcast.broadcasterId === user.id;
+                      return (
+                        <div
+                          key={bcast.id}
+                          className="p-3 rounded-xl bg-[#101729] border border-slate-800/80 hover:border-violet-500/50 transition-all flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="text-xl select-none shrink-0">{bcast.broadcasterAvatar || '👤'}</span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-xs text-white truncate">{bcast.broadcasterNickname}</span>
+                                <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-rose-600 text-white shrink-0">
+                                  LIVE
+                                </span>
+                              </div>
+                              <div className="mt-0.5">
+                                {bcast.sourceType === 'local_video' ? (
+                                  <span className="text-[10px] text-violet-300 font-mono flex items-center gap-1 truncate">
+                                    <Film className="w-2.5 h-2.5 text-violet-400 shrink-0" />
+                                    <span className="truncate">{bcast.videoFileName || 'Local Video'}</span>
+                                    <span className="text-[9px] text-violet-400/80 shrink-0">(Looping)</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-slate-400 font-mono block">
+                                    {formatDhakaTime(new Date(bcast.startedAt).toISOString(), language)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="shrink-0">
+                            {isMe ? (
+                              <button
+                                onClick={() => setActiveViewerBroadcast(bcast)}
+                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold cursor-pointer transition-colors"
+                              >
+                                Preview
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => setActiveViewerBroadcast(bcast)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer transition-colors shadow-sm flex items-center gap-1"
+                              >
+                                <span>View</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             )}
@@ -2355,6 +2931,16 @@ export const PublicChatPage: React.FC = () => {
             setReportTargetUser({ targetId, nickname: targetNickname });
             setReportModalOpen(true);
           }}
+          isBroadcasting={Boolean(
+            userActionMenu.member &&
+            roomBroadcasts.some((b) => b.broadcasterId === userActionMenu.member.id && b.status === 'live')
+          )}
+          onWatchBroadcast={() => {
+            const b = roomBroadcasts.find(
+              (item) => item.broadcasterId === userActionMenu.member.id && item.status === 'live'
+            );
+            if (b) setActiveViewerBroadcast(b);
+          }}
           isCurrentUser={userActionMenu.member.id === user.id}
         />
       )}
@@ -2400,6 +2986,48 @@ export const PublicChatPage: React.FC = () => {
         evidenceSnippet={reportTargetUser?.snippet || ''}
         roomId={activeRoom.id}
       />
+
+      {/* Floating Room Live Broadcast Preview Mode */}
+      {isPreviewingBroadcast && previewVideoFile && (
+        <FloatingBroadcastViewer
+          broadcast={{
+            id: 'preview_broadcast',
+            roomId: activeRoom.id,
+            broadcasterId: user.id,
+            broadcasterNickname: user.nickname || 'You',
+            broadcasterAvatar: user.avatar || '👤',
+            status: 'live',
+            startedAt: Date.now(),
+            viewerCount: 0,
+            sourceType: 'local_video',
+            videoFileName: previewVideoFile.name,
+            isLooping: true,
+          }}
+          isBroadcaster={true}
+          localVideoFile={previewVideoFile}
+          isPreview={true}
+          isStartingLive={isStartingBroadcast}
+          errorMessage={broadcastActionMsg}
+          onGoLive={handleGoLiveWithVideo}
+          onClose={() => {
+            setIsPreviewingBroadcast(false);
+            setPreviewVideoFile(null);
+          }}
+          language={language}
+        />
+      )}
+
+      {/* Floating Room Live Broadcast Viewer / Active Stream */}
+      {activeViewerBroadcast && !isPreviewingBroadcast && (
+        <FloatingBroadcastViewer
+          broadcast={activeViewerBroadcast}
+          isBroadcaster={activeViewerBroadcast.broadcasterId === user.id}
+          localVideoFile={activeViewerBroadcast.broadcasterId === user.id ? previewVideoFile : null}
+          onClose={() => setActiveViewerBroadcast(null)}
+          onEndBroadcast={handleEndMyBroadcast}
+          language={language}
+        />
+      )}
     </div>
   );
 };

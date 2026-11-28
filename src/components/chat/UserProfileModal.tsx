@@ -46,17 +46,19 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               {member.nickname}
             </h3>
             <div className="flex items-center gap-2 mt-1">
-              <span
-                className="text-xs px-2 py-0.5 rounded-md border font-medium inline-flex items-center gap-1"
-                style={{
-                  color: genderInfo.colorHex,
-                  borderColor: `${genderInfo.colorHex}50`,
-                  backgroundColor: `${genderInfo.colorHex}20`,
-                }}
-              >
-                <span>{genderInfo.icon}</span>
-                <span>{genderInfo.label}</span>
-              </span>
+              {genderInfo.isDisclosed && genderInfo.icon && (
+                <span
+                  className="text-xs px-2 py-0.5 rounded-md border font-medium inline-flex items-center gap-1"
+                  style={{
+                    color: genderInfo.colorHex,
+                    borderColor: `${genderInfo.colorHex}50`,
+                    backgroundColor: `${genderInfo.colorHex}20`,
+                  }}
+                >
+                  <span>{genderInfo.icon}</span>
+                  <span>{genderInfo.label}</span>
+                </span>
+              )}
               <span className="text-xs text-slate-400 border border-slate-700 px-2 py-0.5 rounded-md bg-slate-800/60">
                 {member.isGuest ? 'Guest Session' : 'Registered Member'}
               </span>

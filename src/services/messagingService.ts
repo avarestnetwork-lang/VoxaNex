@@ -275,25 +275,32 @@ export const messagingService = {
     before?: string
   ): Promise<{ success: boolean; messages: ChatMessage[]; error?: string }> {
     try {
+      const origin = (typeof window !== 'undefined' && window.location?.origin) || API_BASE;
       const endpoint = `${API_BASE}/api/chat/rooms/${roomId}/messages`;
-      const url = new URL(endpoint, window.location.origin);
+      const url = new URL(endpoint, origin);
       url.searchParams.set('limit', limit.toString());
       if (before) url.searchParams.set('before', before);
 
-      const res = await fetch(url.toString());
+      const token = await getAuthToken({ allowPublicFallback: true });
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+
+      const res = await fetch(url.toString(), { headers });
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
-          const data = (await res.json()) as { messages?: ChatMessage[] };
-          if (Array.isArray(data.messages) && data.messages.length > 0) {
+          const data = (await res.json()) as { success?: boolean; messages?: ChatMessage[] };
+          if (Array.isArray(data.messages) && (data.messages.length > 0 || data.success === true)) {
             return { success: true, messages: data.messages };
           }
         }
       }
 
-      // If server returned empty or error, fallback to Supabase directly if configured
+      // Fallback to Supabase directly if server route returned non-OK or non-JSON
       if (isSupabaseConfigured()) {
-        const dbMsgs = await databaseService.getRoomMessages(roomId);
+        const dbMsgs = await databaseService.getRoomMessages(roomId, limit, before);
         if (dbMsgs.length > 0) {
           return { success: true, messages: dbMsgs };
         }
@@ -302,7 +309,7 @@ export const messagingService = {
       return { success: true, messages: [] };
     } catch {
       if (isSupabaseConfigured()) {
-        const dbMsgs = await databaseService.getRoomMessages(roomId);
+        const dbMsgs = await databaseService.getRoomMessages(roomId, limit, before);
         if (dbMsgs.length > 0) {
           return { success: true, messages: dbMsgs };
         }

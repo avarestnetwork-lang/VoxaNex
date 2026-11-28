@@ -8,6 +8,7 @@ export interface ServerGuestSession {
   avatar: string;
   languagePref: 'en' | 'bn';
   is18Verified: boolean;
+  ageDeclarationAccepted: boolean;
   gender: string;
   issuedAt: number;
   expiresAt: number;
@@ -43,6 +44,7 @@ export function createGuestSession(params: {
   avatar: string;
   languagePref: 'en' | 'bn';
   is18Verified: boolean;
+  ageDeclarationAccepted?: boolean;
   ipAddress: string;
   gender?: string;
 }): { success: boolean; session?: ServerGuestSession; error?: string } {
@@ -73,13 +75,15 @@ export function createGuestSession(params: {
   const sessionId = crypto.randomUUID();
   const issuedAt = now;
   const expiresAt = now + SESSION_TTL_MS;
+  const hasDeclared = Boolean(params.ageDeclarationAccepted ?? params.is18Verified);
 
   const rawPayload = JSON.stringify({
     sid: sessionId,
     nick: params.nickname.slice(0, 24),
     av: params.avatar,
     lng: params.languagePref,
-    v18: params.is18Verified,
+    v18: false,
+    dec18: hasDeclared,
     gen: params.gender || 'prefer_not_to_say',
     iat: issuedAt,
     exp: expiresAt,
@@ -97,7 +101,8 @@ export function createGuestSession(params: {
     nickname: params.nickname.slice(0, 24),
     avatar: params.avatar,
     languagePref: params.languagePref,
-    is18Verified: params.is18Verified,
+    is18Verified: false,
+    ageDeclarationAccepted: hasDeclared,
     gender: params.gender || 'prefer_not_to_say',
     issuedAt,
     expiresAt,
@@ -156,7 +161,8 @@ export function validateGuestToken(token: string): {
         nickname: payload.nick,
         avatar: payload.av,
         languagePref: payload.lng,
-        is18Verified: payload.v18,
+        is18Verified: Boolean(payload.v18),
+        ageDeclarationAccepted: Boolean(payload.dec18),
         gender: payload.gen,
         issuedAt: payload.iat,
         expiresAt: payload.exp,
@@ -174,6 +180,43 @@ export function validateGuestToken(token: string): {
       reason: 'Malformed guest token payload',
     };
   }
+}
+
+export function updateGuestAgeDeclaration(
+  token: string,
+  accepted: boolean
+): { success: boolean; session?: ServerGuestSession; oldTokenHash?: string; reason?: string } {
+  const check = validateGuestToken(token);
+  if (!check.valid || !check.session) {
+    return { success: false, reason: check.reason || 'Invalid or expired guest token' };
+  }
+  const existing = check.session;
+  const oldTokenHash = hashToken(token);
+  const rawPayload = JSON.stringify({
+    sid: existing.id,
+    nick: existing.nickname,
+    av: existing.avatar,
+    lng: existing.languagePref,
+    v18: false,
+    dec18: accepted,
+    gen: existing.gender || 'prefer_not_to_say',
+    iat: existing.issuedAt,
+    exp: existing.expiresAt,
+  });
+  const base64Payload = Buffer.from(rawPayload).toString('base64url');
+  const signature = signPayload(base64Payload);
+  const newToken = `vx_gst_${base64Payload}.${signature}`;
+  const newTokenHash = hashToken(newToken);
+  const updated: ServerGuestSession = {
+    ...existing,
+    token: newToken,
+    tokenHash: newTokenHash,
+    is18Verified: false,
+    ageDeclarationAccepted: accepted,
+  };
+  revokedTokenHashes.add(oldTokenHash);
+  activeSessions.set(existing.id, updated);
+  return { success: true, session: updated, oldTokenHash };
 }
 
 export function clearSessions(): void {
