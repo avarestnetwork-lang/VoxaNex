@@ -77,8 +77,8 @@ export const GuestEntryPage: React.FC = () => {
   // Guest form state
   const [nickname, setNicknameState] = useState(user.nickname);
   const [selectedAvatar, setSelectedAvatar] = useState(user.avatar || GUEST_AVATARS[0]);
-  const [gender, setGender] = useState<string>('');
-  const [age, setAge] = useState<string>('');
+  const [gender, setGender] = useState<string>('prefer_not_to_say');
+  const [age, setAge] = useState<string>('18');
   const [adultConfirmed, setAdultConfirmed] = useState(false);
   const [safetyPledge, setSafetyPledge] = useState(false);
   const [guestError, setGuestError] = useState<string | null>(null);

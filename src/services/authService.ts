@@ -624,7 +624,10 @@ export const authService = {
       }
 
       const restoredAgeDeclaration =
-        !requireDatabaseRecord && getPersistedMemberAgeDeclaration(userId);
+        !requireDatabaseRecord &&
+        (getPersistedMemberAgeDeclaration(userId) ||
+          Boolean(metadata?.ageDeclarationAccepted) ||
+          Boolean(authUser?.user_metadata?.ageDeclarationAccepted));
 
       if (error) {
         // Detailed logging for PostgREST errors (e.g. PGRST205 / 404)
