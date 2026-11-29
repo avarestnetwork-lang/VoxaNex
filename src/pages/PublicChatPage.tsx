@@ -794,6 +794,7 @@ export const PublicChatPage: React.FC = () => {
   });
   const [typers, setTypers] = useState<string[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [hasMoreHistory, setHasMoreHistory] = useState(true);
   const activeRoomIdRef = useRef<string>(activeRoom.id);
   activeRoomIdRef.current = activeRoom.id;
@@ -949,6 +950,50 @@ export const PublicChatPage: React.FC = () => {
     }>
   >([]);
 
+  // Hydrate Participants -> Private tab with persisted conversations on mount / identity change
+  useEffect(() => {
+    if (!user?.id || user.isGuest) return;
+    let isMounted = true;
+
+    async function loadDirectConversations() {
+      const res = await messagingService.fetchUserConversationsDetailed(user.id, {
+        isGuest: user.isGuest,
+        userId: user.id,
+      });
+      if (!isMounted || !res.success || res.conversations.length === 0) return;
+
+      setDirectConversations((prev) => {
+        const merged = new Map<string, typeof prev[number]>();
+        for (const c of res.conversations) {
+          const key = c.partnerId || c.id;
+          merged.set(key, {
+            id: c.id,
+            partnerId: c.partnerId,
+            partnerNickname: c.partnerNickname,
+            partnerAvatar: c.partnerAvatar,
+            partnerGender: c.partnerGender,
+            lastMessage: c.lastMessage || 'Private conversation',
+            timestamp: c.lastMessageTimestamp || new Date().toISOString(),
+            unreadCount: c.unreadCount || 0,
+          });
+        }
+        for (const existing of prev) {
+          const key = existing.partnerId || existing.id;
+          if (!merged.has(key)) {
+            merged.set(key, existing);
+          }
+        }
+        return Array.from(merged.values());
+      });
+    }
+
+    loadDirectConversations();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [user?.id, user?.isGuest]);
+
   // Contextual Menus & Modals
   const [userActionMenu, setUserActionMenu] = useState<{
     member: { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean };
@@ -1101,59 +1146,75 @@ export const PublicChatPage: React.FC = () => {
     // Immediately clear previous room messages, typers, and pagination cursor on room change
     setMessages([]);
     setTypers([]);
+    setHistoryError(null);
     setHasMoreHistory(true);
     setLoadingHistory(true);
 
     async function loadHistory() {
-      const res = await messagingService.fetchRoomHistory(capturedRoomId, 50);
-      if (cancel || activeRoomIdRef.current !== capturedRoomId || historyReqSeqRef.current !== reqSeq) {
-        return;
-      }
-      if (res.success && res.messages.length > 0) {
-        setMessages((prev) => {
-          const next = reconcileRoomMessages({
-            prevMessages: prev,
-            incomingMessages: res.messages,
-            capturedRoomId,
-            activeRoomId: activeRoomIdRef.current,
-            mode: 'history_initial',
-          });
-          return next ?? prev;
-        });
-        setHasMoreHistory(res.messages.length >= 50);
-      } else {
-        setHasMoreHistory(false);
-        setMessages((prev) => {
-          const currentRoomLiveMsgs = prev.filter(
-            (m) => m.id !== 'sys-welcome' && (!m.roomId || m.roomId === capturedRoomId || !m.roomId.startsWith('room-'))
-          );
-          if (currentRoomLiveMsgs.length > 0) {
-            return currentRoomLiveMsgs;
-          }
-          return [
-            {
-              id: 'sys-welcome',
-              roomId: capturedRoomId,
-              senderId: 'system',
-              senderNickname: 'ChatLustora Guard',
-              senderAvatar: '🛡️',
-              content:
-                language === 'bn'
-                  ? `স্বাগতম "${capturedRoomNameBn}" চ্যাটরুমে! সবাইকে পারস্পরিক শ্রদ্ধা প্রদর্শন করুন। ক্লিক করে যেকোনো ইউজারের সাথে প্রাইভেট চ্যাট শুরু করুন।`
-                  : `Welcome to "${capturedRoomNameEn}". Follow community guidelines. Click any user to open a private 1-on-1 chat.`,
-              timestamp: new Date().toISOString(),
-              isSystem: true,
-              status: 'delivered',
-            },
-          ];
-        });
-      }
-      setLoadingHistory(false);
-      setTimeout(() => {
-        if (!cancel && activeRoomIdRef.current === capturedRoomId) {
-          scrollToBottom(false);
+      try {
+        const res = await messagingService.fetchRoomHistory(capturedRoomId, 50);
+        if (cancel || activeRoomIdRef.current !== capturedRoomId || historyReqSeqRef.current !== reqSeq) {
+          return;
         }
-      }, 50);
+        if (res.success && res.messages.length > 0) {
+          setHistoryError(null);
+          setMessages((prev) => {
+            const next = reconcileRoomMessages({
+              prevMessages: prev,
+              incomingMessages: res.messages,
+              capturedRoomId,
+              activeRoomId: activeRoomIdRef.current,
+              mode: 'history_initial',
+            });
+            return next ?? prev;
+          });
+          setHasMoreHistory(res.messages.length >= 50);
+        } else if (res.success) {
+          setHistoryError(null);
+          setHasMoreHistory(false);
+          setMessages((prev) => {
+            const currentRoomLiveMsgs = prev.filter(
+              (m) => m.id !== 'sys-welcome' && (!m.roomId || m.roomId === capturedRoomId || !m.roomId.startsWith('room-'))
+            );
+            if (currentRoomLiveMsgs.length > 0) {
+              return currentRoomLiveMsgs;
+            }
+            return [
+              {
+                id: 'sys-welcome',
+                roomId: capturedRoomId,
+                senderId: 'system',
+                senderNickname: 'ChatLustora Guard',
+                senderAvatar: '🛡️',
+                content:
+                  language === 'bn'
+                    ? `স্বাগতম "${capturedRoomNameBn}" চ্যাটরুমে! সবাইকে পারস্পরিক শ্রদ্ধা প্রদর্শন করুন। ক্লিক করে যেকোনো ইউজারের সাথে প্রাইভেট চ্যাট শুরু করুন।`
+                    : `Welcome to "${capturedRoomNameEn}". Follow community guidelines. Click any user to open a private 1-on-1 chat.`,
+                timestamp: new Date().toISOString(),
+                isSystem: true,
+                status: 'delivered',
+              },
+            ];
+          });
+        } else {
+          setHasMoreHistory(false);
+          setHistoryError(res.error || 'Could not load room message history');
+        }
+      } catch {
+        if (!cancel && activeRoomIdRef.current === capturedRoomId && historyReqSeqRef.current === reqSeq) {
+          setHasMoreHistory(false);
+          setHistoryError('Could not load room message history');
+        }
+      } finally {
+        if (!cancel && activeRoomIdRef.current === capturedRoomId && historyReqSeqRef.current === reqSeq) {
+          setLoadingHistory(false);
+          setTimeout(() => {
+            if (!cancel && activeRoomIdRef.current === capturedRoomId) {
+              scrollToBottom(false);
+            }
+          }, 50);
+        }
+      }
     }
     loadHistory();
     return () => {
@@ -1532,38 +1593,50 @@ export const PublicChatPage: React.FC = () => {
     const reqSeq = historyReqSeqRef.current;
     const oldestTimestamp = messages[0].timestamp;
     setLoadingHistory(true);
+    setHistoryError(null);
 
-    const res = await messagingService.fetchRoomHistory(capturedRoomId, 30, oldestTimestamp);
-    if (activeRoomIdRef.current !== capturedRoomId || historyReqSeqRef.current !== reqSeq) {
-      return;
-    }
-
-    if (res.success && res.messages.length > 0) {
-      setMessages((prev) => {
-        const next = reconcileRoomMessages({
-          prevMessages: prev,
-          incomingMessages: res.messages,
-          capturedRoomId,
-          activeRoomId: activeRoomIdRef.current,
-          mode: 'history_older',
-        });
-        return next ?? prev;
-      });
-      if (res.messages.length < 30) {
-        setHasMoreHistory(false);
+    try {
+      const res = await messagingService.fetchRoomHistory(capturedRoomId, 30, oldestTimestamp);
+      if (activeRoomIdRef.current !== capturedRoomId || historyReqSeqRef.current !== reqSeq) {
+        return;
       }
 
-      // Restore exact scroll offset
-      requestAnimationFrame(() => {
-        if (container) {
-          const newScrollHeight = container.scrollHeight;
-          container.scrollTop = prevScrollTop + (newScrollHeight - prevScrollHeight);
+      if (res.success && res.messages.length > 0) {
+        setMessages((prev) => {
+          const next = reconcileRoomMessages({
+            prevMessages: prev,
+            incomingMessages: res.messages,
+            capturedRoomId,
+            activeRoomId: activeRoomIdRef.current,
+            mode: 'history_older',
+          });
+          return next ?? prev;
+        });
+        if (res.messages.length < 30) {
+          setHasMoreHistory(false);
         }
-      });
-    } else {
-      setHasMoreHistory(false);
+
+        // Restore exact scroll offset
+        requestAnimationFrame(() => {
+          if (container) {
+            const newScrollHeight = container.scrollHeight;
+            container.scrollTop = prevScrollTop + (newScrollHeight - prevScrollHeight);
+          }
+        });
+      } else if (res.success) {
+        setHasMoreHistory(false);
+      } else {
+        setHistoryError(res.error || 'Could not load earlier messages');
+      }
+    } catch {
+      if (activeRoomIdRef.current === capturedRoomId && historyReqSeqRef.current === reqSeq) {
+        setHistoryError('Could not load earlier messages');
+      }
+    } finally {
+      if (activeRoomIdRef.current === capturedRoomId && historyReqSeqRef.current === reqSeq) {
+        setLoadingHistory(false);
+      }
     }
-    setLoadingHistory(false);
   };
 
   // Click on any participant to open UserActionMenu
@@ -1579,7 +1652,7 @@ export const PublicChatPage: React.FC = () => {
   };
 
   // Open Direct 1-on-1 Chat with Partner (Rule 1 & 8: exactly ONE compact floating window, main view stays on room tab)
-  const handleOpenPrivateChat = (partner: {
+  const handleOpenPrivateChat = async (partner: {
     id: string;
     nickname: string;
     avatar: string;
@@ -1590,13 +1663,17 @@ export const PublicChatPage: React.FC = () => {
     setShowMobileSidebar(false);
     setActiveMainTab('room');
 
-    // Ensure conversation exists in direct list
+    const canonicalId = user?.id
+      ? await databaseService.getDeterministicConvId(user.id, partner.id)
+      : `conv_${[user.id, partner.id].sort().join('_')}`;
+
+    // Ensure conversation exists in direct list using canonical UUID
     setDirectConversations((prev) => {
-      const exists = prev.some((c) => c.partnerId === partner.id);
+      const exists = prev.some((c) => c.partnerId === partner.id || c.id === canonicalId);
       if (exists) return prev;
       return [
         {
-          id: `conv_${[user.id, partner.id].sort().join('_')}`,
+          id: canonicalId,
           partnerId: partner.id,
           partnerNickname: partner.nickname,
           partnerAvatar: partner.avatar,
@@ -1921,6 +1998,49 @@ export const PublicChatPage: React.FC = () => {
                 >
                   <ArrowUp className="w-3 h-3" />
                   <span>{loadingHistory ? 'Fetching earlier messages...' : 'Load older messages'}</span>
+                </button>
+              </div>
+            )}
+
+            {/* History Retrieval Error Notice */}
+            {historyError && (
+              <div className="px-4 py-2 bg-rose-950/30 border-b border-rose-900/50 text-xs text-rose-300 flex items-center justify-between gap-2 shrink-0">
+                <span className="truncate">{historyError}</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const capturedRoomId = activeRoom.id;
+                    const reqSeq = ++historyReqSeqRef.current;
+                    setLoadingHistory(true);
+                    setHistoryError(null);
+                    try {
+                      const res = await messagingService.fetchRoomHistory(capturedRoomId, 50);
+                      if (activeRoomIdRef.current !== capturedRoomId || historyReqSeqRef.current !== reqSeq) return;
+                      if (res.success) {
+                        if (res.messages.length > 0) {
+                          setMessages((prev) => reconcileRoomMessages({
+                            prevMessages: prev,
+                            incomingMessages: res.messages,
+                            capturedRoomId,
+                            activeRoomId: activeRoomIdRef.current,
+                            mode: 'history_initial',
+                          }) ?? prev);
+                          setHasMoreHistory(res.messages.length >= 50);
+                        } else {
+                          setHasMoreHistory(false);
+                        }
+                      } else {
+                        setHistoryError(res.error || 'Could not load room message history');
+                      }
+                    } finally {
+                      if (activeRoomIdRef.current === capturedRoomId && historyReqSeqRef.current === reqSeq) {
+                        setLoadingHistory(false);
+                      }
+                    }
+                  }}
+                  className="text-cyan-300 hover:text-white underline shrink-0 cursor-pointer"
+                >
+                  Retry
                 </button>
               </div>
             )}

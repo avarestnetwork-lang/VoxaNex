@@ -81,22 +81,20 @@ export const VoiceWebcamPage: React.FC = () => {
     if (!user || !user.id || user.isGuest) return;
     let isMounted = true;
     async function loadContacts() {
-      const convIds = await messagingService.fetchUserConversations(user.id, { isGuest: user.isGuest, userId: user.id });
-      if (!isMounted) return;
+      const res = await messagingService.fetchUserConversationsDetailed(user.id, { isGuest: user.isGuest, userId: user.id });
+      if (!isMounted || !res.success) return;
 
-      const contacts = convIds.map((cId) => {
-        const parts = cId.replace('conv_', '').split('_');
-        const partnerId = parts.find((p) => p !== user.id) || 'partner';
-        return {
-          partnerId,
-          nickname: `User ${partnerId.slice(0, 6)}`,
-          avatar: '👤',
-        };
-      });
+      const contacts = res.conversations
+        .filter((c) => Boolean(c.partnerId))
+        .map((c) => ({
+          partnerId: c.partnerId,
+          nickname: c.partnerNickname || `User ${c.partnerId.slice(0, 6)}`,
+          avatar: c.partnerAvatar || '👤',
+        }));
 
       setUserConversations(contacts);
-      if (contacts.length > 0 && !targetPartnerId) {
-        setTargetPartnerId(contacts[0].partnerId);
+      if (contacts.length > 0) {
+        setTargetPartnerId((prev) => prev || contacts[0].partnerId);
       }
     }
     loadContacts();
@@ -104,7 +102,7 @@ export const VoiceWebcamPage: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, [user?.id, user?.isGuest, targetPartnerId]);
+  }, [user?.id, user?.isGuest]);
 
   // Unmount cleanup for local studio stream
   useEffect(() => {

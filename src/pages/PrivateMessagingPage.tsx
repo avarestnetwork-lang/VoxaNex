@@ -29,6 +29,8 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export const PrivateMessagingPage: React.FC = () => {
   const { navigate } = useRouter();
   const { language, t } = useLanguage();
@@ -58,34 +60,35 @@ export const PrivateMessagingPage: React.FC = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
-  // Load real user conversations on mount
+  // Load real user conversations on mount using authoritative server metadata
   useEffect(() => {
     if (!user || !user.id || user.isGuest) return;
     let isMounted = true;
 
     async function loadConvs() {
       const userOpts = { isGuest: user.isGuest, userId: user.id };
-      const convIds = await messagingService.fetchUserConversations(user.id, userOpts);
+      const res = await messagingService.fetchUserConversationsDetailed(user.id, userOpts);
       if (!isMounted) return;
 
-      const loaded: DirectConversation[] = convIds.map((cId) => {
-        const parts = cId.replace('conv_', '').split('_');
-        const partnerId = parts.find((p) => p !== user.id) || 'partner';
-        return {
-          id: cId,
-          partnerId,
-          partnerNickname: `User ${partnerId.slice(0, 6)}`,
-          partnerAvatar: '👤',
-          partnerOnlineStatus: 'idle',
-          lastMessage: language === 'bn' ? 'ব্যক্তিগত কথোপকথন শুরু হয়েছে' : 'Private conversation initialized',
-          lastMessageTimestamp: new Date().toISOString(),
-          unreadCount: 0,
-        };
-      });
+      if (!res.success) {
+        setInitError(res.error || 'Failed to load conversations');
+        return;
+      }
+
+      const loaded: DirectConversation[] = res.conversations.map((c) => ({
+        ...c,
+        lastMessage:
+          c.lastMessage ||
+          (language === 'bn' ? 'ব্যক্তিগত কথোপকথন' : 'Private conversation'),
+      }));
 
       setConversations(loaded);
-      if (loaded.length > 0 && !activeConvId) {
-        setActiveConvId(loaded[0].id);
+      if (loaded.length > 0) {
+        setActiveConvId((prev) =>
+          prev && loaded.some((c) => c.id === prev) ? prev : loaded[0].id
+        );
+      } else {
+        setActiveConvId('');
       }
     }
 
@@ -96,35 +99,53 @@ export const PrivateMessagingPage: React.FC = () => {
     };
   }, [user?.id, user?.isGuest, language]);
 
-  // Register conversation on backend & fetch history
+  const activeConvPartnerId = activeConversation?.partnerId || '';
+
+  // Load persisted history for the selected conversation & subscribe to realtime events
   useEffect(() => {
-    if (!activeConversation || user.isGuest) return;
-    const currentConv = activeConversation;
+    if (!activeConvId || !user?.id || user.isGuest) return;
 
     let cancel = false;
     let unsubscribeFn: (() => void) | null = null;
 
+    setMessages([]);
+    setInitError(null);
+
     async function init() {
-      setInitError(null);
       const userOpts = { isGuest: user.isGuest, userId: user.id };
-      const initRes = await messagingService.getOrCreateConversation(user.id, currentConv.partnerId, userOpts);
-      if (cancel) return;
+      let verifiedConvId = activeConvId;
 
-      if (!initRes.success) {
-        setInitError(initRes.error || 'Failed to initialize conversation');
-        return;
-      }
-
-      const verifiedConvId = initRes.conversationId || activeConvId;
-      if (verifiedConvId !== activeConvId) {
-        setActiveConvId(verifiedConvId);
+      // Only resolve legacy non-UUID conversation IDs when an authoritative partner UUID is known
+      if (!UUID_REGEX.test(activeConvId) && activeConvPartnerId && UUID_REGEX.test(activeConvPartnerId)) {
+        const initRes = await messagingService.getOrCreateConversation(user.id, activeConvPartnerId, userOpts);
+        if (cancel) return;
+        if (!initRes.success) {
+          setInitError(initRes.error || 'Failed to initialize conversation');
+          return;
+        }
+        verifiedConvId = initRes.conversationId || activeConvId;
+        if (verifiedConvId !== activeConvId) {
+          setActiveConvId(verifiedConvId);
+        }
       }
 
       const res = await messagingService.fetchConversationMessages(verifiedConvId, user.id, userOpts);
       if (cancel) return;
 
       if (res.success) {
-        setMessages(res.messages || []);
+        const fetchedMsgs = res.messages || [];
+        setMessages(fetchedMsgs);
+        if (fetchedMsgs.length > 0) {
+          const latest = fetchedMsgs[fetchedMsgs.length - 1];
+          const previewText = latest.content || (latest.mediaType ? `[${latest.mediaType}]` : '');
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === activeConvId || c.id === verifiedConvId
+                ? { ...c, lastMessage: previewText || c.lastMessage, lastMessageTimestamp: latest.timestamp || c.lastMessageTimestamp }
+                : c
+            )
+          );
+        }
       } else {
         setInitError(res.error || 'Failed to fetch conversation history');
       }
@@ -135,8 +156,21 @@ export const PrivateMessagingPage: React.FC = () => {
           onMessage: (newMsg) => {
             setMessages((prev) => {
               if (prev.some((m) => m.id === newMsg.id)) return prev;
+              if (newMsg.clientNonce && prev.some((m) => m.clientNonce === newMsg.clientNonce)) {
+                return prev.map((m) => (m.clientNonce === newMsg.clientNonce ? newMsg : m));
+              }
               return [...prev, newMsg];
             });
+            const previewText = newMsg.content || (newMsg.mediaType ? `[${newMsg.mediaType}]` : '');
+            if (previewText) {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === verifiedConvId || c.id === activeConvId
+                    ? { ...c, lastMessage: previewText, lastMessageTimestamp: newMsg.timestamp || c.lastMessageTimestamp }
+                    : c
+                )
+              );
+            }
             setTimeout(scrollToBottom, 50);
           },
         }, userOpts);
@@ -149,19 +183,20 @@ export const PrivateMessagingPage: React.FC = () => {
       cancel = true;
       if (unsubscribeFn) unsubscribeFn();
     };
-  }, [activeConvId, activeConversation, user?.id, user?.isGuest]);
+  }, [activeConvId, activeConvPartnerId, user?.id, user?.isGuest]);
 
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const clean = textInput.trim();
     if ((!clean && !attachedMedia) || !activeConversation || user.isGuest) return;
 
-    if (blockedUsers.has(activeConversation.partnerId)) {
+    if (activeConversation.partnerId && blockedUsers.has(activeConversation.partnerId)) {
       setInitError('You have blocked this user. Unblock them to send messages.');
       return;
     }
 
     const tempId = `temp_${Date.now()}`;
+    const nonce = `nonce_dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const optimisticMsg: ChatMessage = {
       id: tempId,
       conversationId: activeConvId,
@@ -174,6 +209,7 @@ export const PrivateMessagingPage: React.FC = () => {
       mediaType: attachedMedia?.type,
       timestamp: new Date().toISOString(),
       isDirect: true,
+      clientNonce: nonce,
     };
 
     setMessages((prev) => [...prev, optimisticMsg]);
@@ -200,12 +236,32 @@ export const PrivateMessagingPage: React.FC = () => {
       mediaUrl: mediaToSend?.url,
       mediaType: mediaToSend?.type,
       linkPreview,
+      clientNonce: nonce,
       senderType: 'registered',
       isGuest: false,
     });
 
     if (result.success && result.message) {
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? result.message! : m)));
+      const confirmed = result.message;
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === confirmed.id)) {
+          return prev.filter((m) => m.id !== tempId);
+        }
+        return prev.map((m) =>
+          m.id === tempId || (nonce && m.clientNonce === nonce) ? confirmed : m
+        );
+      });
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === activeConvId
+            ? {
+                ...c,
+                lastMessage: confirmed.content || (confirmed.mediaType ? `[${confirmed.mediaType}]` : c.lastMessage),
+                lastMessageTimestamp: confirmed.timestamp || c.lastMessageTimestamp,
+              }
+            : c
+        )
+      );
     } else {
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
       setInitError(result.error || 'Private message sending failed.');
@@ -389,7 +445,7 @@ export const PrivateMessagingPage: React.FC = () => {
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={isCurrentBlocked}
+                  disabled={isCurrentBlocked || !activeConversation.partnerId}
                   onClick={() => {
                     initiateCall({
                       calleeId: activeConversation.partnerId,
@@ -408,7 +464,7 @@ export const PrivateMessagingPage: React.FC = () => {
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={isCurrentBlocked}
+                  disabled={isCurrentBlocked || !activeConversation.partnerId}
                   onClick={() => {
                     initiateCall({
                       calleeId: activeConversation.partnerId,
@@ -427,6 +483,7 @@ export const PrivateMessagingPage: React.FC = () => {
                 <Button
                   size="sm"
                   variant={isCurrentBlocked ? 'outline' : 'secondary'}
+                  disabled={!activeConversation.partnerId}
                   onClick={handleToggleBlock}
                   className={isCurrentBlocked ? 'text-rose-400 border-rose-900' : ''}
                 >

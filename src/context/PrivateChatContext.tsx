@@ -158,6 +158,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const knownConversationIdsRef = useRef<Set<string>>(new Set());
   const closedConversationIdsRef = useRef<Set<string>>(new Set());
+  const partnerByConvIdRef = useRef<Map<string, { id: string; nickname: string; avatar: string; gender?: string }>>(new Map());
 
   // Play subtle notification sound
   const playBeep = () => {
@@ -207,11 +208,26 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
         // ignore
       }
 
-      // Fetch server-backed conversations for this user (robust for cleared localStorage / fresh browser session)
+      // Fetch server-backed conversations with authoritative partner metadata for this user
       try {
         const userOpts = { isGuest: user.isGuest, userId: user.id };
-        const serverConvs = await messagingService.fetchUserConversations(user.id, userOpts);
-        serverConvs.forEach((id) => knownConversationIdsRef.current.add(id));
+        const convRes = await messagingService.fetchUserConversationsDetailed(user.id, userOpts);
+        if (convRes.success) {
+          if (convRes.conversations.length > 0) {
+            setConversations(convRes.conversations);
+            convRes.conversations.forEach((c) => {
+              if (c.partnerId) {
+                partnerByConvIdRef.current.set(c.id, {
+                  id: c.partnerId,
+                  nickname: c.partnerNickname,
+                  avatar: c.partnerAvatar,
+                  gender: c.partnerGender,
+                });
+              }
+            });
+          }
+          convRes.conversationIds.forEach((id) => knownConversationIdsRef.current.add(id));
+        }
       } catch {
         // ignore
       }
@@ -243,6 +259,12 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
     
     trackConversation(conversationId);
     closedConversationIdsRef.current.delete(conversationId);
+    partnerByConvIdRef.current.set(conversationId, {
+      id: partner.id,
+      nickname: partner.nickname,
+      avatar: partner.avatar,
+      gender: partner.gender,
+    });
 
     console.log('[DIAGNOSTIC] private_popup_opened', { conversationId, partnerId: partner.id });
 
@@ -455,11 +477,20 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
             if (w.conversationId !== conversationId) return w;
             const exists = w.messages.some((m) => m.id === msg.id);
             if (exists) return w;
-            const hasTemp = w.messages.some((m) => m.id.startsWith('temp_') && m.content === msg.content);
+            const hasTemp = w.messages.some(
+              (m) =>
+                (m.clientNonce && msg.clientNonce && m.clientNonce === msg.clientNonce) ||
+                (m.id.startsWith('temp_') && m.content === msg.content)
+            );
             if (hasTemp) {
               return {
                 ...w,
-                messages: w.messages.map((m) => (m.id.startsWith('temp_') && m.content === msg.content ? msg : m)),
+                messages: w.messages.map((m) =>
+                  (m.clientNonce && msg.clientNonce && m.clientNonce === msg.clientNonce) ||
+                  (m.id.startsWith('temp_') && m.content === msg.content)
+                    ? msg
+                    : m
+                ),
               };
             }
             return {
@@ -478,10 +509,19 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
     trackConversation(conversationId);
     console.log('[DIAGNOSTIC] private_message_event_received', { messageId: msg.id, conversationId, senderId: msg.senderId });
 
-    const partnerId = partnerInfo?.id || msg.senderId;
-    const partnerNickname = partnerInfo?.nickname || msg.senderNickname || 'User';
-    const partnerAvatar = partnerInfo?.avatar || msg.senderAvatar || '👤';
-    const partnerGender = partnerInfo?.gender;
+    const cachedPartner = partnerByConvIdRef.current.get(conversationId);
+    const partnerId = partnerInfo?.id || cachedPartner?.id || msg.senderId;
+    const partnerNickname = partnerInfo?.nickname || cachedPartner?.nickname || msg.senderNickname || 'User';
+    const partnerAvatar = partnerInfo?.avatar || cachedPartner?.avatar || msg.senderAvatar || '👤';
+    const partnerGender = partnerInfo?.gender || cachedPartner?.gender;
+    if (partnerId) {
+      partnerByConvIdRef.current.set(conversationId, {
+        id: partnerId,
+        nickname: partnerNickname,
+        avatar: partnerAvatar,
+        gender: partnerGender,
+      });
+    }
 
     setOpenWindows((prev) => {
       // Search by either conversationId OR partnerId to ensure robust reconciliation
@@ -585,12 +625,21 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
               if (!seenMessageIdsRef.current.has(m.id)) {
                 seenMessageIdsRef.current.add(m.id);
                 if (m.senderId !== user.id && !closedConversationIdsRef.current.has(convId)) {
-                  const parts = convId.replace('conv_', '').split('_');
-                  const partnerId = parts[0] === user.id ? parts[1] : parts[0];
+                  const existingWin = openWindows.find((w) => w.conversationId === convId);
+                  const cachedPartner = partnerByConvIdRef.current.get(convId);
+                  let partnerId = existingWin?.partnerId || cachedPartner?.id || '';
+                  if (!partnerId && convId.startsWith('conv_')) {
+                    const parts = convId.slice('conv_'.length).split('_');
+                    partnerId = parts.find((p) => p && p !== user.id) || '';
+                  }
+                  if (!partnerId) {
+                    partnerId = m.senderId;
+                  }
                   handleIncomingMessage(m, convId, {
                     id: partnerId,
-                    nickname: m.senderNickname || 'User',
-                    avatar: m.senderAvatar || '👤',
+                    nickname: existingWin?.partnerNickname || cachedPartner?.nickname || m.senderNickname || 'User',
+                    avatar: existingWin?.partnerAvatar || cachedPartner?.avatar || m.senderAvatar || '👤',
+                    gender: existingWin?.partnerGender || cachedPartner?.gender,
                   });
                 }
               }

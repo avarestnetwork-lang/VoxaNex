@@ -212,11 +212,12 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
         unsubscribeFn = messagingService.subscribeToConversation(verifiedConvId, currentUser.id, {
           onMessage: (newMsg) => {
             setMessages((prev) => {
-              if (prev.some((m) => m.id === newMsg.id)) return prev;
-              if (newMsg.clientNonce && prev.some((m) => m.clientNonce === newMsg.clientNonce)) {
-                return prev.map((m) => (m.clientNonce === newMsg.clientNonce ? newMsg : m));
+              const cleaned = prev.filter((m) => !m.id.startsWith('welcome_'));
+              if (cleaned.some((m) => m.id === newMsg.id)) return cleaned;
+              if (newMsg.clientNonce && cleaned.some((m) => m.clientNonce === newMsg.clientNonce)) {
+                return cleaned.map((m) => (m.clientNonce === newMsg.clientNonce ? newMsg : m));
               }
-              return [...prev, newMsg];
+              return [...cleaned, newMsg];
             });
 
             if (newMsg.senderId === partner.id) {
@@ -286,7 +287,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
       clientNonce: nonce,
     };
 
-    setMessages((prev) => [...prev, optimisticMsg]);
+    setMessages((prev) => [...prev.filter((m) => !m.id.startsWith('welcome_')), optimisticMsg]);
     setInputText('');
     markSent();
     setShowEmojiPicker(false);
