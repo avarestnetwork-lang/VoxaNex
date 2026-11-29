@@ -398,6 +398,40 @@ async function runTests() {
       '8. Upstream timeout classified as SFU_UPSTREAM_TIMEOUT (HTTP 504)'
     );
 
+    // 8b. Response headers arrive successfully but response-body reading stalls (AbortController active during .text())
+    let stallFetchCalled = false;
+    const origFetchForStall = globalThis.fetch;
+    (globalThis as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      if (u.includes('/sessions/new')) {
+        stallFetchCalled = true;
+        const signal = init?.signal;
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              // Never enqueue or close immediately; let abort signal trigger when signal aborts
+              if (signal) {
+                signal.addEventListener('abort', () => {
+                  controller.error(new DOMException('The operation was aborted', 'AbortError'));
+                });
+              }
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetchForStall(input, init);
+    };
+    const rBodyStall = await callStart(jwtA);
+    (globalThis as any).fetch = origFetchForStall;
+    assert(
+      stallFetchCalled &&
+        rBodyStall.status === 504 &&
+        rBodyStall.data?.code === 'SFU_UPSTREAM_TIMEOUT' &&
+        typeof rBodyStall.data?.correlationId === 'string',
+      '8b. Response headers arriving successfully with body-read stalling correctly classified as SFU_UPSTREAM_TIMEOUT (HTTP 504)'
+    );
+
     // 9. Invalid JSON / HTML gateway response (non-JSON handled safely & HTML not echoed)
     sfuMode = {
       kind: 'http',

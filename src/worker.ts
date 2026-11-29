@@ -6460,6 +6460,7 @@ async function authorizeConversationAccess(
       const timeoutId = setTimeout(() => abortController.abort(), 6000);
 
       let sfuRes: Response;
+      let rawText = '';
       try {
         // Matches official Cloudflare Realtime SFU POST /v1/apps/{appId}/sessions/new (no request body required)
         sfuRes = await fetch(
@@ -6473,9 +6474,10 @@ async function authorizeConversationAccess(
             signal: abortController.signal,
           }
         );
+
+        rawText = await sfuRes.text();
       } catch (err: any) {
-        clearTimeout(timeoutId);
-        const isTimeout = err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('abort');
+        const isTimeout = abortController.signal.aborted || err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('abort');
         const code = isTimeout ? 'SFU_UPSTREAM_TIMEOUT' : 'SFU_UPSTREAM_NETWORK_ERROR';
         const error = isTimeout
           ? 'Cloudflare Realtime SFU session creation timed out before responding.'
@@ -6496,7 +6498,6 @@ async function authorizeConversationAccess(
 
       const upstreamStatus = sfuRes.status;
       const upstreamContentType = sanitizeUpstreamContentType(sfuRes.headers.get('content-type'));
-      const rawText = await sfuRes.text().catch(() => '');
 
       let parsedBody: any = null;
       let jsonValid = false;
