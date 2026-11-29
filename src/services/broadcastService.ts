@@ -222,9 +222,9 @@ export function buildLocalTrackDescriptors(
 }
 
 class BroadcastService {
-  private async getHeaders(): Promise<Record<string, string>> {
+  private async getHeaders(requiresRegisteredMember: boolean = false): Promise<Record<string, string>> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const token = await getAuthToken({ allowPublicFallback: true });
+    const token = await getAuthToken(requiresRegisteredMember ? { isGuest: false } : { allowPublicFallback: true });
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
     }
