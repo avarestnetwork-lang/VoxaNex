@@ -22,6 +22,18 @@ import {
   normalizeBroadcastRoomId,
   sanitizePublishedTracks,
 } from './lib/broadcastRegistry';
+import {
+  createDurableCallSession,
+  getDurableCallById,
+  acceptDurableCall,
+  rejectDurableCall,
+  endDurableCall,
+  postDurableCallSignal,
+  getActiveCallForUserDurable,
+  getCallSignalsDurable,
+  ALLOWED_SIGNAL_TYPES,
+  AllowedSignalType,
+} from './lib/callRegistry';
 
 /**
  * ChatLustora Cloudflare Workers Edge Entrypoint
@@ -82,10 +94,8 @@ const ADULT_ROOM_IDENTIFIERS = new Set<string>(
   ])
 );
 
-// Worker-level WebRTC signaling and call state stores
-const workerActiveCalls = new Map<string, any>();
-const workerUserActiveCall = new Map<string, string>();
-const workerCallSignals = new Map<string, any[]>();
+// Per-isolate optional SSE controller registry for low-latency same-isolate push;
+// authoritative WebRTC call state & signals live durably in PostgreSQL + Supabase Realtime.
 const workerUserSignalingStreams = new Map<string, Set<ReadableStreamDefaultController<Uint8Array>>>();
 
 function broadcastToWorkerUser(userId: string, eventName: string, data: any) {
@@ -100,6 +110,118 @@ function broadcastToWorkerUser(userId: string, eventName: string, data: any) {
     } catch {
       controllers.delete(controller);
     }
+  }
+}
+
+function getSfuSubscriberSigningSecret(
+  env: any,
+  secretInfo: { secret: string | null; isDevFallback: boolean }
+): string | null {
+  const raw =
+    normalizeCredentialValue(env?.SFU_TOKEN_SECRET) ||
+    normalizeCredentialValue(env?.GUEST_SESSION_SECRET) ||
+    (secretInfo?.secret ? secretInfo.secret.trim() : '');
+  if (!raw) return null;
+  return `chatlustora:sfu_subscriber_v1:${raw}`;
+}
+
+interface SfuSubscriberProofPayload {
+  kind: 'sfu_subscriber';
+  bid: string;
+  sid: string;
+  uid: string;
+  pubSid: string;
+  room: string;
+  iat: number;
+  exp: number;
+}
+
+async function signSubscriberSessionProof(
+  payload: SfuSubscriberProofPayload,
+  secret: string
+): Promise<string> {
+  const base64Payload = toBase64Url(JSON.stringify(payload));
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(base64Payload));
+  const sigHex = Array.from(new Uint8Array(sigBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `vx_sub_v1_${base64Payload}.${sigHex}`;
+}
+
+async function verifySubscriberSessionProof(
+  token: string | undefined | null,
+  secret: string | null
+): Promise<{ valid: boolean; payload?: SfuSubscriberProofPayload; reason?: string }> {
+  if (!secret) {
+    return { valid: false, reason: 'SFU subscriber token secret is not configured.' };
+  }
+  if (!token || typeof token !== 'string' || !token.startsWith('vx_sub_v1_')) {
+    return { valid: false, reason: 'Missing or invalid subscriber proof prefix.' };
+  }
+  const raw = token.slice('vx_sub_v1_'.length);
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx === -1) {
+    return { valid: false, reason: 'Malformed subscriber proof structure.' };
+  }
+  const base64Payload = raw.slice(0, dotIdx);
+  const signatureHex = raw.slice(dotIdx + 1);
+  if (!/^[0-9a-f]{64}$/i.test(signatureHex)) {
+    return { valid: false, reason: 'Malformed subscriber proof signature.' };
+  }
+
+  const sigBytes = new Uint8Array(signatureHex.match(/.{1,2}/g)!.map((b) => parseInt(b, 16)));
+  const encoder = new TextEncoder();
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const valid = await crypto.subtle.verify('HMAC', key, sigBytes, encoder.encode(base64Payload));
+    if (!valid) {
+      return { valid: false, reason: 'Invalid subscriber proof signature.' };
+    }
+    const parsed: any = JSON.parse(fromBase64Url(base64Payload));
+    if (
+      !parsed ||
+      parsed.kind !== 'sfu_subscriber' ||
+      typeof parsed.bid !== 'string' ||
+      !parsed.bid ||
+      typeof parsed.sid !== 'string' ||
+      !parsed.sid ||
+      typeof parsed.uid !== 'string' ||
+      !parsed.uid ||
+      typeof parsed.pubSid !== 'string' ||
+      !parsed.pubSid ||
+      typeof parsed.room !== 'string' ||
+      !parsed.room ||
+      typeof parsed.iat !== 'number' ||
+      !Number.isFinite(parsed.iat) ||
+      typeof parsed.exp !== 'number' ||
+      !Number.isFinite(parsed.exp)
+    ) {
+      return { valid: false, reason: 'Incomplete subscriber proof claims.' };
+    }
+    const now = Date.now();
+    if (parsed.iat > now + 60_000) {
+      return { valid: false, reason: 'Subscriber proof issued in the future.' };
+    }
+    if (now >= parsed.exp) {
+      return { valid: false, reason: 'Subscriber proof expired.' };
+    }
+    return { valid: true, payload: parsed as SfuSubscriberProofPayload };
+  } catch {
+    return { valid: false, reason: 'Subscriber proof verification error.' };
   }
 }
 
@@ -824,6 +946,7 @@ function isWorkerNativeEndpoint(pathname: string): boolean {
   if (/^\/api\/chat\/rooms\/[^/]+\/(events\/?|messages|presence|typing)$/.test(pathname)) return true;
   if (/^\/api\/chat\/conversations\/[^/]+\/(events\/?|messages|typing|read)$/.test(pathname)) return true;
   if (/^\/api\/broadcast\/.+/.test(pathname)) return true;
+  if (/^\/api\/webrtc\/.+/.test(pathname)) return true;
   return false;
 }
 
@@ -5753,6 +5876,45 @@ async function authorizeConversationAccess(
       });
     }
 
+    const getCallDbEnv = () => ({
+      supabaseUrl: baseSupabaseUrl,
+      supabaseServiceKey,
+    });
+
+    const dispatchWebRTCEvent = async (targetUserId: string, eventName: string, data: any) => {
+      try {
+        broadcastToWorkerUser(targetUserId, eventName, data);
+      } catch {
+        // Non-fatal same-isolate SSE error
+      }
+
+      if (!supabaseClient || !targetUserId) return;
+      const realtimePromise = databaseService
+        .broadcastWebRTCEvent(targetUserId, eventName, data, supabaseClient)
+        .catch(() => 'error');
+
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(realtimePromise);
+      } else {
+        await realtimePromise;
+      }
+    };
+
+    const emitTimedOutCallEvents = async (timedOutCalls?: any[]) => {
+      if (!Array.isArray(timedOutCalls) || timedOutCalls.length === 0) return;
+      for (const tc of timedOutCalls) {
+        const timeoutPayload = {
+          callId: tc.callId,
+          reason: tc.endedReason || 'Missed call (no answer after 45s)',
+          timestamp: new Date().toISOString(),
+        };
+        await Promise.all([
+          tc?.initiator?.id ? dispatchWebRTCEvent(tc.initiator.id, 'call_timeout', timeoutPayload) : Promise.resolve(),
+          tc?.callee?.id ? dispatchWebRTCEvent(tc.callee.id, 'call_timeout', timeoutPayload) : Promise.resolve(),
+        ]);
+      }
+    };
+
     // POST /api/webrtc/call/initiate
     if (url.pathname === '/api/webrtc/call/initiate' && request.method === 'POST') {
       const authResult = await authenticateRequest(
@@ -5760,7 +5922,8 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
@@ -5799,38 +5962,34 @@ async function authorizeConversationAccess(
           return membershipCheck.errorResponse || jsonResponse({ success: false, error: 'Forbidden: Caller or callee is not a valid participant in this conversation.' }, 403);
         }
 
-        // Authoritative profile retrieval
         const [initiatorProfile, calleeProfile] = await Promise.all([
           fetchMemberProfile(initiatorId, { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }),
           fetchMemberProfile(cleanCalleeId, { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }),
         ]);
 
-        const callId = `call_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
-        const callSession = {
-          callId,
-          conversationId: conversationId.trim(),
-          initiator: {
-            id: initiatorId,
-            nickname: initiatorProfile.nickname,
-            avatar: initiatorProfile.avatar,
-          },
-          callee: {
-            id: cleanCalleeId,
-            nickname: calleeProfile.nickname,
-            avatar: calleeProfile.avatar,
-          },
+        const createRes = await createDurableCallSession(getCallDbEnv(), {
+          initiatorId,
+          initiatorNickname: initiatorProfile.nickname,
+          initiatorAvatar: initiatorProfile.avatar,
+          calleeId: cleanCalleeId,
+          calleeNickname: calleeProfile.nickname,
+          calleeAvatar: calleeProfile.avatar,
           mediaKind: mediaKind || 'video',
-          status: 'ringing',
-          startedAt: Date.now(),
-        };
+          conversationId: conversationId.trim(),
+        });
 
-        workerActiveCalls.set(callId, callSession);
-        workerUserActiveCall.set(initiatorId, callId);
-        workerUserActiveCall.set(cleanCalleeId, callId);
-        workerCallSignals.set(callId, []);
+        await emitTimedOutCallEvents(createRes.timedOutCalls);
 
-        broadcastToWorkerUser(cleanCalleeId, 'incoming_call', {
-          callId,
+        if (!createRes.ok || !createRes.data) {
+          return jsonResponse(
+            { success: false, code: createRes.code, error: createRes.error || 'Failed to initiate call session.' },
+            createRes.status
+          );
+        }
+
+        const callSession = createRes.data;
+        await dispatchWebRTCEvent(cleanCalleeId, 'incoming_call', {
+          callId: callSession.callId,
           initiator: callSession.initiator,
           callee: callSession.callee,
           mediaKind: callSession.mediaKind,
@@ -5840,7 +5999,7 @@ async function authorizeConversationAccess(
 
         return jsonResponse({ success: true, call: callSession });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed call initiation request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed call initiation request.' }, 400);
       }
     }
 
@@ -5851,7 +6010,8 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
@@ -5861,24 +6021,30 @@ async function authorizeConversationAccess(
       try {
         const body: any = await request.json();
         const { callId } = body;
-        const call = workerActiveCalls.get(callId);
-        if (!call) {
-          return jsonResponse({ success: false, error: 'Call session not found.' }, 404);
-        }
-        if (call.callee.id !== authResult.verifiedUserId) {
-          return jsonResponse({ success: false, error: 'Unauthorized: You are not the recipient of this call.' }, 403);
+        if (!callId || typeof callId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid callId is required.' }, 400);
         }
 
-        call.status = 'connecting';
-        broadcastToWorkerUser(call.initiator.id, 'call_accepted', {
-          callId,
+        const acceptRes = await acceptDurableCall(getCallDbEnv(), callId.trim(), authResult.verifiedUserId);
+        await emitTimedOutCallEvents(acceptRes.timedOutCalls);
+
+        if (!acceptRes.ok || !acceptRes.data) {
+          return jsonResponse(
+            { success: false, code: acceptRes.code, error: acceptRes.error || 'Call session not found.' },
+            acceptRes.status
+          );
+        }
+
+        const call = acceptRes.data;
+        await dispatchWebRTCEvent(call.initiator.id, 'call_accepted', {
+          callId: call.callId,
           calleeId: authResult.verifiedUserId,
           timestamp: new Date().toISOString(),
         });
 
         return jsonResponse({ success: true, call });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed call acceptance request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed call acceptance request.' }, 400);
       }
     }
 
@@ -5889,7 +6055,8 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
@@ -5899,29 +6066,39 @@ async function authorizeConversationAccess(
       try {
         const body: any = await request.json();
         const { callId, reason } = body;
-        const call = workerActiveCalls.get(callId);
-        if (!call) {
-          return jsonResponse({ success: false, error: 'Call session not found.' }, 404);
-        }
-        if (call.initiator.id !== authResult.verifiedUserId && call.callee.id !== authResult.verifiedUserId) {
-          return jsonResponse({ success: false, error: 'Unauthorized: You are not a participant in this call.' }, 403);
+        if (!callId || typeof callId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid callId is required.' }, 400);
         }
 
-        call.status = 'rejected';
-        call.endedReason = reason || 'Call declined';
-        workerUserActiveCall.delete(call.initiator.id);
-        workerUserActiveCall.delete(call.callee.id);
+        const rejectRes = await rejectDurableCall(
+          getCallDbEnv(),
+          callId.trim(),
+          authResult.verifiedUserId,
+          reason
+        );
+        await emitTimedOutCallEvents(rejectRes.timedOutCalls);
 
-        const notifyTarget = call.callee.id === authResult.verifiedUserId ? call.initiator.id : call.callee.id;
-        broadcastToWorkerUser(notifyTarget, 'call_rejected', {
-          callId,
-          reason: call.endedReason,
-          timestamp: new Date().toISOString(),
-        });
+        if (!rejectRes.ok || !rejectRes.data) {
+          return jsonResponse(
+            { success: false, code: rejectRes.code, error: rejectRes.error || 'Call session not found.' },
+            rejectRes.status
+          );
+        }
 
-        return jsonResponse({ success: true });
+        const call = rejectRes.data;
+        if (!rejectRes.alreadyTerminal) {
+          const notifyTarget =
+            call.callee.id === authResult.verifiedUserId ? call.initiator.id : call.callee.id;
+          await dispatchWebRTCEvent(notifyTarget, 'call_rejected', {
+            callId: call.callId,
+            reason: call.endedReason || 'Call declined',
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        return jsonResponse({ success: true, call });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed call rejection request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed call rejection request.' }, 400);
       }
     }
 
@@ -5932,7 +6109,8 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
@@ -5942,30 +6120,41 @@ async function authorizeConversationAccess(
       try {
         const body: any = await request.json();
         const { callId, reason } = body;
-        const call = workerActiveCalls.get(callId);
-        if (!call) {
-          return jsonResponse({ success: false, error: 'Call session not found.' }, 404);
-        }
-        if (call.initiator.id !== authResult.verifiedUserId && call.callee.id !== authResult.verifiedUserId) {
-          return jsonResponse({ success: false, error: 'Unauthorized: You are not a participant in this call.' }, 403);
+        if (!callId || typeof callId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid callId is required.' }, 400);
         }
 
-        call.status = 'ended';
-        call.endedReason = reason || 'Call ended';
-        workerUserActiveCall.delete(call.initiator.id);
-        workerUserActiveCall.delete(call.callee.id);
+        const endRes = await endDurableCall(
+          getCallDbEnv(),
+          callId.trim(),
+          authResult.verifiedUserId,
+          reason
+        );
+        await emitTimedOutCallEvents(endRes.timedOutCalls);
 
-        const otherUserId = call.initiator.id === authResult.verifiedUserId ? call.callee.id : call.initiator.id;
-        broadcastToWorkerUser(otherUserId, 'call_ended', {
-          callId,
-          endedBy: authResult.verifiedUserId,
-          reason: call.endedReason,
-          timestamp: new Date().toISOString(),
-        });
+        if (!endRes.ok || !endRes.data) {
+          return jsonResponse(
+            { success: false, code: endRes.code, error: endRes.error || 'Call session not found.' },
+            endRes.status
+          );
+        }
 
-        return jsonResponse({ success: true });
+        const call = endRes.data;
+        if (!endRes.alreadyTerminal) {
+          const otherUserId =
+            call.initiator.id === authResult.verifiedUserId ? call.callee.id : call.initiator.id;
+          await dispatchWebRTCEvent(otherUserId, 'call_ended', {
+            callId: call.callId,
+            endedBy: authResult.verifiedUserId,
+            reason: call.endedReason || 'Call ended',
+            durationSeconds: call.durationSeconds,
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        return jsonResponse({ success: true, call });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed call end request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed call end request.' }, 400);
       }
     }
 
@@ -5976,7 +6165,8 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
@@ -5987,8 +6177,11 @@ async function authorizeConversationAccess(
         const body: any = await request.json();
         const { callId, type, payload } = body;
 
-        const ALLOWED_SIGNAL_TYPES = ['offer', 'answer', 'ice_candidate', 'mute_state', 'hangup'];
-        if (!type || typeof type !== 'string' || !ALLOWED_SIGNAL_TYPES.includes(type)) {
+        if (!callId || typeof callId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid callId is required.' }, 400);
+        }
+
+        if (!type || typeof type !== 'string' || !ALLOWED_SIGNAL_TYPES.includes(type as AllowedSignalType)) {
           return jsonResponse({ success: false, error: `Invalid signal type. Allowed types: ${ALLOWED_SIGNAL_TYPES.join(', ')}.` }, 400);
         }
 
@@ -6001,39 +6194,27 @@ async function authorizeConversationAccess(
           return jsonResponse({ success: false, error: 'Payload exceeds maximum allowed size (64KB).' }, 413);
         }
 
-        const call = workerActiveCalls.get(callId);
-        if (!call) {
-          return jsonResponse({ success: false, error: 'Call session not found.' }, 404);
-        }
-        if (call.initiator.id !== authResult.verifiedUserId && call.callee.id !== authResult.verifiedUserId) {
-          return jsonResponse({ success: false, error: 'Unauthorized: You are not a participant in this call.' }, 403);
-        }
-
-        if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed') {
-          return jsonResponse({ success: false, error: `Cannot signal on a call that is ${call.status}.` }, 409);
-        }
-
-        const signalId = `sig_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
-        const signalObj = {
-          id: signalId,
-          callId,
+        const sigRes = await postDurableCallSignal(getCallDbEnv(), {
+          callId: callId.trim(),
           senderId: authResult.verifiedUserId,
-          type,
+          type: type as AllowedSignalType,
           payload,
-          timestamp: Date.now(),
-        };
+        });
+        await emitTimedOutCallEvents(sigRes.timedOutCalls);
 
-        if (!workerCallSignals.has(callId)) {
-          workerCallSignals.set(callId, []);
+        if (!sigRes.ok || !sigRes.data) {
+          return jsonResponse(
+            { success: false, code: sigRes.code, error: sigRes.error || 'Failed to relay WebRTC signal.' },
+            sigRes.status
+          );
         }
-        workerCallSignals.get(callId)!.push(signalObj);
 
-        const targetUserId = call.initiator.id === authResult.verifiedUserId ? call.callee.id : call.initiator.id;
-        broadcastToWorkerUser(targetUserId, 'webrtc_signal', signalObj);
+        const { signal } = sigRes.data;
+        await dispatchWebRTCEvent(signal.receiverId, 'webrtc_signal', signal);
 
-        return jsonResponse({ success: true });
+        return jsonResponse({ success: true, signal });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed signaling request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed signaling request.' }, 400);
       }
     }
 
@@ -6044,66 +6225,91 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
         return jsonResponse({ success: false, error: 'Guests cannot access calls.' }, 403);
       }
 
-      const activeCallId = workerUserActiveCall.get(authResult.verifiedUserId);
-      const call = activeCallId ? workerActiveCalls.get(activeCallId) : null;
-      return jsonResponse({ success: true, call: call || null });
+      const activeRes = await getActiveCallForUserDurable(getCallDbEnv(), authResult.verifiedUserId);
+      await emitTimedOutCallEvents(activeRes.timedOutCalls);
+
+      if (!activeRes.ok) {
+        return jsonResponse(
+          { success: false, code: activeRes.code, error: activeRes.error || 'Failed to query active call.' },
+          activeRes.status
+        );
+      }
+
+      return jsonResponse({ success: true, call: activeRes.data || null });
     }
 
     // GET /api/webrtc/call/:callId/signals
     const signalsMatch = url.pathname.match(/^\/api\/webrtc\/call\/([^/]+)\/signals\/?$/);
     if (signalsMatch && request.method === 'GET') {
-      const callId = signalsMatch[1];
+      const callId = safeDecodeURIComponent(signalsMatch[1]);
       const authResult = await authenticateRequest(
         request,
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
         return jsonResponse({ success: false, error: 'Guests cannot access call sessions.' }, 403);
       }
 
-      const call = workerActiveCalls.get(callId);
-      if (!call) {
-        return jsonResponse({ success: false, error: 'Call session not found.' }, 404);
-      }
-      if (call.initiator.id !== authResult.verifiedUserId && call.callee.id !== authResult.verifiedUserId) {
-        return jsonResponse({ success: false, error: 'Unauthorized: You are not a participant in this call.' }, 403);
+      const afterParam = url.searchParams.get('after') || undefined;
+      const sigListRes = await getCallSignalsDurable(
+        getCallDbEnv(),
+        callId,
+        authResult.verifiedUserId,
+        afterParam
+      );
+      await emitTimedOutCallEvents(sigListRes.timedOutCalls);
+
+      if (!sigListRes.ok) {
+        return jsonResponse(
+          { success: false, code: sigListRes.code, error: sigListRes.error || 'Call session not found.' },
+          sigListRes.status
+        );
       }
 
-      const signals = workerCallSignals.get(callId) || [];
-      return jsonResponse({ success: true, signals });
+      return jsonResponse({ success: true, signals: sigListRes.data || [] });
     }
 
     // GET /api/webrtc/call/:callId
     const callGetMatch = url.pathname.match(/^\/api\/webrtc\/call\/([^/]+)\/?$/);
     if (callGetMatch && request.method === 'GET') {
-      const callId = callGetMatch[1];
+      const callId = safeDecodeURIComponent(callGetMatch[1]);
       const authResult = await authenticateRequest(
         request,
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.isGuestCaller) {
         return jsonResponse({ success: false, error: 'Guests cannot access call sessions.' }, 403);
       }
 
-      const call = workerActiveCalls.get(callId);
-      if (!call) {
-        return jsonResponse({ success: false, error: 'Call session not found.' }, 404);
+      const callRes = await getDurableCallById(getCallDbEnv(), callId);
+      await emitTimedOutCallEvents(callRes.timedOutCalls);
+
+      if (!callRes.ok || !callRes.data) {
+        return jsonResponse(
+          { success: false, code: callRes.code, error: callRes.error || 'Call session not found.' },
+          callRes.status
+        );
       }
+
+      const call = callRes.data;
       if (call.initiator.id !== authResult.verifiedUserId && call.callee.id !== authResult.verifiedUserId) {
         return jsonResponse({ success: false, error: 'Unauthorized: You are not a participant in this call.' }, 403);
       }
@@ -6375,36 +6581,37 @@ async function authorizeConversationAccess(
         if (!Array.isArray(tracks) || tracks.length === 0) {
           return jsonResponse({ success: false, error: 'At least one track descriptor is required.' }, 400);
         }
-
-        const hasLocalPublish = tracks.some((t: any) => t?.location === 'local');
-        if (hasLocalPublish || broadcastId) {
-          if (authResult.isGuestCaller) {
-            return jsonResponse({ success: false, error: 'Guests cannot publish broadcast media tracks.' }, 403);
-          }
-          if (!broadcastId || typeof broadcastId !== 'string') {
-            return jsonResponse({ success: false, error: 'broadcastId is required when publishing local tracks.' }, 400);
-          }
-          if (hasLocalPublish && (!sessionDescription || typeof sessionDescription.sdp !== 'string')) {
-            return jsonResponse({ success: false, error: 'Publisher SDP sessionDescription is required for local tracks.' }, 400);
-          }
-
-          const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
-          if (!existing.ok || !existing.data) {
-            return jsonResponse({ success: false, code: existing.code, error: existing.error || 'Broadcast not found.' }, existing.status);
-          }
-          if (existing.data.broadcasterId !== authResult.verifiedUserId) {
-            return jsonResponse({ success: false, error: 'Unauthorized: Only the broadcaster can publish tracks to this broadcast.' }, 403);
-          }
-          if (existing.data.sessionId !== sessionId) {
-            return jsonResponse({ success: false, error: 'SFU session mismatch for this broadcast.' }, 403);
-          }
-          if (existing.data.status === 'ended') {
-            return jsonResponse({ success: false, error: 'Broadcast session has already ended or expired.' }, 409);
-          }
-          if (isBroadcastRoomAdult(existing.data.roomId) && !isAuthorizedForAdultRoom(authResult)) {
-            return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
-          }
+        if (authResult.isGuestCaller) {
+          return jsonResponse({ success: false, error: 'Guests cannot publish broadcast media tracks.' }, 403);
         }
+        if (tracks.some((t: any) => !t || t.location !== 'local')) {
+          return jsonResponse({ success: false, error: 'Forbidden: Only local track publication is permitted on this endpoint.' }, 403);
+        }
+        if (!broadcastId || typeof broadcastId !== 'string' || !broadcastId.trim()) {
+          return jsonResponse({ success: false, error: 'Valid broadcastId is required when publishing tracks.' }, 400);
+        }
+        if (!sessionDescription || typeof sessionDescription.sdp !== 'string') {
+          return jsonResponse({ success: false, error: 'Publisher SDP sessionDescription is required for local tracks.' }, 400);
+        }
+
+        const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
+        if (!existing.ok || !existing.data) {
+          return jsonResponse({ success: false, code: existing.code, error: existing.error || 'Broadcast not found.' }, existing.status);
+        }
+        if (existing.data.broadcasterId !== authResult.verifiedUserId) {
+          return jsonResponse({ success: false, error: 'Unauthorized: Only the broadcaster can publish tracks to this broadcast.' }, 403);
+        }
+        if (existing.data.sessionId !== sessionId) {
+          return jsonResponse({ success: false, error: 'SFU session mismatch for this broadcast.' }, 403);
+        }
+        if (existing.data.status === 'ended') {
+          return jsonResponse({ success: false, error: 'Broadcast session has already ended or expired.' }, 409);
+        }
+        if (isBroadcastRoomAdult(existing.data.roomId) && !isAuthorizedForAdultRoom(authResult)) {
+          return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
+        }
+
+        const hasLocalPublish = true;
 
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), 6000);
@@ -6530,11 +6737,15 @@ async function authorizeConversationAccess(
 
       try {
         const body: any = await request.json();
-        const { sessionId, sessionDescription, broadcastId } = body;
+        const { sessionId, sessionDescription, broadcastId, subscriberToken } = body;
 
-        if (!sessionId || typeof sessionId !== 'string') {
+        if (!broadcastId || typeof broadcastId !== 'string' || !broadcastId.trim()) {
+          return jsonResponse({ success: false, error: 'Valid broadcastId is required to authorize SFU renegotiation.' }, 400);
+        }
+        if (!sessionId || typeof sessionId !== 'string' || !sessionId.trim()) {
           return jsonResponse({ success: false, error: 'Valid sessionId is required.' }, 400);
         }
+        const cleanSessionId = sessionId.trim();
         if (
           !sessionDescription ||
           typeof sessionDescription !== 'object' ||
@@ -6545,13 +6756,101 @@ async function authorizeConversationAccess(
           return jsonResponse({ success: false, error: 'Valid SDP sessionDescription is required.' }, 400);
         }
 
-        if (broadcastId && typeof broadcastId === 'string') {
-          const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
-          if (!existing.ok || !existing.data) {
-            return jsonResponse({ success: false, code: existing.code, error: existing.error || 'Broadcast not found.' }, existing.status);
+        // Authoritative broadcast lookup & lifecycle validation from durable registry
+        const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId.trim());
+        if (!existing.ok || !existing.data) {
+          return jsonResponse({ success: false, code: existing.code, error: existing.error || 'Broadcast not found.' }, existing.status);
+        }
+
+        const broadcast = existing.data;
+        if (broadcast.status === 'ended') {
+          return jsonResponse({ success: false, code: 'BROADCAST_ENDED', error: 'Broadcast session has ended or expired.' }, 409);
+        }
+
+        if (isBroadcastRoomAdult(broadcast.roomId) && !isAuthorizedForAdultRoom(authResult)) {
+          return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
+        }
+
+        // Server-verified ownership: never trust client-supplied role claims
+        const isBroadcasterOwner = !authResult.isGuestCaller && broadcast.broadcasterId === authResult.verifiedUserId;
+        if (isBroadcasterOwner) {
+          if (!broadcast.sessionId || broadcast.sessionId !== cleanSessionId) {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'FORBIDDEN_SFU_SESSION_MISMATCH',
+                error: 'Forbidden: SFU session does not belong to your broadcaster session.',
+              },
+              403
+            );
           }
-          if (isBroadcastRoomAdult(existing.data.roomId) && !isAuthorizedForAdultRoom(authResult)) {
-            return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
+        } else {
+          if (broadcast.status !== 'live') {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'BROADCAST_NOT_LIVE',
+                error: 'Broadcast is not currently live for viewer renegotiation.',
+              },
+              409
+            );
+          }
+          if (broadcast.sessionId && broadcast.sessionId === cleanSessionId) {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'FORBIDDEN_PUBLISHER_SESSION_ACCESS',
+                error: 'Forbidden: Viewers cannot renegotiate the broadcaster SFU session.',
+              },
+              403
+            );
+          }
+
+          const rawSubToken =
+            typeof subscriberToken === 'string' && subscriberToken.trim()
+              ? subscriberToken.trim()
+              : request.headers.get('x-subscriber-token')?.trim();
+
+          const signingSecret = getSfuSubscriberSigningSecret(env, guestSecretInfo);
+          if (!signingSecret) {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'SUBSCRIBER_PROOF_UNAVAILABLE',
+                error: 'Server configuration error: Subscriber proof signing secret is missing.',
+              },
+              503
+            );
+          }
+
+          const proofCheck = await verifySubscriberSessionProof(rawSubToken, signingSecret);
+          if (!proofCheck.valid || !proofCheck.payload) {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'FORBIDDEN_SUBSCRIBER_PROOF_INVALID',
+                error: `Forbidden: ${proofCheck.reason || 'Valid subscriber session proof required.'}`,
+              },
+              403
+            );
+          }
+
+          const proof = proofCheck.payload;
+          if (
+            proof.uid !== authResult.verifiedUserId ||
+            proof.sid !== cleanSessionId ||
+            proof.bid !== broadcast.id ||
+            proof.pubSid !== broadcast.sessionId ||
+            proof.room !== broadcast.roomId
+          ) {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'FORBIDDEN_SUBSCRIBER_PROOF_MISMATCH',
+                error: 'Forbidden: Subscriber SFU session ownership verification failed.',
+              },
+              403
+            );
           }
         }
 
@@ -6560,7 +6859,7 @@ async function authorizeConversationAccess(
         let sfuRes: Response;
         try {
           sfuRes = await fetch(
-            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/${encodeURIComponent(sessionId)}/renegotiate`,
+            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/${encodeURIComponent(cleanSessionId)}/renegotiate`,
             {
               method: 'PUT',
               headers: {
@@ -6749,6 +7048,15 @@ async function authorizeConversationAccess(
           }, 503);
         }
 
+        const signingSecret = getSfuSubscriberSigningSecret(env, guestSecretInfo);
+        if (!signingSecret) {
+          return jsonResponse({
+            success: false,
+            code: 'SUBSCRIBER_PROOF_UNAVAILABLE',
+            error: 'Server configuration error: Subscriber signing secret is missing.',
+          }, 503);
+        }
+
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), 7000);
         try {
@@ -6820,9 +7128,26 @@ async function authorizeConversationAccess(
             );
           }
 
+          const nowMs = Date.now();
+          const maxExp = broadcast.expiresAt ? Math.min(nowMs + 5 * 60 * 1000, broadcast.expiresAt) : nowMs + 5 * 60 * 1000;
+          const subscriberToken = await signSubscriberSessionProof(
+            {
+              kind: 'sfu_subscriber',
+              bid: broadcast.id,
+              sid: subscriberSessionId,
+              uid: authResult.verifiedUserId,
+              pubSid: broadcast.sessionId,
+              room: broadcast.roomId,
+              iat: nowMs,
+              exp: Math.max(nowMs + 10_000, maxExp),
+            },
+            signingSecret
+          );
+
           return jsonResponse({
             success: true,
             sessionId: subscriberSessionId,
+            subscriberToken,
             broadcasterSessionId: broadcast.sessionId,
             tracks: broadcast.tracks,
             sfuOffer: tracksData?.sessionDescription || null,

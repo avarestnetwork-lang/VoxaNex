@@ -82,6 +82,10 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCallStatus(call.status);
 
       if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed') {
+        setIncomingCall((prev) => (prev?.callId === call.callId ? null : prev));
+        setLocalStream(null);
+        setRemoteStream(null);
+        setIsCallingInProgress(false);
         if (durationTimerRef.current) {
           clearInterval(durationTimerRef.current);
           durationTimerRef.current = null;

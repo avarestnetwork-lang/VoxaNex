@@ -54,6 +54,7 @@ export interface SubscribeBroadcastResponse {
   success: boolean;
   statusCode?: number;
   sessionId?: string;
+  subscriberToken?: string;
   broadcasterSessionId?: string;
   tracks?: BroadcastPublishedTrack[];
   sfuOffer?: RTCSessionDescriptionInit | null;
@@ -325,7 +326,8 @@ class BroadcastService {
   public async renegotiateSession(params: {
     sessionId: string;
     sessionDescription: RTCSessionDescriptionInit;
-    broadcastId?: string;
+    broadcastId: string;
+    subscriberToken?: string;
   }): Promise<RenegotiateResponse> {
     try {
       const headers = await this.getHeaders();
@@ -588,6 +590,7 @@ class BroadcastService {
         const renegRes = await this.renegotiateSession({
           sessionId: subRes.sessionId,
           broadcastId: params.broadcastId,
+          subscriberToken: subRes.subscriberToken,
           sessionDescription: { type: finalAnswer.type, sdp: finalAnswer.sdp },
         });
         if (!renegRes.success) {

@@ -1562,6 +1562,8 @@ export const databaseService = {
 
   /**
    * Broadcast WebRTC signaling lifecycle events to a dedicated user channel (`webrtc_user:${userId}`).
+   * Uses REST broadcast (`httpSend` / unsubscribed `send`) when running in stateless Worker isolates,
+   * avoiding slow/unreliable WebSocket handshakes per HTTP request.
    */
   async broadcastWebRTCEvent(
     userId: string,
@@ -1571,63 +1573,52 @@ export const databaseService = {
   ): Promise<string> {
     const supabase = overrideClient || getSupabaseClient();
     if (!supabase || !userId) return 'no_client';
+    const channelName = `webrtc_user:${userId}`;
+
     try {
-      const channelName = `webrtc_user:${userId}`;
-      const entry = sharedChannels.get(channelName);
-      if (entry?.channel && entry.status === 'SUBSCRIBED') {
-        return await entry.channel.send({
-          type: 'broadcast',
-          event: eventName,
-          payload,
-        });
+      // Reuse active WebSocket subscription only on long-lived client tabs
+      if (!overrideClient) {
+        const entry = sharedChannels.get(channelName);
+        if (entry?.channel && entry.status === 'SUBSCRIBED') {
+          return await entry.channel.send({
+            type: 'broadcast',
+            event: eventName,
+            payload,
+          });
+        }
       }
 
       const tempChannel = supabase.channel(channelName, {
         config: { broadcast: { self: false } },
       });
-      return await new Promise<string>((resolve) => {
-        let settled = false;
-        const timeout = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            try {
-              supabase.removeChannel(tempChannel);
-            } catch {}
-            resolve('timed_out');
-          }
-        }, 2500);
 
-        tempChannel.subscribe(async (status: string) => {
-          if (settled) return;
-          if (status === 'SUBSCRIBED') {
-            settled = true;
-            clearTimeout(timeout);
-            try {
-              const sendStatus = await tempChannel.send({
-                type: 'broadcast',
-                event: eventName,
-                payload,
-              });
-              try {
-                supabase.removeChannel(tempChannel);
-              } catch {}
-              resolve(sendStatus);
-            } catch {
-              try {
-                supabase.removeChannel(tempChannel);
-              } catch {}
-              resolve('error');
+      try {
+        // Preferred stateless HTTP REST delivery in @supabase/realtime-js >= 2.97
+        if (typeof tempChannel.httpSend === 'function') {
+          try {
+            const httpRes = await tempChannel.httpSend(eventName, payload, { timeout: 2500 });
+            if (httpRes?.success) {
+              return 'ok';
             }
-          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            settled = true;
-            clearTimeout(timeout);
-            try {
-              supabase.removeChannel(tempChannel);
-            } catch {}
-            resolve(status);
+          } catch {
+            // Fall through to legacy REST broadcast send() if Realtime server < 2.97 or mock
           }
+        }
+
+        // Calling send() without subscribe() posts over Realtime REST API
+        const status = await tempChannel.send({
+          type: 'broadcast',
+          event: eventName,
+          payload,
         });
-      });
+        return typeof status === 'string' ? status : 'ok';
+      } finally {
+        try {
+          supabase.removeChannel(tempChannel);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
     } catch (e) {
       console.warn(`[VX-WebRTC] broadcastWebRTCEvent (${eventName}) error:`, e);
       return 'error';
@@ -1635,23 +1626,82 @@ export const databaseService = {
   },
 
   /**
-   * Subscribe to WebRTC signaling lifecycle events for a specific user via Supabase Realtime.
+   * Subscribe to WebRTC signaling lifecycle events for a specific user via Supabase Realtime
+   * (multiplexing Realtime Broadcast + postgres_changes on call_sessions & webrtc_signals).
    */
   subscribeToUserWebRTCEvents(
     userId: string,
-    onEvent: (eventName: string, payload: any) => void
+    onEvent: (eventName: string, payload: any) => void,
+    onStatusChange?: (status: string) => void
   ): () => void {
     const supabase = getSupabaseClient();
     if (!supabase || !userId) return () => {};
 
     const channelName = `webrtc_user:${userId}`;
-    let entry = sharedChannels.get(channelName);
+    let entry: any = sharedChannels.get(channelName);
+
+    const mapCallSessionRowToEvent = (row: any): { eventName: string; payload: any } | null => {
+      if (!row || !row.id) return null;
+      const sigState = String(row.signaling_state || '').toLowerCase();
+      const status = String(row.status || '').toLowerCase();
+
+      if (sigState === 'connecting' || sigState === 'accepted') {
+        if (row.initiator_id === userId) {
+          return {
+            eventName: 'call_accepted',
+            payload: {
+              callId: row.id,
+              calleeId: row.callee_id,
+              timestamp: new Date().toISOString(),
+            },
+          };
+        }
+        return null;
+      }
+      if (sigState === 'rejected') {
+        return {
+          eventName: 'call_rejected',
+          payload: {
+            callId: row.id,
+            reason: row.ended_reason || 'Call declined',
+            timestamp: row.ended_at || new Date().toISOString(),
+          },
+        };
+      }
+      if (sigState === 'missed' || sigState === 'timed_out') {
+        return {
+          eventName: 'call_timeout',
+          payload: {
+            callId: row.id,
+            reason: row.ended_reason || 'No answer (timed out)',
+            timestamp: row.ended_at || new Date().toISOString(),
+          },
+        };
+      }
+      if (sigState === 'ended' || status === 'ended') {
+        return {
+          eventName: 'call_ended',
+          payload: {
+            callId: row.id,
+            reason: row.ended_reason || 'Call ended',
+            durationSeconds: row.duration_seconds,
+            timestamp: row.ended_at || new Date().toISOString(),
+          },
+        };
+      }
+      return null;
+    };
 
     if (!entry) {
       const channel = supabase.channel(channelName, {
         config: { broadcast: { self: false } },
       });
-      entry = { channel, refs: 0, listeners: new Set() };
+      entry = {
+        channel,
+        refs: 0,
+        listeners: new Set(),
+        statusListeners: new Set<(status: string) => void>(),
+      };
       sharedChannels.set(channelName, entry);
 
       const events = [
@@ -1667,14 +1717,98 @@ export const databaseService = {
         channel.on('broadcast', { event: evt }, (msg: any) => {
           const data = msg?.payload;
           if (data !== undefined) {
-            entry!.listeners.forEach((l) => l(evt, data));
+            entry!.listeners.forEach((l: any) => l(evt, data));
           }
         });
       });
 
+      // Authoritative DB changes backup (delivers even if an edge broadcast drops)
+      channel
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'call_sessions',
+            filter: `callee_id=eq.${userId}`,
+          },
+          (pgMsg: any) => {
+            const row = pgMsg?.new;
+            if (!row || row.status !== 'active') return;
+            const sigState = String(row.signaling_state || '').toLowerCase();
+            if (sigState !== 'ringing' && sigState !== 'initiated') return;
+            entry!.listeners.forEach((l: any) =>
+              l('incoming_call', {
+                callId: row.id,
+                conversationId: row.conversation_id,
+                initiatorId: row.initiator_id,
+                calleeId: row.callee_id,
+                mediaKind: row.media_kind || (row.mode === 'voice' ? 'audio' : 'video'),
+                needsHydration: true,
+                timestamp: row.started_at || new Date().toISOString(),
+              })
+            );
+          }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'call_sessions',
+            filter: `initiator_id=eq.${userId}`,
+          },
+          (pgMsg: any) => {
+            const mapped = mapCallSessionRowToEvent(pgMsg?.new);
+            if (mapped) {
+              entry!.listeners.forEach((l: any) => l(mapped.eventName, mapped.payload));
+            }
+          }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'call_sessions',
+            filter: `callee_id=eq.${userId}`,
+          },
+          (pgMsg: any) => {
+            const mapped = mapCallSessionRowToEvent(pgMsg?.new);
+            if (mapped) {
+              entry!.listeners.forEach((l: any) => l(mapped.eventName, mapped.payload));
+            }
+          }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'webrtc_signals',
+            filter: `receiver_id=eq.${userId}`,
+          },
+          (pgMsg: any) => {
+            const row = pgMsg?.new;
+            if (!row || !row.id) return;
+            entry!.listeners.forEach((l: any) =>
+              l('webrtc_signal', {
+                id: String(row.id),
+                callId: String(row.call_id),
+                senderId: String(row.sender_id),
+                receiverId: String(row.receiver_id),
+                type: row.signal_type,
+                payload: row.payload,
+                timestamp: row.created_at || new Date().toISOString(),
+              })
+            );
+          }
+        );
+
       channel.subscribe((status: string) => {
         if (entry) {
           entry.status = status;
+          entry.statusListeners?.forEach((sl: (s: string) => void) => sl(status));
         }
       });
     }
@@ -1682,11 +1816,20 @@ export const databaseService = {
     entry.refs++;
     const listener = (eventName: string, payload: any) => onEvent(eventName, payload);
     entry.listeners.add(listener);
+    if (onStatusChange && entry.statusListeners) {
+      entry.statusListeners.add(onStatusChange);
+      if (entry.status) {
+        onStatusChange(entry.status);
+      }
+    }
 
     return () => {
-      const currentEntry = sharedChannels.get(channelName);
+      const currentEntry: any = sharedChannels.get(channelName);
       if (currentEntry) {
         currentEntry.listeners.delete(listener);
+        if (onStatusChange && currentEntry.statusListeners) {
+          currentEntry.statusListeners.delete(onStatusChange);
+        }
         currentEntry.refs--;
         if (currentEntry.refs <= 0) {
           try {

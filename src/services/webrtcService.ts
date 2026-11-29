@@ -14,6 +14,10 @@ export class WebRTCService {
   private currentCall: CallSessionData | null = null;
   private pendingIceCandidates: RTCIceCandidateInit[] = [];
   private processedSignalIds = new Set<string>();
+  private processedLifecycleEvents = new Set<string>();
+  private inFlightCallHydrations = new Set<string>();
+  private recoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private activeUserId: string | null = null;
 
   // Callbacks
   private onRemoteStreamCallbacks: Set<(stream: MediaStream) => void> = new Set();
@@ -23,8 +27,263 @@ export class WebRTCService {
   private onSignalCallbacks: Set<(signal: WebRTCSignal) => void> = new Set();
   private onErrorCallbacks: Set<(err: string) => void> = new Set();
 
+  private markLifecycleEventOnce(eventName: string, callId?: string): boolean {
+    if (!callId) return true;
+    const key = `${eventName}:${callId}`;
+    if (this.processedLifecycleEvents.has(key)) return false;
+    this.processedLifecycleEvents.add(key);
+    if (this.processedLifecycleEvents.size > 200) {
+      const oldest = this.processedLifecycleEvents.values().next().value;
+      if (oldest) this.processedLifecycleEvents.delete(oldest);
+    }
+    return true;
+  }
+
+  private stopRecoveryLoop() {
+    if (this.recoveryTimer) {
+      clearInterval(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+  }
+
+  private ensureRecoveryLoop(userId: string) {
+    if (this.recoveryTimer) return;
+    this.recoveryTimer = setInterval(() => {
+      if (
+        !this.currentCall ||
+        (this.currentCall.status !== 'ringing' && this.currentCall.status !== 'connecting')
+      ) {
+        this.stopRecoveryLoop();
+        return;
+      }
+      void this.syncActiveCall(userId);
+    }, 3500);
+  }
+
   /**
-   * Initialize signaling stream (SSE + Supabase Realtime fallback) with Authorization Bearer header
+   * Fetch authoritative call session by ID and return null on non-ok/error
+   */
+  public async fetchCallById(callId: string): Promise<CallSessionData | null> {
+    if (!callId) return null;
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/webrtc/call/${encodeURIComponent(callId)}`, { headers });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { success?: boolean; call?: CallSessionData };
+      return data?.success && data.call ? data.call : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Sync queued WebRTC signaling messages for the current call from durable DB storage
+   */
+  public async syncCallSignals(callId: string, afterTimestamp?: string): Promise<void> {
+    const userId = this.activeUserId;
+    if (!callId || !userId) return;
+    try {
+      const headers = await this.getAuthHeaders();
+      const qs = afterTimestamp ? `?after=${encodeURIComponent(afterTimestamp)}` : '';
+      const res = await fetch(`/api/webrtc/call/${encodeURIComponent(callId)}/signals${qs}`, {
+        headers,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { success?: boolean; signals?: WebRTCSignal[] };
+      if (!data?.success || !Array.isArray(data.signals)) return;
+      for (const sig of data.signals) {
+        if (sig && sig.id) {
+          this.handleIncomingEvent('webrtc_signal', sig, userId);
+        }
+      }
+    } catch {
+      // Non-fatal recovery failure
+    }
+  }
+
+  /**
+   * Recover any active/ringing call across isolate reconnects, reloads, or missed events
+   */
+  public async syncActiveCall(userId: string): Promise<void> {
+    if (!userId) return;
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch('/api/webrtc/call/active', { headers });
+      if (!res.ok) return;
+      const data = (await res.json()) as { success?: boolean; call?: CallSessionData | null };
+      if (!data?.success) return;
+
+      const serverCall = data.call || null;
+
+      if (!serverCall) {
+        // Check whether local active/ringing call ended, rejected, or timed out on another isolate
+        if (
+          this.currentCall &&
+          (this.currentCall.status === 'ringing' ||
+            this.currentCall.status === 'connecting' ||
+            this.currentCall.status === 'active')
+        ) {
+          const finalCall = await this.fetchCallById(this.currentCall.callId);
+          if (finalCall) {
+            if (finalCall.status === 'rejected') {
+              this.handleIncomingEvent(
+                'call_rejected',
+                { callId: finalCall.callId, reason: finalCall.endedReason },
+                userId
+              );
+            } else if (finalCall.status === 'missed') {
+              this.handleIncomingEvent(
+                'call_timeout',
+                { callId: finalCall.callId, reason: finalCall.endedReason },
+                userId
+              );
+            } else if (finalCall.status === 'ended' || finalCall.status === 'failed') {
+              this.handleIncomingEvent(
+                'call_ended',
+                {
+                  callId: finalCall.callId,
+                  reason: finalCall.endedReason,
+                  durationSeconds: finalCall.durationSeconds,
+                },
+                userId
+              );
+            }
+          }
+        }
+        return;
+      }
+
+      if (serverCall.status === 'ringing' && serverCall.callee?.id === userId) {
+        this.handleIncomingEvent('incoming_call', serverCall, userId);
+        return;
+      }
+
+      if (serverCall.status === 'connecting' || serverCall.status === 'active') {
+        if (
+          this.currentCall &&
+          this.currentCall.callId === serverCall.callId &&
+          this.currentCall.status === 'ringing' &&
+          serverCall.initiator?.id === userId
+        ) {
+          this.handleIncomingEvent(
+            'call_accepted',
+            { callId: serverCall.callId, calleeId: serverCall.callee?.id },
+            userId
+          );
+        } else if (!this.currentCall) {
+          this.currentCall = serverCall;
+          this.onCallStatusCallbacks.forEach((cb) => cb(serverCall));
+        }
+        await this.syncCallSignals(serverCall.callId);
+      }
+    } catch {
+      // Ignore transient network recovery errors
+    }
+  }
+
+  private handleIncomingEvent = (eventName: string, dataObj: any, userId: string) => {
+    try {
+      if (!dataObj || typeof dataObj !== 'object') return;
+
+      if (eventName === 'connected') {
+        void this.syncActiveCall(userId);
+        return;
+      }
+
+      if (eventName === 'incoming_call') {
+        const callId = dataObj.callId;
+        if (!callId) return;
+
+        // If triggered from postgres_changes without initiator profile, hydrate first
+        if ((dataObj.needsHydration || !dataObj.initiator?.nickname) && !this.inFlightCallHydrations.has(callId)) {
+          this.inFlightCallHydrations.add(callId);
+          void this.fetchCallById(callId)
+            .then((fullCall) => {
+              this.inFlightCallHydrations.delete(callId);
+              if (fullCall && fullCall.status === 'ringing') {
+                this.handleIncomingEvent('incoming_call', fullCall, userId);
+              }
+            })
+            .catch(() => {
+              this.inFlightCallHydrations.delete(callId);
+            });
+          return;
+        }
+
+        if (!this.markLifecycleEventOnce('incoming_call', callId)) return;
+
+        const incomingSession: CallSessionData = {
+          callId,
+          conversationId: dataObj.conversationId,
+          initiator: dataObj.initiator,
+          callee: dataObj.callee,
+          mediaKind: dataObj.mediaKind || 'video',
+          status: 'ringing',
+          startedAt: dataObj.startedAt || Date.now(),
+        };
+        this.currentCall = incomingSession;
+        this.ensureRecoveryLoop(userId);
+        this.onIncomingCallCallbacks.forEach((cb) => cb(incomingSession));
+      } else if (eventName === 'call_accepted') {
+        if (!this.markLifecycleEventOnce('call_accepted', dataObj.callId)) return;
+        if (this.currentCall && this.currentCall.callId === dataObj.callId) {
+          this.currentCall.status = 'connecting';
+          this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+          if (
+            this.currentCall.initiator.id === userId &&
+            (this.peerConnection || (this.localStream && typeof RTCPeerConnection !== 'undefined'))
+          ) {
+            void this.createAndSendOffer(dataObj.callId, userId);
+          }
+        }
+      } else if (eventName === 'call_rejected') {
+        if (!this.markLifecycleEventOnce('call_rejected', dataObj.callId)) return;
+        if (this.currentCall && this.currentCall.callId === dataObj.callId) {
+          this.currentCall.status = 'rejected';
+          this.currentCall.endedReason = dataObj.reason || 'Call rejected';
+          this.stopRecoveryLoop();
+          this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+          this.cleanupPeerConnection();
+        }
+      } else if (eventName === 'call_ended') {
+        if (!this.markLifecycleEventOnce('call_ended', dataObj.callId)) return;
+        if (this.currentCall && this.currentCall.callId === dataObj.callId) {
+          this.currentCall.status = 'ended';
+          this.currentCall.endedReason = dataObj.reason || 'Call ended';
+          this.currentCall.durationSeconds = dataObj.durationSeconds;
+          this.stopRecoveryLoop();
+          this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+          this.cleanupPeerConnection();
+        }
+      } else if (eventName === 'call_timeout') {
+        if (!this.markLifecycleEventOnce('call_timeout', dataObj.callId)) return;
+        if (this.currentCall && this.currentCall.callId === dataObj.callId) {
+          this.currentCall.status = 'missed';
+          this.currentCall.endedReason = dataObj.reason || 'No answer (timed out)';
+          this.stopRecoveryLoop();
+          this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+          this.cleanupPeerConnection();
+        }
+      } else if (eventName === 'webrtc_signal') {
+        const signal: WebRTCSignal = dataObj;
+        if (signal && signal.id) {
+          if (this.processedSignalIds.has(signal.id)) return;
+          this.processedSignalIds.add(signal.id);
+          if (this.processedSignalIds.size > 300) {
+            const oldest = this.processedSignalIds.values().next().value;
+            if (oldest) this.processedSignalIds.delete(oldest);
+          }
+        }
+        this.onSignalCallbacks.forEach((cb) => cb(signal));
+        void this.handleIncomingSignal(signal, userId);
+      }
+    } catch (err) {
+      console.error('Failed to handle incoming WebRTC signaling event', err);
+    }
+  };
+
+  /**
+   * Initialize signaling stream (Supabase Realtime + SSE + Active Call Recovery) with Authorization Bearer header
    */
   public subscribeToSignaling(userId: string): () => void {
     if (this.customSseCleanup) {
@@ -35,68 +294,8 @@ export class WebRTCService {
       this.unsubscribeSupabaseEvents();
       this.unsubscribeSupabaseEvents = null;
     }
-
-    const handleIncomingEvent = (eventName: string, dataObj: any) => {
-      try {
-        if (eventName === 'incoming_call') {
-          const incomingSession: CallSessionData = {
-            callId: dataObj.callId,
-            conversationId: dataObj.conversationId,
-            initiator: dataObj.initiator,
-            callee: dataObj.callee,
-            mediaKind: dataObj.mediaKind || 'video',
-            status: 'ringing',
-            startedAt: Date.now(),
-          };
-          this.currentCall = incomingSession;
-          this.onIncomingCallCallbacks.forEach((cb) => cb(incomingSession));
-        } else if (eventName === 'call_accepted') {
-          if (this.currentCall && this.currentCall.callId === dataObj.callId) {
-            this.currentCall.status = 'connecting';
-            this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
-            if (this.peerConnection && this.currentCall.initiator.id === userId) {
-              this.createAndSendOffer(dataObj.callId, userId);
-            }
-          }
-        } else if (eventName === 'call_rejected') {
-          if (this.currentCall && this.currentCall.callId === dataObj.callId) {
-            this.currentCall.status = 'rejected';
-            this.currentCall.endedReason = dataObj.reason || 'Call rejected';
-            this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
-            this.cleanupPeerConnection();
-          }
-        } else if (eventName === 'call_ended') {
-          if (this.currentCall && this.currentCall.callId === dataObj.callId) {
-            this.currentCall.status = 'ended';
-            this.currentCall.endedReason = dataObj.reason || 'Call ended';
-            this.currentCall.durationSeconds = dataObj.durationSeconds;
-            this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
-            this.cleanupPeerConnection();
-          }
-        } else if (eventName === 'call_timeout') {
-          if (this.currentCall && this.currentCall.callId === dataObj.callId) {
-            this.currentCall.status = 'missed';
-            this.currentCall.endedReason = dataObj.reason || 'No answer (timed out)';
-            this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
-            this.cleanupPeerConnection();
-          }
-        } else if (eventName === 'webrtc_signal') {
-          const signal: WebRTCSignal = dataObj;
-          if (signal && signal.id) {
-            if (this.processedSignalIds.has(signal.id)) return;
-            this.processedSignalIds.add(signal.id);
-            if (this.processedSignalIds.size > 200) {
-              const oldest = this.processedSignalIds.values().next().value;
-              if (oldest) this.processedSignalIds.delete(oldest);
-            }
-          }
-          this.onSignalCallbacks.forEach((cb) => cb(signal));
-          this.handleIncomingSignal(signal, userId);
-        }
-      } catch (err) {
-        console.error('Failed to handle incoming WebRTC signaling event', err);
-      }
-    };
+    this.stopRecoveryLoop();
+    this.activeUserId = userId;
 
     // 1. Custom SSE Stream with Bearer Token header
     const cleanupSse = connectCustomSSE({
@@ -112,7 +311,7 @@ export class WebRTCService {
       onEvent: (eventName, dataStr) => {
         try {
           const parsed = JSON.parse(dataStr);
-          handleIncomingEvent(eventName, parsed);
+          this.handleIncomingEvent(eventName, parsed, userId);
         } catch {
           // ignore non-json pings
         }
@@ -124,15 +323,26 @@ export class WebRTCService {
     });
     this.customSseCleanup = cleanupSse;
 
-    // 2. Supabase Realtime channel subscription backup
+    // 2. Supabase Realtime channel subscription (Broadcast + postgres_changes)
     try {
-      const unsubSupabase = databaseService.subscribeToUserWebRTCEvents(userId, (eventName, payload) => {
-        handleIncomingEvent(eventName, payload);
-      });
+      const unsubSupabase = databaseService.subscribeToUserWebRTCEvents(
+        userId,
+        (eventName, payload) => {
+          this.handleIncomingEvent(eventName, payload, userId);
+        },
+        (status) => {
+          if (status === 'SUBSCRIBED') {
+            void this.syncActiveCall(userId);
+          }
+        }
+      );
       this.unsubscribeSupabaseEvents = unsubSupabase;
     } catch {
       // ignore if supabase not configured
     }
+
+    // 3. Initial active-call sync for reload / reconnect recovery
+    void this.syncActiveCall(userId);
 
     return () => {
       if (this.customSseCleanup === cleanupSse) {
@@ -142,6 +352,10 @@ export class WebRTCService {
       if (this.unsubscribeSupabaseEvents) {
         this.unsubscribeSupabaseEvents();
         this.unsubscribeSupabaseEvents = null;
+      }
+      this.stopRecoveryLoop();
+      if (this.activeUserId === userId) {
+        this.activeUserId = null;
       }
     };
   }
@@ -256,8 +470,9 @@ export class WebRTCService {
       this.onConnectionStateCallbacks.forEach((cb) => cb(pc.connectionState));
       if (pc.connectionState === 'connected' && this.currentCall) {
         this.currentCall.status = 'active';
+        this.stopRecoveryLoop();
         this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      } else if (pc.connectionState === 'failed') {
         this.onErrorCallbacks.forEach((cb) => cb('WebRTC connection failed. Network or firewall issue.'));
       }
     };
@@ -336,7 +551,15 @@ export class WebRTCService {
           this.pendingIceCandidates.push(signal.payload);
         }
       }
+    } else if (signal.type === 'mute_state') {
+      // Handled by UI listeners via onSignalCallbacks
     } else if (signal.type === 'hangup') {
+      if (this.currentCall && this.currentCall.callId === signal.callId) {
+        this.currentCall.status = 'ended';
+        this.currentCall.endedReason = 'Partner hung up';
+        this.stopRecoveryLoop();
+        this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+      }
       this.cleanupPeerConnection();
     }
   }
@@ -387,6 +610,7 @@ export class WebRTCService {
       const data = (await res.json()) as { success?: boolean; call?: CallSessionData; error?: string };
       if (data.success && data.call) {
         this.currentCall = data.call;
+        this.ensureRecoveryLoop(params.initiatorId);
         return { success: true, call: data.call };
       }
       return { success: false, error: data.error || 'Failed to initiate call.' };
@@ -396,7 +620,7 @@ export class WebRTCService {
   }
 
   /**
-   * Accept incoming call with auth headers
+   * Accept incoming call with auth headers and immediately recover any queued signals
    */
   public async acceptCall(callId: string, calleeId: string): Promise<{ success: boolean; call?: CallSessionData; error?: string }> {
     try {
@@ -409,6 +633,8 @@ export class WebRTCService {
       const data = (await res.json()) as { success?: boolean; call?: CallSessionData; error?: string };
       if (data.success && data.call) {
         this.currentCall = data.call;
+        this.ensureRecoveryLoop(calleeId);
+        void this.syncCallSignals(callId);
         return { success: true, call: data.call };
       }
       return { success: false, error: data.error || 'Failed to accept call.' };
@@ -429,12 +655,14 @@ export class WebRTCService {
         body: JSON.stringify({ callId, calleeId, reason }),
       });
       const data = (await res.json()) as { success?: boolean };
+      this.stopRecoveryLoop();
       if (this.currentCall && this.currentCall.callId === callId) {
         this.currentCall = null;
       }
       this.cleanupPeerConnection();
       return Boolean(data.success);
     } catch {
+      this.stopRecoveryLoop();
       return false;
     }
   }
@@ -451,12 +679,14 @@ export class WebRTCService {
         body: JSON.stringify({ callId, userId, reason }),
       });
       const data = (await res.json()) as { success?: boolean };
+      this.stopRecoveryLoop();
       if (this.currentCall && this.currentCall.callId === callId) {
         this.currentCall.status = 'ended';
       }
       this.cleanupPeerConnection();
       return Boolean(data.success);
     } catch {
+      this.stopRecoveryLoop();
       this.cleanupPeerConnection();
       return false;
     }
@@ -466,6 +696,7 @@ export class WebRTCService {
    * Clean up PeerConnection and local/remote tracks
    */
   public cleanupPeerConnection() {
+    this.stopRecoveryLoop();
     if (this.peerConnection) {
       this.peerConnection.ontrack = null;
       this.peerConnection.onicecandidate = null;
@@ -521,6 +752,11 @@ export class WebRTCService {
   public onIncomingCall(cb: (call: CallSessionData) => void): () => void {
     this.onIncomingCallCallbacks.add(cb);
     return () => this.onIncomingCallCallbacks.delete(cb);
+  }
+
+  public onSignal(cb: (signal: WebRTCSignal) => void): () => void {
+    this.onSignalCallbacks.add(cb);
+    return () => this.onSignalCallbacks.delete(cb);
   }
 
   public onError(cb: (err: string) => void): () => void {

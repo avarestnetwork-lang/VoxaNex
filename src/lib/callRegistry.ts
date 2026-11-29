@@ -1,0 +1,1018 @@
+import { CallMediaKind, CallSessionData, CallSessionStatus, WebRTCSignal } from '../types';
+
+export const CALL_RING_TIMEOUT_MS = 45_000;
+export const CALL_ACTIVE_STALE_TTL_MS = 2 * 60 * 60 * 1000;
+
+export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const ALLOWED_SIGNAL_TYPES = ['offer', 'answer', 'ice_candidate', 'mute_state', 'hangup'] as const;
+export type AllowedSignalType = (typeof ALLOWED_SIGNAL_TYPES)[number];
+
+export interface CallDbEnv {
+  supabaseUrl?: string;
+  supabaseServiceKey?: string;
+}
+
+export interface CallRegistryResult<T = unknown> {
+  ok: boolean;
+  status: number;
+  data?: T;
+  code?: string;
+  error?: string;
+  timedOutCalls?: CallSessionData[];
+  alreadyTerminal?: boolean;
+}
+
+interface ProfileSummary {
+  nickname: string;
+  avatar: string;
+}
+
+function validateDbEnv(
+  dbEnv: CallDbEnv
+): { ok: true; url: string; key: string } | { ok: false; res: CallRegistryResult<never> } {
+  const url = (dbEnv.supabaseUrl || '').trim().replace(/\/+$/, '');
+  const key = (dbEnv.supabaseServiceKey || '').trim();
+  if (!url || !key) {
+    return {
+      ok: false,
+      res: {
+        ok: false,
+        status: 503,
+        code: 'CALL_REGISTRY_UNAVAILABLE',
+        error: 'Service Unavailable: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for cross-isolate calling.',
+      },
+    };
+  }
+  return { ok: true, url, key };
+}
+
+function getDbHeaders(serviceKey: string, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    apikey: serviceKey,
+    Authorization: `Bearer ${serviceKey}`,
+    'Content-Type': 'application/json',
+    ...extra,
+  };
+}
+
+function classifyCallDbError(httpStatus: number, bodyText: string): {
+  status: number;
+  code: string;
+  error: string;
+} {
+  const lower = (bodyText || '').toLowerCase();
+  if (
+    lower.includes('42p01') ||
+    lower.includes('pgrst205') ||
+    ((lower.includes('call_sessions') || lower.includes('webrtc_signals')) &&
+      (lower.includes('does not exist') || lower.includes('schema cache') || lower.includes('could not find')))
+  ) {
+    return {
+      status: 503,
+      code: 'CALL_REGISTRY_SCHEMA_MISSING',
+      error: 'Durable calling tables (public.call_sessions / public.webrtc_signals) are not provisioned.',
+    };
+  }
+  return {
+    status: httpStatus >= 400 && httpStatus < 500 ? httpStatus : 502,
+    code: 'CALL_REGISTRY_ERROR',
+    error: `Call registry operation failed (HTTP ${httpStatus}).`,
+  };
+}
+
+function mapRowStatus(row: any): CallSessionStatus {
+  const sigState = typeof row?.signaling_state === 'string' ? row.signaling_state.trim().toLowerCase() : '';
+  const dbStatus = typeof row?.status === 'string' ? row.status.trim().toLowerCase() : '';
+
+  if (sigState === 'rejected') return 'rejected';
+  if (sigState === 'missed' || sigState === 'timed_out') return 'missed';
+  if (sigState === 'failed' || dbStatus === 'failed') return 'failed';
+  if (sigState === 'ended' || dbStatus === 'ended') return 'ended';
+  if (sigState === 'active') return 'active';
+  if (sigState === 'connecting' || sigState === 'accepted') return 'connecting';
+  if (sigState === 'ringing' || sigState === 'initiated') return 'ringing';
+  return dbStatus === 'active' ? 'ringing' : 'ended';
+}
+
+export function rowToCallSessionData(
+  row: any,
+  profilesMap?: Map<string, ProfileSummary>
+): CallSessionData {
+  const startedAtMs = row?.started_at ? new Date(row.started_at).getTime() : Date.now();
+  const endedAtMs = row?.ended_at ? new Date(row.ended_at).getTime() : undefined;
+  const initiatorId = String(row?.initiator_id || '');
+  const calleeId = String(row?.callee_id || '');
+
+  const initProfile = profilesMap?.get(initiatorId) || { nickname: 'User', avatar: '👤' };
+  const calleeProfile = profilesMap?.get(calleeId) || { nickname: 'User', avatar: '👤' };
+
+  const mediaKind: CallMediaKind =
+    row?.media_kind === 'audio' || row?.mode === 'voice' ? 'audio' : 'video';
+
+  return {
+    callId: String(row.id),
+    conversationId: typeof row.conversation_id === 'string' ? row.conversation_id : undefined,
+    initiator: {
+      id: initiatorId,
+      nickname: initProfile.nickname,
+      avatar: initProfile.avatar,
+    },
+    callee: {
+      id: calleeId,
+      nickname: calleeProfile.nickname,
+      avatar: calleeProfile.avatar,
+    },
+    mediaKind,
+    status: mapRowStatus(row),
+    startedAt: Number.isFinite(startedAtMs) ? startedAtMs : Date.now(),
+    ...(endedAtMs && Number.isFinite(endedAtMs) ? { endedAt: endedAtMs } : {}),
+    ...(typeof row.duration_seconds === 'number' ? { durationSeconds: row.duration_seconds } : {}),
+    ...(typeof row.ended_reason === 'string' && row.ended_reason ? { endedReason: row.ended_reason } : {}),
+  };
+}
+
+async function fetchProfilesMap(
+  db: { url: string; key: string },
+  userIds: string[]
+): Promise<Map<string, ProfileSummary>> {
+  const map = new Map<string, ProfileSummary>();
+  const cleanIds = Array.from(new Set(userIds.filter((id) => UUID_REGEX.test(id))));
+  if (cleanIds.length === 0) return map;
+
+  try {
+    const res = await fetch(
+      `${db.url}/rest/v1/profiles?id=in.(${cleanIds.join(',')})&select=id,nickname,avatar_url`,
+      { headers: getDbHeaders(db.key) }
+    );
+    if (res.ok) {
+      const rows: any = await res.json().catch(() => []);
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (r && typeof r.id === 'string') {
+            map.set(r.id, {
+              nickname: r.nickname || 'User',
+              avatar: r.avatar_url || '👤',
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal; fallback summaries used
+  }
+  return map;
+}
+
+/**
+ * Reap any expired ringing calls (> 45s) or zombie active calls (> 2h) in PostgreSQL
+ * across Worker isolates, returning newly timed-out ringing calls so callers can emit call_timeout.
+ */
+export async function reapStaleCalls(
+  dbEnv: CallDbEnv,
+  userIds: string[] = [],
+  nowMs: number = Date.now()
+): Promise<CallSessionData[]> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return [];
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const cleanUsers = Array.from(new Set(userIds.filter((id) => UUID_REGEX.test(id))));
+  const nowIso = new Date(nowMs).toISOString();
+  const ringCutoffIso = new Date(nowMs - CALL_RING_TIMEOUT_MS).toISOString();
+  const activeCutoffIso = new Date(nowMs - CALL_ACTIVE_STALE_TTL_MS).toISOString();
+
+  const userFilter =
+    cleanUsers.length > 0
+      ? `&or=(${cleanUsers.map((id) => `initiator_id.eq.${id},callee_id.eq.${id}`).join(',')})`
+      : '';
+
+  const timedOutCalls: CallSessionData[] = [];
+
+  try {
+    // 1. Transition expired ringing calls to missed
+    const ringPatchUrl =
+      `${db.url}/rest/v1/call_sessions` +
+      `?status=eq.active&signaling_state=in.(initiated,ringing)&started_at=lte.${encodeURIComponent(ringCutoffIso)}` +
+      userFilter;
+
+    const ringRes = await fetch(ringPatchUrl, {
+      method: 'PATCH',
+      headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
+      body: JSON.stringify({
+        status: 'ended',
+        signaling_state: 'missed',
+        ended_at: nowIso,
+        ended_reason: 'No answer (timed out)',
+        duration_seconds: 0,
+      }),
+    });
+
+    if (ringRes.ok) {
+      const updatedRows: any = await ringRes.json().catch(() => []);
+      if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+        const allIds = updatedRows.flatMap((r: any) => [r.initiator_id, r.callee_id]).filter(Boolean);
+        const profilesMap = await fetchProfilesMap(db, allIds);
+        for (const r of updatedRows) {
+          timedOutCalls.push(rowToCallSessionData(r, profilesMap));
+        }
+      }
+    }
+
+    // 2. Clean up zombie active/connecting calls older than active TTL
+    const activePatchUrl =
+      `${db.url}/rest/v1/call_sessions` +
+      `?status=eq.active&signaling_state=in.(connecting,accepted,active)&started_at=lte.${encodeURIComponent(activeCutoffIso)}` +
+      userFilter;
+
+    await fetch(activePatchUrl, {
+      method: 'PATCH',
+      headers: getDbHeaders(db.key, { Prefer: 'return=minimal' }),
+      body: JSON.stringify({
+        status: 'ended',
+        signaling_state: 'ended',
+        ended_at: nowIso,
+        ended_reason: 'Session expired (stale)',
+      }),
+    }).catch(() => {});
+  } catch {
+    // Best-effort cleanup
+  }
+
+  return timedOutCalls;
+}
+
+async function checkBlocksAndRestrictions(
+  db: { url: string; key: string },
+  initiatorId: string,
+  calleeId: string,
+  nowMs: number
+): Promise<{ allowed: boolean; error?: string }> {
+  // Check bilateral blocks in public.blocks
+  try {
+    const blockUrl =
+      `${db.url}/rest/v1/blocks` +
+      `?or=(and(blocker_id.eq.${encodeURIComponent(initiatorId)},blocked_id.eq.${encodeURIComponent(calleeId)}),and(blocker_id.eq.${encodeURIComponent(calleeId)},blocked_id.eq.${encodeURIComponent(initiatorId)}))` +
+      `&select=id&limit=1`;
+    const blockRes = await fetch(blockUrl, { headers: getDbHeaders(db.key) });
+    if (blockRes.ok) {
+      const rows: any = await blockRes.json().catch(() => []);
+      if (Array.isArray(rows) && rows.length > 0) {
+        return { allowed: false, error: 'Cannot initiate call: User communication blocked.' };
+      }
+    }
+  } catch {
+    // Non-fatal if blocks table unavailable in stripped test env
+  }
+
+  // Check active restrictions on initiator or callee in public.user_restrictions
+  try {
+    const restrUrl =
+      `${db.url}/rest/v1/user_restrictions` +
+      `?user_id=in.(${encodeURIComponent(initiatorId)},${encodeURIComponent(calleeId)})` +
+      `&active=eq.true&select=user_id,restriction_type,scope,expires_at`;
+    const restrRes = await fetch(restrUrl, { headers: getDbHeaders(db.key) });
+    if (restrRes.ok) {
+      const rows: any = await restrRes.json().catch(() => []);
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (!r) continue;
+          if (r.expires_at && new Date(r.expires_at).getTime() <= nowMs) continue;
+          const scope = String(r.scope || 'all').toLowerCase();
+          if (scope !== 'all' && scope !== 'calls' && scope !== 'calling') continue;
+          const rType = String(r.restriction_type || '').toLowerCase();
+          if (rType === 'banned_permanent' || rType === 'muted' || rType.startsWith('suspended')) {
+            if (r.user_id === initiatorId) {
+              return { allowed: false, error: `Account restricted (${rType}): Cannot initiate calls.` };
+            }
+            return { allowed: false, error: 'Participant is unavailable to receive calls (account restricted).' };
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal if restrictions table unavailable
+  }
+
+  return { allowed: true };
+}
+
+export async function createDurableCallSession(
+  dbEnv: CallDbEnv,
+  params: {
+    initiatorId: string;
+    initiatorNickname: string;
+    initiatorAvatar: string;
+    calleeId: string;
+    calleeNickname: string;
+    calleeAvatar: string;
+    mediaKind: CallMediaKind;
+    conversationId: string;
+  },
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<CallSessionData>> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const timedOutCalls = await reapStaleCalls(dbEnv, [params.initiatorId, params.calleeId], nowMs);
+
+  const policyCheck = await checkBlocksAndRestrictions(db, params.initiatorId, params.calleeId, nowMs);
+  if (!policyCheck.allowed) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CALL_POLICY_BLOCKED',
+      error: policyCheck.error,
+      timedOutCalls,
+    };
+  }
+
+  // Enforce no duplicate active/ringing calls for either initiator or callee across all isolates
+  try {
+    const busyUrl =
+      `${db.url}/rest/v1/call_sessions` +
+      `?status=eq.active` +
+      `&or=(initiator_id.eq.${encodeURIComponent(params.initiatorId)},callee_id.eq.${encodeURIComponent(params.initiatorId)},initiator_id.eq.${encodeURIComponent(params.calleeId)},callee_id.eq.${encodeURIComponent(params.calleeId)})` +
+      `&select=id,initiator_id,callee_id,signaling_state,started_at`;
+
+    const busyRes = await fetch(busyUrl, { headers: getDbHeaders(db.key) });
+    if (!busyRes.ok) {
+      const errText = await busyRes.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(busyRes.status, errText), timedOutCalls };
+    }
+
+    const activeRows: any = await busyRes.json().catch(() => []);
+    if (Array.isArray(activeRows) && activeRows.length > 0) {
+      const initBusy = activeRows.some(
+        (r: any) => r.initiator_id === params.initiatorId || r.callee_id === params.initiatorId
+      );
+      if (initBusy) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'INITIATOR_BUSY',
+          error: 'You are already in an active or pending call.',
+          timedOutCalls,
+        };
+      }
+      return {
+        ok: false,
+        status: 409,
+        code: 'CALLEE_BUSY',
+        error: 'Participant is currently busy on another call.',
+        timedOutCalls,
+      };
+    }
+
+    const callId = crypto.randomUUID();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const insertRes = await fetch(`${db.url}/rest/v1/call_sessions`, {
+      method: 'POST',
+      headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
+      body: JSON.stringify({
+        id: callId,
+        conversation_id: params.conversationId,
+        initiator_id: params.initiatorId,
+        callee_id: params.calleeId,
+        mode: params.mediaKind === 'audio' ? 'voice' : 'video',
+        media_kind: params.mediaKind,
+        status: 'active',
+        signaling_state: 'ringing',
+        started_at: nowIso,
+      }),
+    });
+
+    if (!insertRes.ok) {
+      const errText = await insertRes.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(insertRes.status, errText), timedOutCalls };
+    }
+
+    const rows: any = await insertRes.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'CALL_EMPTY_INSERT',
+        error: 'Failed to create durable call session.',
+        timedOutCalls,
+      };
+    }
+
+    const profilesMap = new Map<string, ProfileSummary>([
+      [params.initiatorId, { nickname: params.initiatorNickname, avatar: params.initiatorAvatar }],
+      [params.calleeId, { nickname: params.calleeNickname, avatar: params.calleeAvatar }],
+    ]);
+
+    return {
+      ok: true,
+      status: 200,
+      data: rowToCallSessionData(rows[0], profilesMap),
+      timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to persist call session to durable registry.',
+      timedOutCalls,
+    };
+  }
+}
+
+export async function getDurableCallById(
+  dbEnv: CallDbEnv,
+  callId: string,
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<CallSessionData>> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const cleanId = (callId || '').trim();
+  if (!cleanId || !UUID_REGEX.test(cleanId)) {
+    return { ok: false, status: 404, code: 'CALL_NOT_FOUND', error: 'Call session not found.' };
+  }
+
+  try {
+    const res = await fetch(
+      `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(cleanId)}&select=*`,
+      { headers: getDbHeaders(db.key) }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(res.status, errText) };
+    }
+
+    const rows: any = await res.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { ok: false, status: 404, code: 'CALL_NOT_FOUND', error: 'Call session not found.' };
+    }
+
+    let row = rows[0];
+    const timedOutCalls: CallSessionData[] = [];
+
+    // Reap if ringing expired (> 45s)
+    const startedMs = row.started_at ? new Date(row.started_at).getTime() : nowMs;
+    const isRinging =
+      row.status === 'active' &&
+      (row.signaling_state === 'ringing' || row.signaling_state === 'initiated');
+    if (isRinging && nowMs - startedMs >= CALL_RING_TIMEOUT_MS) {
+      const nowIso = new Date(nowMs).toISOString();
+      const patchRes = await fetch(
+        `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(cleanId)}&status=eq.active&signaling_state=in.(initiated,ringing)`,
+        {
+          method: 'PATCH',
+          headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
+          body: JSON.stringify({
+            status: 'ended',
+            signaling_state: 'missed',
+            ended_at: nowIso,
+            ended_reason: 'No answer (timed out)',
+            duration_seconds: 0,
+          }),
+        }
+      );
+      if (patchRes.ok) {
+        const patched: any = await patchRes.json().catch(() => []);
+        if (Array.isArray(patched) && patched.length > 0) {
+          row = patched[0];
+          const pMap = await fetchProfilesMap(db, [row.initiator_id, row.callee_id]);
+          timedOutCalls.push(rowToCallSessionData(row, pMap));
+        }
+      }
+    }
+
+    const profilesMap = await fetchProfilesMap(db, [row.initiator_id, row.callee_id]);
+    return {
+      ok: true,
+      status: 200,
+      data: rowToCallSessionData(row, profilesMap),
+      timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to look up call session.',
+    };
+  }
+}
+
+export async function acceptDurableCall(
+  dbEnv: CallDbEnv,
+  callId: string,
+  calleeId: string,
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<CallSessionData>> {
+  const existing = await getDurableCallById(dbEnv, callId, nowMs);
+  if (!existing.ok || !existing.data) return existing;
+
+  const call = existing.data;
+  if (call.callee.id !== calleeId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'UNAUTHORIZED_CALLEE',
+      error: 'Unauthorized: You are not the recipient of this call.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  if (call.status !== 'ringing') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'INVALID_CALL_STATE',
+      error: `Cannot accept call in '${call.status}' state.`,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const nowIso = new Date(nowMs).toISOString();
+  try {
+    const res = await fetch(
+      `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&callee_id=eq.${encodeURIComponent(calleeId)}&status=eq.active&signaling_state=in.(initiated,ringing)`,
+      {
+        method: 'PATCH',
+        headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
+        body: JSON.stringify({
+          signaling_state: 'connecting',
+          started_at: nowIso,
+        }),
+      }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(res.status, errText), timedOutCalls: existing.timedOutCalls };
+    }
+
+    const rows: any = await res.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      const latest = await getDurableCallById(dbEnv, callId, nowMs);
+      return {
+        ok: false,
+        status: 409,
+        code: 'INVALID_CALL_STATE',
+        error: `Cannot accept call in '${latest.data?.status || 'ended'}' state.`,
+        timedOutCalls: existing.timedOutCalls,
+      };
+    }
+
+    const profilesMap = await fetchProfilesMap(db, [rows[0].initiator_id, rows[0].callee_id]);
+    return {
+      ok: true,
+      status: 200,
+      data: rowToCallSessionData(rows[0], profilesMap),
+      timedOutCalls: existing.timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to accept call session.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+}
+
+export async function rejectDurableCall(
+  dbEnv: CallDbEnv,
+  callId: string,
+  userId: string,
+  reason: string = 'Call declined',
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<CallSessionData>> {
+  const existing = await getDurableCallById(dbEnv, callId, nowMs);
+  if (!existing.ok || !existing.data) return existing;
+
+  const call = existing.data;
+  if (call.initiator.id !== userId && call.callee.id !== userId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'UNAUTHORIZED_PARTICIPANT',
+      error: 'Unauthorized: You are not a participant in this call.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
+    return {
+      ok: true,
+      status: 200,
+      data: call,
+      alreadyTerminal: true,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const cleanReason = (typeof reason === 'string' && reason.trim() ? reason.trim() : 'Call declined').slice(0, 64);
+  const nowIso = new Date(nowMs).toISOString();
+
+  try {
+    const res = await fetch(
+      `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&status=eq.active`,
+      {
+        method: 'PATCH',
+        headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
+        body: JSON.stringify({
+          status: 'ended',
+          signaling_state: 'rejected',
+          ended_at: nowIso,
+          ended_reason: cleanReason,
+          duration_seconds: 0,
+        }),
+      }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(res.status, errText), timedOutCalls: existing.timedOutCalls };
+    }
+
+    const rows: any = await res.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      const latest = await getDurableCallById(dbEnv, callId, nowMs);
+      return {
+        ok: true,
+        status: 200,
+        data: latest.data || { ...call, status: 'rejected', endedReason: cleanReason },
+        alreadyTerminal: true,
+        timedOutCalls: existing.timedOutCalls,
+      };
+    }
+
+    const profilesMap = await fetchProfilesMap(db, [rows[0].initiator_id, rows[0].callee_id]);
+    return {
+      ok: true,
+      status: 200,
+      data: rowToCallSessionData(rows[0], profilesMap),
+      timedOutCalls: existing.timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to reject call session.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+}
+
+export async function endDurableCall(
+  dbEnv: CallDbEnv,
+  callId: string,
+  userId: string,
+  reason: string = 'Call ended',
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<CallSessionData>> {
+  const existing = await getDurableCallById(dbEnv, callId, nowMs);
+  if (!existing.ok || !existing.data) return existing;
+
+  const call = existing.data;
+  if (call.initiator.id !== userId && call.callee.id !== userId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'UNAUTHORIZED_PARTICIPANT',
+      error: 'Unauthorized: You are not a participant in this call.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
+    return {
+      ok: true,
+      status: 200,
+      data: call,
+      alreadyTerminal: true,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const cleanReason = (typeof reason === 'string' && reason.trim() ? reason.trim() : 'Call ended').slice(0, 64);
+  const nowIso = new Date(nowMs).toISOString();
+  const durationSeconds =
+    call.status === 'ringing' || !call.startedAt
+      ? 0
+      : Math.max(0, Math.floor((nowMs - call.startedAt) / 1000));
+
+  try {
+    const res = await fetch(
+      `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&status=eq.active`,
+      {
+        method: 'PATCH',
+        headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
+        body: JSON.stringify({
+          status: 'ended',
+          signaling_state: 'ended',
+          ended_at: nowIso,
+          ended_reason: cleanReason,
+          duration_seconds: durationSeconds,
+        }),
+      }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(res.status, errText), timedOutCalls: existing.timedOutCalls };
+    }
+
+    const rows: any = await res.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      const latest = await getDurableCallById(dbEnv, callId, nowMs);
+      return {
+        ok: true,
+        status: 200,
+        data: latest.data || { ...call, status: 'ended', endedReason: cleanReason },
+        alreadyTerminal: true,
+        timedOutCalls: existing.timedOutCalls,
+      };
+    }
+
+    const profilesMap = await fetchProfilesMap(db, [rows[0].initiator_id, rows[0].callee_id]);
+    return {
+      ok: true,
+      status: 200,
+      data: rowToCallSessionData(rows[0], profilesMap),
+      timedOutCalls: existing.timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to end call session.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+}
+
+export async function postDurableCallSignal(
+  dbEnv: CallDbEnv,
+  params: {
+    callId: string;
+    senderId: string;
+    type: AllowedSignalType;
+    payload: any;
+  },
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<{ signal: WebRTCSignal; call: CallSessionData }>> {
+  const existing = await getDurableCallById(dbEnv, params.callId, nowMs);
+  if (!existing.ok || !existing.data) {
+    return {
+      ok: false,
+      status: existing.status,
+      code: existing.code,
+      error: existing.error,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const call = existing.data;
+  if (call.initiator.id !== params.senderId && call.callee.id !== params.senderId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'UNAUTHORIZED_SIGNAL_SENDER',
+      error: 'Unauthorized: You are not a participant in this call.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'CALL_ALREADY_TERMINAL',
+      error: `Cannot signal on a call that is ${call.status}.`,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const receiverId = call.initiator.id === params.senderId ? call.callee.id : call.initiator.id;
+  const signalId = crypto.randomUUID();
+  const nowIso = new Date(nowMs).toISOString();
+
+  try {
+    const insertRes = await fetch(`${db.url}/rest/v1/webrtc_signals`, {
+      method: 'POST',
+      headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
+      body: JSON.stringify({
+        id: signalId,
+        call_id: call.callId,
+        sender_id: params.senderId,
+        receiver_id: receiverId,
+        signal_type: params.type,
+        payload: params.payload,
+        created_at: nowIso,
+      }),
+    });
+
+    if (!insertRes.ok) {
+      const errText = await insertRes.text().catch(() => '');
+      return {
+        ok: false,
+        ...classifyCallDbError(insertRes.status, errText),
+        timedOutCalls: existing.timedOutCalls,
+      };
+    }
+
+    const rows: any = await insertRes.json().catch(() => []);
+    const row = Array.isArray(rows) && rows[0] ? rows[0] : null;
+
+    if (params.type === 'answer' && call.status !== 'active') {
+      await fetch(
+        `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(call.callId)}&status=eq.active`,
+        {
+          method: 'PATCH',
+          headers: getDbHeaders(db.key, { Prefer: 'return=minimal' }),
+          body: JSON.stringify({ signaling_state: 'active' }),
+        }
+      ).catch(() => {});
+      call.status = 'active';
+    }
+
+    const signal: WebRTCSignal = {
+      id: row?.id || signalId,
+      callId: row?.call_id || call.callId,
+      senderId: row?.sender_id || params.senderId,
+      receiverId: row?.receiver_id || receiverId,
+      type: (row?.signal_type || params.type) as AllowedSignalType,
+      payload: row?.payload ?? params.payload,
+      timestamp: row?.created_at || nowIso,
+    };
+
+    return {
+      ok: true,
+      status: 200,
+      data: { signal, call },
+      timedOutCalls: existing.timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to persist WebRTC signal.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+}
+
+export async function getActiveCallForUserDurable(
+  dbEnv: CallDbEnv,
+  userId: string,
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<CallSessionData | null>> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  if (!UUID_REGEX.test(userId)) {
+    return { ok: true, status: 200, data: null, timedOutCalls: [] };
+  }
+
+  const timedOutCalls = await reapStaleCalls(dbEnv, [userId], nowMs);
+
+  try {
+    const queryUrl =
+      `${db.url}/rest/v1/call_sessions` +
+      `?or=(initiator_id.eq.${encodeURIComponent(userId)},callee_id.eq.${encodeURIComponent(userId)})` +
+      `&status=eq.active` +
+      `&order=started_at.desc&limit=1&select=*`;
+
+    const res = await fetch(queryUrl, { headers: getDbHeaders(db.key) });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(res.status, errText), timedOutCalls };
+    }
+
+    const rows: any = await res.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { ok: true, status: 200, data: null, timedOutCalls };
+    }
+
+    const profilesMap = await fetchProfilesMap(db, [rows[0].initiator_id, rows[0].callee_id]);
+    return {
+      ok: true,
+      status: 200,
+      data: rowToCallSessionData(rows[0], profilesMap),
+      timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to query active call session.',
+      timedOutCalls,
+    };
+  }
+}
+
+export async function getCallSignalsDurable(
+  dbEnv: CallDbEnv,
+  callId: string,
+  userId: string,
+  afterTimestamp?: string,
+  nowMs: number = Date.now()
+): Promise<CallRegistryResult<WebRTCSignal[]>> {
+  const existing = await getDurableCallById(dbEnv, callId, nowMs);
+  if (!existing.ok || !existing.data) {
+    return {
+      ok: false,
+      status: existing.status,
+      code: existing.code,
+      error: existing.error,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const call = existing.data;
+  if (call.initiator.id !== userId && call.callee.id !== userId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'UNAUTHORIZED_PARTICIPANT',
+      error: 'Unauthorized: You are not a participant in this call.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  try {
+    let queryUrl =
+      `${db.url}/rest/v1/webrtc_signals` +
+      `?call_id=eq.${encodeURIComponent(callId)}` +
+      `&receiver_id=eq.${encodeURIComponent(userId)}` +
+      `&order=created_at.asc&select=*`;
+
+    if (afterTimestamp && !Number.isNaN(Date.parse(afterTimestamp))) {
+      const afterIso = new Date(Date.parse(afterTimestamp)).toISOString();
+      queryUrl += `&created_at=gt.${encodeURIComponent(afterIso)}`;
+    }
+
+    const res = await fetch(queryUrl, { headers: getDbHeaders(db.key) });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(res.status, errText), timedOutCalls: existing.timedOutCalls };
+    }
+
+    const rows: any = await res.json().catch(() => []);
+    if (!Array.isArray(rows)) {
+      return { ok: true, status: 200, data: [], timedOutCalls: existing.timedOutCalls };
+    }
+
+    const signals: WebRTCSignal[] = rows.map((r: any) => ({
+      id: String(r.id),
+      callId: String(r.call_id),
+      senderId: String(r.sender_id),
+      receiverId: String(r.receiver_id),
+      type: r.signal_type as AllowedSignalType,
+      payload: r.payload,
+      timestamp: String(r.created_at),
+    }));
+
+    return {
+      ok: true,
+      status: 200,
+      data: signals,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to fetch call signals.',
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+}
