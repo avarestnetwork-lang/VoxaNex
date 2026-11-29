@@ -809,32 +809,96 @@ export const PublicChatPage: React.FC = () => {
   const [roomBroadcasts, setRoomBroadcasts] = useState<RoomBroadcast[]>([]);
   const [sfuConfigured, setSfuConfigured] = useState(false);
   const [activeViewerBroadcast, setActiveViewerBroadcast] = useState<RoomBroadcast | null>(null);
+  const [viewerBroadcastEnded, setViewerBroadcastEnded] = useState(false);
   const [isMyBroadcastActive, setIsMyBroadcastActive] = useState(false);
   const [isStartingBroadcast, setIsStartingBroadcast] = useState(false);
   const [broadcastActionMsg, setBroadcastActionMsg] = useState<string | null>(null);
   const [previewVideoFile, setPreviewVideoFile] = useState<File | null>(null);
   const [isPreviewingBroadcast, setIsPreviewingBroadcast] = useState(false);
   const videoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const myActiveBroadcastRef = useRef<RoomBroadcast | null>(null);
+  const activeViewerBroadcastRef = useRef<RoomBroadcast | null>(null);
+  activeViewerBroadcastRef.current = activeViewerBroadcast;
 
-  // Poll / fetch live broadcasts in current room
+  const openBroadcastViewer = (targetBroadcast: RoomBroadcast) => {
+    setViewerBroadcastEnded(false);
+    setBroadcastActionMsg(null);
+    setActiveViewerBroadcast(targetBroadcast);
+  };
+
+  // Poll / fetch live broadcasts in current room & clean up active broadcast if room changes
   useEffect(() => {
     let cancel = false;
+    setViewerBroadcastEnded(false);
+
     async function loadBroadcasts() {
       const res = await broadcastService.fetchRoomBroadcasts(activeRoom.id);
-      if (!cancel) {
-        setSfuConfigured(res.sfuConfigured);
-        setRoomBroadcasts(res.broadcasts || []);
-        const myActive = res.broadcasts?.some((b) => b.broadcasterId === user.id && b.status === 'live');
-        setIsMyBroadcastActive(Boolean(myActive));
+      if (cancel) return;
+
+      setSfuConfigured(res.sfuConfigured);
+      if (res.success) {
+        const list = res.broadcasts || [];
+        setRoomBroadcasts(list);
+        const myActive = list.find((b) => b.broadcasterId === user.id && b.status === 'live') || null;
+        if (myActive) {
+          myActiveBroadcastRef.current = myActive;
+          setIsMyBroadcastActive(true);
+        } else if (
+          !activeViewerBroadcastRef.current ||
+          activeViewerBroadcastRef.current.broadcasterId !== user.id ||
+          activeViewerBroadcastRef.current.status === 'live'
+        ) {
+          // Only clear if not actively connecting a brand new broadcast
+          if (myActiveBroadcastRef.current?.status === 'live') {
+            myActiveBroadcastRef.current = null;
+          }
+          setIsMyBroadcastActive(false);
+        }
+
+        // Detect if a broadcast currently being watched by a viewer has ended or expired
+        const currentlyWatching = activeViewerBroadcastRef.current;
+        if (currentlyWatching && currentlyWatching.broadcasterId !== user.id) {
+          const stillLive = list.some((b) => b.id === currentlyWatching.id && b.status === 'live');
+          if (!stillLive) {
+            setViewerBroadcastEnded(true);
+          }
+        }
       }
     }
+
     loadBroadcasts();
     const interval = setInterval(loadBroadcasts, 7000);
     return () => {
       cancel = true;
       clearInterval(interval);
+      // End active broadcast if broadcaster switches rooms or navigates away
+      const activeOwn = myActiveBroadcastRef.current;
+      if (activeOwn && activeOwn.broadcasterId === user.id) {
+        myActiveBroadcastRef.current = null;
+        broadcastService.endBroadcast(activeOwn.id, {
+          keepalive: true,
+          reason: 'broadcaster_left_room',
+        });
+        setIsMyBroadcastActive(false);
+        setActiveViewerBroadcast(null);
+      }
     };
   }, [activeRoom.id, user.id]);
+
+  // Best-effort cleanup if broadcaster closes tab or reloads browser while live
+  useEffect(() => {
+    const handlePageHide = () => {
+      const activeOwn = myActiveBroadcastRef.current;
+      if (activeOwn && activeOwn.broadcasterId === user.id) {
+        broadcastService.endBroadcast(activeOwn.id, {
+          keepalive: true,
+          reason: 'page_unload',
+        });
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => window.removeEventListener('pagehide', handlePageHide);
+  }, [user.id]);
 
   const handleSelectLocalVideoClick = () => {
     if (user.isGuest) {
@@ -881,8 +945,8 @@ export const PublicChatPage: React.FC = () => {
     });
     setIsStartingBroadcast(false);
     if (res.success && res.broadcast) {
-      setRoomBroadcasts((prev) => [res.broadcast!, ...prev.filter((b) => b.id !== res.broadcast!.id)]);
-      setIsMyBroadcastActive(true);
+      myActiveBroadcastRef.current = res.broadcast;
+      setViewerBroadcastEnded(false);
       setActiveViewerBroadcast(res.broadcast);
       setIsPreviewingBroadcast(false);
     } else if (res.unavailable) {
@@ -907,11 +971,11 @@ export const PublicChatPage: React.FC = () => {
     });
     setIsStartingBroadcast(false);
     if (res.success && res.broadcast) {
-      setRoomBroadcasts((prev) => [res.broadcast!, ...prev.filter((b) => b.id !== res.broadcast!.id)]);
-      setIsMyBroadcastActive(true);
-      setActiveViewerBroadcast(res.broadcast);
-      setIsPreviewingBroadcast(false);
+      myActiveBroadcastRef.current = res.broadcast;
       setPreviewVideoFile(null);
+      setIsPreviewingBroadcast(false);
+      setViewerBroadcastEnded(false);
+      setActiveViewerBroadcast(res.broadcast);
     } else if (res.unavailable) {
       setBroadcastActionMsg(
         res.error ||
@@ -922,8 +986,31 @@ export const PublicChatPage: React.FC = () => {
     }
   };
 
+  const handleBroadcastLive = (liveBroadcast: RoomBroadcast) => {
+    myActiveBroadcastRef.current = liveBroadcast;
+    setRoomBroadcasts((prev) => [liveBroadcast, ...prev.filter((b) => b.id !== liveBroadcast.id)]);
+    setIsMyBroadcastActive(true);
+    setActiveViewerBroadcast(liveBroadcast);
+  };
+
+  const handleBroadcastFailed = (errorMsg: string, failedId?: string) => {
+    const targetId = failedId || myActiveBroadcastRef.current?.id;
+    if (targetId) {
+      broadcastService.endBroadcast(targetId, { reason: 'publish_failed' });
+      setRoomBroadcasts((prev) => prev.filter((b) => b.id !== targetId));
+    }
+    myActiveBroadcastRef.current = null;
+    setIsMyBroadcastActive(false);
+    setBroadcastActionMsg(errorMsg);
+  };
+
   const handleEndMyBroadcast = async () => {
-    const myBroadcast = roomBroadcasts.find((b) => b.broadcasterId === user.id && b.status === 'live');
+    const myBroadcast =
+      myActiveBroadcastRef.current ||
+      roomBroadcasts.find((b) => b.broadcasterId === user.id && b.status === 'live') ||
+      (activeViewerBroadcast?.broadcasterId === user.id ? activeViewerBroadcast : null);
+
+    myActiveBroadcastRef.current = null;
     if (myBroadcast) {
       await broadcastService.endBroadcast(myBroadcast.id);
       setRoomBroadcasts((prev) => prev.filter((b) => b.id !== myBroadcast.id));
@@ -1729,6 +1816,14 @@ export const PublicChatPage: React.FC = () => {
   };
 
   const handleLeaveRoom = () => {
+    const activeOwn = myActiveBroadcastRef.current;
+    if (activeOwn && activeOwn.broadcasterId === user.id) {
+      myActiveBroadcastRef.current = null;
+      broadcastService.endBroadcast(activeOwn.id, {
+        keepalive: true,
+        reason: 'broadcaster_left_room',
+      });
+    }
     if (user.onlineVisibility !== 'stealth_invisible') {
       messagingService.leaveRoom(activeRoom.id, user.id);
     }
@@ -2558,7 +2653,7 @@ export const PublicChatPage: React.FC = () => {
                             onClick={(e) => {
                               e.stopPropagation();
                               const myB = roomBroadcasts.find((b) => b.broadcasterId === user.id && b.status === 'live');
-                              if (myB) setActiveViewerBroadcast(myB);
+                              if (myB) openBroadcastViewer(myB);
                             }}
                             className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-950/80 border border-emerald-500/60 text-emerald-400 text-[10px] font-bold hover:bg-emerald-900/80 transition-colors shadow-sm cursor-pointer shrink-0"
                             title="Your active broadcast"
@@ -2616,7 +2711,7 @@ export const PublicChatPage: React.FC = () => {
                                 <span
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setActiveViewerBroadcast(memberBroadcast);
+                                    openBroadcastViewer(memberBroadcast);
                                   }}
                                   className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-950/80 border border-emerald-500/60 text-emerald-400 text-[10px] font-bold hover:bg-emerald-900/80 transition-colors shadow-sm cursor-pointer shrink-0"
                                   title="Watch Live Stream"
@@ -2918,14 +3013,14 @@ export const PublicChatPage: React.FC = () => {
                           <div className="shrink-0">
                             {isMe ? (
                               <button
-                                onClick={() => setActiveViewerBroadcast(bcast)}
+                                onClick={() => openBroadcastViewer(bcast)}
                                 className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold cursor-pointer transition-colors"
                               >
                                 Preview
                               </button>
                             ) : (
                               <button
-                                onClick={() => setActiveViewerBroadcast(bcast)}
+                                onClick={() => openBroadcastViewer(bcast)}
                                 className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer transition-colors shadow-sm flex items-center gap-1"
                               >
                                 <span>View</span>
@@ -3191,7 +3286,7 @@ export const PublicChatPage: React.FC = () => {
             const b = roomBroadcasts.find(
               (item) => item.broadcasterId === userActionMenu.member.id && item.status === 'live'
             );
-            if (b) setActiveViewerBroadcast(b);
+            if (b) openBroadcastViewer(b);
           }}
           isCurrentUser={userActionMenu.member.id === user.id}
         />
@@ -3248,7 +3343,7 @@ export const PublicChatPage: React.FC = () => {
             broadcasterId: user.id,
             broadcasterNickname: user.nickname || 'You',
             broadcasterAvatar: user.avatar || '👤',
-            status: 'live',
+            status: 'connecting',
             startedAt: Date.now(),
             viewerCount: 0,
             sourceType: 'local_video',
@@ -3275,8 +3370,14 @@ export const PublicChatPage: React.FC = () => {
           broadcast={activeViewerBroadcast}
           isBroadcaster={activeViewerBroadcast.broadcasterId === user.id}
           localVideoFile={activeViewerBroadcast.broadcasterId === user.id ? previewVideoFile : null}
-          onClose={() => setActiveViewerBroadcast(null)}
+          isEnded={activeViewerBroadcast.broadcasterId !== user.id && viewerBroadcastEnded}
+          onClose={() => {
+            setActiveViewerBroadcast(null);
+            setViewerBroadcastEnded(false);
+          }}
           onEndBroadcast={handleEndMyBroadcast}
+          onBroadcastLive={handleBroadcastLive}
+          onBroadcastFailed={handleBroadcastFailed}
           language={language}
         />
       )}

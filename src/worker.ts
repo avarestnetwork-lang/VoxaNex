@@ -12,6 +12,16 @@ import {
   isSafeMediaUrl,
   isValidChatMediaType,
 } from './lib/mediaValidation';
+import {
+  createBroadcastRecord,
+  listActiveRoomBroadcasts,
+  getBroadcastById,
+  markBroadcastPublished,
+  renewBroadcastHeartbeat,
+  endBroadcastRecord,
+  normalizeBroadcastRoomId,
+  sanitizePublishedTracks,
+} from './lib/broadcastRegistry';
 
 /**
  * ChatLustora Cloudflare Workers Edge Entrypoint
@@ -77,7 +87,6 @@ const workerActiveCalls = new Map<string, any>();
 const workerUserActiveCall = new Map<string, string>();
 const workerCallSignals = new Map<string, any[]>();
 const workerUserSignalingStreams = new Map<string, Set<ReadableStreamDefaultController<Uint8Array>>>();
-const workerRoomBroadcasts = new Map<string, any>();
 
 function broadcastToWorkerUser(userId: string, eventName: string, data: any) {
   const controllers = workerUserSignalingStreams.get(userId);
@@ -814,6 +823,7 @@ function isWorkerNativeEndpoint(pathname: string): boolean {
   if (/^\/api\/chat\/user\/[^/]+\/events\/?$/.test(pathname)) return true;
   if (/^\/api\/chat\/rooms\/[^/]+\/(events\/?|messages|presence|typing)$/.test(pathname)) return true;
   if (/^\/api\/chat\/conversations\/[^/]+\/(events\/?|messages|typing|read)$/.test(pathname)) return true;
+  if (/^\/api\/broadcast\/.+/.test(pathname)) return true;
   return false;
 }
 
@@ -6103,55 +6113,104 @@ async function authorizeConversationAccess(
     // -------------------------------------------------------------------------
     // ROOM LIVE BROADCAST (CLOUDFLARE CALLS / REALTIME SFU) API ROUTES
     // -------------------------------------------------------------------------
-
-    // GET /api/broadcast/status
-    if (url.pathname === '/api/broadcast/status' && request.method === 'GET') {
-      const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
-      const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
-      const isConfigured = Boolean(callsAppId && callsAppSecret);
+    const getBroadcastCallsConfig = () => {
+      const callsAppId = normalizeCredentialValue(env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID);
+      const callsAppSecret = normalizeCredentialValue(env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET);
       const missingBindings: string[] = [];
       if (!callsAppId) missingBindings.push('CALLS_APP_ID');
       if (!callsAppSecret) missingBindings.push('CALLS_APP_SECRET');
+      return {
+        callsAppId,
+        callsAppSecret,
+        isConfigured: Boolean(callsAppId && callsAppSecret),
+        missingBindings,
+      };
+    };
+
+    const getBroadcastDbEnv = () => ({
+      supabaseUrl: baseSupabaseUrl,
+      supabaseServiceKey,
+    });
+
+    const isBroadcastRoomAdult = (roomIdOrSlug: string): boolean => {
+      if (!roomIdOrSlug) return false;
+      const normalized = normalizeBroadcastRoomId(roomIdOrSlug);
+      return isAdultRoom(roomIdOrSlug) || isAdultRoom(normalized);
+    };
+
+    const inspectSfuResponseError = (sfuData: any): { hasError: boolean; code?: string; message?: string } => {
+      if (!sfuData || typeof sfuData !== 'object') {
+        return { hasError: true, code: 'MALFORMED_SFU_RESPONSE', message: 'Malformed response from Cloudflare Realtime SFU.' };
+      }
+      if (sfuData.errorCode) {
+        return {
+          hasError: true,
+          code: String(sfuData.errorCode),
+          message: String(sfuData.errorDescription || sfuData.errorCode),
+        };
+      }
+      if (Array.isArray(sfuData.tracks)) {
+        const erroredTrack = sfuData.tracks.find((t: any) => t && t.errorCode);
+        if (erroredTrack) {
+          return {
+            hasError: true,
+            code: String(erroredTrack.errorCode),
+            message: String(erroredTrack.errorDescription || erroredTrack.errorCode),
+          };
+        }
+      }
+      return { hasError: false };
+    };
+
+    // GET /api/broadcast/status
+    if (url.pathname === '/api/broadcast/status' && request.method === 'GET') {
+      const callsCfg = getBroadcastCallsConfig();
+      const registryConfigured = Boolean(baseSupabaseUrl && supabaseServiceKey);
       return jsonResponse({
         success: true,
-        sfuConfigured: isConfigured,
-        missingBindings: isConfigured ? [] : missingBindings,
+        sfuConfigured: callsCfg.isConfigured,
+        registryConfigured,
+        missingBindings: callsCfg.isConfigured ? [] : callsCfg.missingBindings,
       });
     }
 
     // GET /api/broadcast/room/:roomId
     const broadcastRoomMatch = url.pathname.match(/^\/api\/broadcast\/room\/([^/]+)\/?$/);
     if (broadcastRoomMatch && request.method === 'GET') {
-      const rawRoomId = decodeURIComponent(broadcastRoomMatch[1]);
+      const rawRoomId = safeDecodeURIComponent(broadcastRoomMatch[1]);
       const authResult = await authenticateRequest(
         request,
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
 
-      // Age assurance check for adult rooms
-      if (ADULT_ROOM_IDENTIFIERS.has(rawRoomId.toLowerCase()) && !isAuthorizedForAdultRoom(authResult)) {
+      if (isBroadcastRoomAdult(rawRoomId) && !isAuthorizedForAdultRoom(authResult)) {
         return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
       }
 
-      const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
-      const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
-      const isConfigured = Boolean(callsAppId && callsAppSecret);
-
-      const broadcasts: any[] = [];
-      for (const b of workerRoomBroadcasts.values()) {
-        if (b.roomId.toLowerCase() === rawRoomId.toLowerCase() && b.status === 'live') {
-          broadcasts.push(b);
-        }
+      const callsCfg = getBroadcastCallsConfig();
+      const registryRes = await listActiveRoomBroadcasts(getBroadcastDbEnv(), rawRoomId);
+      if (!registryRes.ok) {
+        return jsonResponse(
+          {
+            success: false,
+            sfuConfigured: callsCfg.isConfigured,
+            broadcasts: [],
+            code: registryRes.code,
+            error: registryRes.error || 'Failed to read active room broadcasts from durable registry.',
+          },
+          registryRes.status
+        );
       }
 
       return jsonResponse({
         success: true,
-        sfuConfigured: isConfigured,
-        broadcasts,
+        sfuConfigured: callsCfg.isConfigured,
+        broadcasts: registryRes.data || [],
       });
     }
 
@@ -6162,11 +6221,11 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
 
-      // Registered member requirement
       if (authResult.isGuestCaller) {
         return jsonResponse({ success: false, error: 'Guests cannot start a room live broadcast.' }, 403);
       }
@@ -6174,49 +6233,54 @@ async function authorizeConversationAccess(
       try {
         const body: any = await request.json();
         const { roomId, sourceType, videoFileName } = body;
-        if (!roomId || typeof roomId !== 'string') {
+        if (!roomId || typeof roomId !== 'string' || !roomId.trim()) {
           return jsonResponse({ success: false, error: 'Valid roomId is required.' }, 400);
         }
 
-        // Age check for adult room
-        if (ADULT_ROOM_IDENTIFIERS.has(roomId.toLowerCase()) && !isAuthorizedForAdultRoom(authResult)) {
+        if (isBroadcastRoomAdult(roomId) && !isAuthorizedForAdultRoom(authResult)) {
           return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required to broadcast in this room.' }, 403);
         }
 
-        const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
-        const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
-
-        // If Cloudflare SFU application credentials are not configured, return safe unavailable state
-        if (!callsAppId || !callsAppSecret) {
-          const missingBindings: string[] = [];
-          if (!callsAppId) missingBindings.push('CALLS_APP_ID');
-          if (!callsAppSecret) missingBindings.push('CALLS_APP_SECRET');
+        const callsCfg = getBroadcastCallsConfig();
+        if (!callsCfg.isConfigured) {
           return jsonResponse({
             success: false,
             unavailable: true,
-            missingBindings,
+            missingBindings: callsCfg.missingBindings,
             error: 'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured on this Worker environment.',
           }, 503);
         }
 
-        // SFU session creation with bounded 4-second timeout
+        if (!baseSupabaseUrl || !supabaseServiceKey) {
+          return jsonResponse({
+            success: false,
+            code: 'BROADCAST_REGISTRY_UNAVAILABLE',
+            error: 'Durable broadcast registry requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+          }, 503);
+        }
+
+        // Create Cloudflare Calls publisher session with bounded timeout
         let sfuSessionId: string | undefined;
         const abortController = new AbortController();
-        const timeoutId = setTimeout(() => abortController.abort(), 4000);
+        const timeoutId = setTimeout(() => abortController.abort(), 6000);
         try {
-          const sfuRes = await fetch(`https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsAppId)}/sessions/new`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${callsAppSecret}`,
-              'Content-Type': 'application/json',
-            },
-            signal: abortController.signal,
-          });
+          const sfuRes = await fetch(
+            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/new`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${callsCfg.callsAppSecret}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({}),
+              signal: abortController.signal,
+            }
+          );
 
           if (sfuRes.ok) {
             const sfuData: any = await sfuRes.json().catch(() => null);
-            if (sfuData && sfuData.sessionId) {
-              sfuSessionId = sfuData.sessionId;
+            if (sfuData && typeof sfuData.sessionId === 'string' && sfuData.sessionId.trim()) {
+              sfuSessionId = sfuData.sessionId.trim();
             }
           }
         } catch {
@@ -6232,38 +6296,44 @@ async function authorizeConversationAccess(
           }, 502);
         }
 
-        // Authoritative profile lookup
         const broadcasterProfile = await fetchMemberProfile(authResult.verifiedUserId, {
           supabaseUrl: baseSupabaseUrl,
           supabaseServiceKey,
         });
 
         const isLocalVideo = sourceType === 'local_video';
-        const cleanFileName = videoFileName && typeof videoFileName === 'string'
-          ? sanitizeDisplayFileName(videoFileName).slice(0, 100)
-          : undefined;
+        const cleanFileName =
+          videoFileName && typeof videoFileName === 'string'
+            ? sanitizeDisplayFileName(videoFileName.replace(/^.*[\\\/]/, '')).slice(0, 100)
+            : undefined;
 
         const broadcastId = `bcast_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
-        const broadcastObj = {
+        const createRes = await createBroadcastRecord(getBroadcastDbEnv(), {
           id: broadcastId,
-          roomId: roomId.trim(),
+          roomId: normalizeBroadcastRoomId(roomId),
           broadcasterId: authResult.verifiedUserId,
           broadcasterNickname: broadcasterProfile.nickname,
           broadcasterAvatar: broadcasterProfile.avatar,
           sessionId: sfuSessionId,
-          status: 'live',
-          startedAt: Date.now(),
-          viewerCount: 0,
-          sourceType: isLocalVideo ? ('local_video' as const) : ('camera' as const),
+          sourceType: isLocalVideo ? 'local_video' : 'camera',
           videoFileName: cleanFileName,
           isLooping: isLocalVideo,
-        };
+        });
 
-        workerRoomBroadcasts.set(broadcastId, broadcastObj);
+        if (!createRes.ok || !createRes.data) {
+          return jsonResponse(
+            {
+              success: false,
+              code: createRes.code,
+              error: createRes.error || 'Failed to register broadcast in durable registry.',
+            },
+            createRes.status
+          );
+        }
 
-        return jsonResponse({ success: true, broadcast: broadcastObj });
+        return jsonResponse({ success: true, broadcast: createRes.data });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed start broadcast request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed start broadcast request.' }, 400);
       }
     }
 
@@ -6274,14 +6344,13 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
 
-      const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
-      const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
-
-      if (!callsAppId || !callsAppSecret) {
+      const callsCfg = getBroadcastCallsConfig();
+      if (!callsCfg.isConfigured) {
         return jsonResponse({
           success: false,
           unavailable: true,
@@ -6291,35 +6360,288 @@ async function authorizeConversationAccess(
 
       try {
         const body: any = await request.json();
-        const { sessionId, sessionDescription, tracks } = body;
-        if (!sessionId || !sessionDescription) {
-          return jsonResponse({ success: false, error: 'Session ID and session description are required.' }, 400);
+        const {
+          broadcastId,
+          sessionId,
+          sessionDescription,
+          tracks,
+          trackMeta,
+          waitForIceConnected,
+        } = body;
+
+        if (!sessionId || typeof sessionId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid SFU sessionId is required.' }, 400);
+        }
+        if (!Array.isArray(tracks) || tracks.length === 0) {
+          return jsonResponse({ success: false, error: 'At least one track descriptor is required.' }, 400);
+        }
+
+        const hasLocalPublish = tracks.some((t: any) => t?.location === 'local');
+        if (hasLocalPublish || broadcastId) {
+          if (authResult.isGuestCaller) {
+            return jsonResponse({ success: false, error: 'Guests cannot publish broadcast media tracks.' }, 403);
+          }
+          if (!broadcastId || typeof broadcastId !== 'string') {
+            return jsonResponse({ success: false, error: 'broadcastId is required when publishing local tracks.' }, 400);
+          }
+          if (hasLocalPublish && (!sessionDescription || typeof sessionDescription.sdp !== 'string')) {
+            return jsonResponse({ success: false, error: 'Publisher SDP sessionDescription is required for local tracks.' }, 400);
+          }
+
+          const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
+          if (!existing.ok || !existing.data) {
+            return jsonResponse({ success: false, code: existing.code, error: existing.error || 'Broadcast not found.' }, existing.status);
+          }
+          if (existing.data.broadcasterId !== authResult.verifiedUserId) {
+            return jsonResponse({ success: false, error: 'Unauthorized: Only the broadcaster can publish tracks to this broadcast.' }, 403);
+          }
+          if (existing.data.sessionId !== sessionId) {
+            return jsonResponse({ success: false, error: 'SFU session mismatch for this broadcast.' }, 403);
+          }
+          if (existing.data.status === 'ended') {
+            return jsonResponse({ success: false, error: 'Broadcast session has already ended or expired.' }, 409);
+          }
+          if (isBroadcastRoomAdult(existing.data.roomId) && !isAuthorizedForAdultRoom(authResult)) {
+            return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
+          }
         }
 
         const abortController = new AbortController();
-        const timeoutId = setTimeout(() => abortController.abort(), 4000);
+        const timeoutId = setTimeout(() => abortController.abort(), 6000);
+        let sfuRes: Response;
         try {
-          const sfuRes = await fetch(`https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsAppId)}/sessions/${encodeURIComponent(sessionId)}/tracks/new`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${callsAppSecret}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ sessionDescription, tracks }),
-            signal: abortController.signal,
-          });
-
-          if (!sfuRes.ok) {
-            return jsonResponse({ success: false, error: `SFU track negotiation failed (HTTP ${sfuRes.status}).` }, 502);
+          const payload: Record<string, any> = { tracks };
+          if (sessionDescription) {
+            payload.sessionDescription = sessionDescription;
           }
-
-          const sfuData = await sfuRes.json();
-          return jsonResponse({ success: true, data: sfuData });
+          sfuRes = await fetch(
+            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/${encodeURIComponent(sessionId)}/tracks/new`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${callsCfg.callsAppSecret}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(payload),
+              signal: abortController.signal,
+            }
+          );
         } finally {
           clearTimeout(timeoutId);
         }
+
+        const sfuData: any = await sfuRes.json().catch(() => null);
+        if (!sfuRes.ok) {
+          return jsonResponse(
+            {
+              success: false,
+              code: sfuData?.errorCode || 'SFU_TRACKS_FAILED',
+              error: sfuData?.errorDescription || `SFU track negotiation failed (HTTP ${sfuRes.status}).`,
+            },
+            sfuRes.status >= 400 && sfuRes.status < 500 ? 400 : 502
+          );
+        }
+
+        const sfuCheck = inspectSfuResponseError(sfuData);
+        if (sfuCheck.hasError) {
+          return jsonResponse(
+            {
+              success: false,
+              code: sfuCheck.code || 'SFU_TRACK_ERROR',
+              error: sfuCheck.message || 'Cloudflare Calls SFU rejected one or more tracks.',
+              data: sfuData,
+            },
+            sfuCheck.code === 'not_found_track_error' ? 409 : 502
+          );
+        }
+
+        let updatedBroadcast: any = undefined;
+        if (hasLocalPublish && broadcastId) {
+          const requestedDescriptors = Array.isArray(trackMeta) && trackMeta.length > 0
+            ? trackMeta
+            : tracks.map((t: any) => ({
+                trackName: t.trackName,
+                mid: t.mid,
+                kind: t.kind || (String(t.trackName || '').includes('audio') ? 'audio' : 'video'),
+              }));
+
+          const sfuTracks = Array.isArray(sfuData?.tracks) ? sfuData.tracks : [];
+          const confirmedTracks = sanitizePublishedTracks(
+            requestedDescriptors.filter((d: any) => {
+              if (!sfuTracks.length) return true;
+              const match = sfuTracks.find(
+                (st: any) => st?.trackName === d.trackName || (d.mid && st?.mid === d.mid)
+              );
+              return !match || !match.errorCode;
+            })
+          );
+
+          const pubRes = await markBroadcastPublished(getBroadcastDbEnv(), {
+            broadcastId,
+            broadcasterId: authResult.verifiedUserId,
+            sessionId,
+            tracks: confirmedTracks,
+            promoteToLive: !waitForIceConnected,
+          });
+
+          if (!pubRes.ok) {
+            return jsonResponse(
+              {
+                success: false,
+                code: pubRes.code,
+                error: pubRes.error || 'Failed to persist published tracks in durable registry.',
+              },
+              pubRes.status
+            );
+          }
+          updatedBroadcast = pubRes.data;
+        }
+
+        return jsonResponse({
+          success: true,
+          data: sfuData,
+          ...(updatedBroadcast ? { broadcast: updatedBroadcast } : {}),
+        });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed tracks request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed tracks request.' }, 400);
+      }
+    }
+
+    // POST /api/broadcast/renegotiate
+    if (url.pathname === '/api/broadcast/renegotiate' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      const callsCfg = getBroadcastCallsConfig();
+      if (!callsCfg.isConfigured) {
+        return jsonResponse({
+          success: false,
+          unavailable: true,
+          error: 'Cloudflare Realtime SFU credentials are not configured.',
+        }, 503);
+      }
+
+      try {
+        const body: any = await request.json();
+        const { sessionId, sessionDescription, broadcastId } = body;
+
+        if (!sessionId || typeof sessionId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid sessionId is required.' }, 400);
+        }
+        if (
+          !sessionDescription ||
+          typeof sessionDescription !== 'object' ||
+          (sessionDescription.type !== 'answer' && sessionDescription.type !== 'offer') ||
+          typeof sessionDescription.sdp !== 'string' ||
+          !sessionDescription.sdp.trim()
+        ) {
+          return jsonResponse({ success: false, error: 'Valid SDP sessionDescription is required.' }, 400);
+        }
+
+        if (broadcastId && typeof broadcastId === 'string') {
+          const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
+          if (!existing.ok || !existing.data) {
+            return jsonResponse({ success: false, code: existing.code, error: existing.error || 'Broadcast not found.' }, existing.status);
+          }
+          if (isBroadcastRoomAdult(existing.data.roomId) && !isAuthorizedForAdultRoom(authResult)) {
+            return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required for this room.' }, 403);
+          }
+        }
+
+        const abortController = new AbortController();
+        const timeoutId = setTimeout(() => abortController.abort(), 6000);
+        let sfuRes: Response;
+        try {
+          sfuRes = await fetch(
+            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/${encodeURIComponent(sessionId)}/renegotiate`,
+            {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${callsCfg.callsAppSecret}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ sessionDescription }),
+              signal: abortController.signal,
+            }
+          );
+        } finally {
+          clearTimeout(timeoutId);
+        }
+
+        const sfuData: any = await sfuRes.json().catch(() => null);
+        if (!sfuRes.ok || sfuData?.errorCode) {
+          return jsonResponse(
+            {
+              success: false,
+              code: sfuData?.errorCode || 'SFU_RENEGOTIATE_FAILED',
+              error: sfuData?.errorDescription || `SFU renegotiation failed (HTTP ${sfuRes.status}).`,
+            },
+            sfuRes.status >= 400 && sfuRes.status < 500 ? 400 : 502
+          );
+        }
+
+        return jsonResponse({ success: true, data: sfuData });
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err?.message || 'Malformed renegotiation request.' }, 400);
+      }
+    }
+
+    // POST /api/broadcast/heartbeat
+    if (url.pathname === '/api/broadcast/heartbeat' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot send broadcast heartbeats.' }, 403);
+      }
+
+      try {
+        const body: any = await request.json();
+        const { broadcastId, status } = body;
+        if (!broadcastId || typeof broadcastId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid broadcastId is required.' }, 400);
+        }
+
+        const allowedStatuses = new Set(['connecting', 'live', 'reconnecting']);
+        const requestedStatus =
+          typeof status === 'string' && allowedStatuses.has(status)
+            ? (status as 'connecting' | 'live' | 'reconnecting')
+            : undefined;
+
+        const renewRes = await renewBroadcastHeartbeat(getBroadcastDbEnv(), {
+          broadcastId,
+          broadcasterId: authResult.verifiedUserId,
+          requestedStatus,
+        });
+
+        if (!renewRes.ok || !renewRes.data) {
+          return jsonResponse(
+            {
+              success: false,
+              code: renewRes.code,
+              error: renewRes.error || 'Failed to renew broadcast heartbeat.',
+            },
+            renewRes.status
+          );
+        }
+
+        return jsonResponse({ success: true, broadcast: renewRes.data });
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err?.message || 'Malformed heartbeat request.' }, 400);
       }
     }
 
@@ -6330,29 +6652,42 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
 
+      if (authResult.isGuestCaller) {
+        return jsonResponse({ success: false, error: 'Guests cannot end broadcasts.' }, 403);
+      }
+
       try {
         const body: any = await request.json();
-        const { broadcastId } = body;
-        const broadcast = workerRoomBroadcasts.get(broadcastId);
-        if (!broadcast) {
-          return jsonResponse({ success: false, error: 'Broadcast session not found.' }, 404);
+        const { broadcastId, reason } = body;
+        if (!broadcastId || typeof broadcastId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid broadcastId is required.' }, 400);
         }
 
-        // Authoritative broadcaster check: only the broadcaster can end their publication
-        if (broadcast.broadcasterId !== authResult.verifiedUserId) {
-          return jsonResponse({ success: false, error: 'Unauthorized: Only the broadcaster can end this stream.' }, 403);
+        const endRes = await endBroadcastRecord(getBroadcastDbEnv(), {
+          broadcastId,
+          broadcasterId: authResult.verifiedUserId,
+          reason,
+        });
+
+        if (!endRes.ok) {
+          return jsonResponse(
+            {
+              success: false,
+              code: endRes.code,
+              error: endRes.error || 'Failed to end broadcast.',
+            },
+            endRes.status
+          );
         }
 
-        broadcast.status = 'ended';
-        workerRoomBroadcasts.delete(broadcastId);
-
-        return jsonResponse({ success: true, message: 'Broadcast ended successfully.' });
+        return jsonResponse({ success: true, message: 'Broadcast ended successfully.', broadcast: endRes.data });
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed end broadcast request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed end broadcast request.' }, 400);
       }
     }
 
@@ -6363,20 +6698,40 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
 
       try {
         const body: any = await request.json();
         const { broadcastId } = body;
-        const broadcast = workerRoomBroadcasts.get(broadcastId);
-        if (!broadcast || broadcast.status !== 'live') {
-          return jsonResponse({ success: false, error: 'Broadcast is not currently live.' }, 404);
+        if (!broadcastId || typeof broadcastId !== 'string') {
+          return jsonResponse({ success: false, error: 'Valid broadcastId is required.' }, 400);
         }
 
-        // Age check for viewer
-        if (ADULT_ROOM_IDENTIFIERS.has(broadcast.roomId.toLowerCase()) && !isAuthorizedForAdultRoom(authResult)) {
+        const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
+        if (!existing.ok || !existing.data) {
+          return jsonResponse(
+            {
+              success: false,
+              code: existing.code,
+              error: existing.status === 404 ? 'Broadcast is not currently live.' : (existing.error || 'Broadcast lookup failed.'),
+            },
+            existing.status
+          );
+        }
+
+        const broadcast = existing.data;
+        if (broadcast.status !== 'live' || !broadcast.sessionId) {
+          return jsonResponse({ success: false, error: 'Broadcast is not currently live.' }, 404);
+        }
+        if (!Array.isArray(broadcast.tracks) || broadcast.tracks.length === 0) {
+          return jsonResponse({ success: false, error: 'Broadcaster has not published any active media tracks yet.' }, 409);
+        }
+
+        // Adult room gate for viewers (both registered and guests)
+        if (isBroadcastRoomAdult(broadcast.roomId) && !isAuthorizedForAdultRoom(authResult)) {
           return jsonResponse({ success: false, error: 'Forbidden: 18+ age verification required to view this broadcast.' }, 403);
         }
 
@@ -6385,10 +6740,8 @@ async function authorizeConversationAccess(
           return jsonResponse({ success: false, error: 'Broadcasters cannot subscribe to their own broadcast as viewer.' }, 400);
         }
 
-        const callsAppId = env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID;
-        const callsAppSecret = env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET;
-
-        if (!callsAppId || !callsAppSecret) {
+        const callsCfg = getBroadcastCallsConfig();
+        if (!callsCfg.isConfigured) {
           return jsonResponse({
             success: false,
             unavailable: true,
@@ -6396,34 +6749,91 @@ async function authorizeConversationAccess(
           }, 503);
         }
 
-        // Create subscriber session on Cloudflare Calls SFU
         const abortController = new AbortController();
-        const timeoutId = setTimeout(() => abortController.abort(), 4000);
+        const timeoutId = setTimeout(() => abortController.abort(), 7000);
         try {
-          const sfuRes = await fetch(`https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsAppId)}/sessions/new`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${callsAppSecret}`,
-              'Content-Type': 'application/json',
-            },
-            signal: abortController.signal,
-          });
+          // Step 1: Create subscriber session on Cloudflare Calls SFU
+          const sessionRes = await fetch(
+            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/new`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${callsCfg.callsAppSecret}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({}),
+              signal: abortController.signal,
+            }
+          );
 
-          if (!sfuRes.ok) {
+          if (!sessionRes.ok) {
             return jsonResponse({ success: false, error: 'Failed to create subscriber session on SFU.' }, 502);
           }
 
-          const sfuData: any = await sfuRes.json().catch(() => null);
+          const sessionData: any = await sessionRes.json().catch(() => null);
+          const subscriberSessionId = typeof sessionData?.sessionId === 'string' ? sessionData.sessionId : '';
+          if (!subscriberSessionId) {
+            return jsonResponse({ success: false, error: 'SFU did not return a valid subscriber sessionId.' }, 502);
+          }
+
+          // Step 2: Pull broadcaster's published tracks into subscriber session (location: 'remote')
+          const remoteTracksPayload = broadcast.tracks.map((t) => ({
+            location: 'remote',
+            sessionId: broadcast.sessionId,
+            trackName: t.trackName,
+          }));
+
+          const tracksRes = await fetch(
+            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/${encodeURIComponent(subscriberSessionId)}/tracks/new`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${callsCfg.callsAppSecret}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ tracks: remoteTracksPayload }),
+              signal: abortController.signal,
+            }
+          );
+
+          const tracksData: any = await tracksRes.json().catch(() => null);
+          if (!tracksRes.ok) {
+            return jsonResponse(
+              {
+                success: false,
+                code: tracksData?.errorCode || 'SFU_SUBSCRIBE_TRACKS_FAILED',
+                error: tracksData?.errorDescription || `Failed to subscribe to remote tracks (HTTP ${tracksRes.status}).`,
+              },
+              502
+            );
+          }
+
+          const sfuCheck = inspectSfuResponseError(tracksData);
+          if (sfuCheck.hasError) {
+            return jsonResponse(
+              {
+                success: false,
+                code: sfuCheck.code || 'SFU_SUBSCRIBE_TRACK_ERROR',
+                error: sfuCheck.message || 'Broadcaster stream tracks are not available on the SFU yet.',
+              },
+              sfuCheck.code === 'not_found_track_error' ? 409 : 502
+            );
+          }
+
           return jsonResponse({
             success: true,
-            sessionId: sfuData?.sessionId,
+            sessionId: subscriberSessionId,
             broadcasterSessionId: broadcast.sessionId,
+            tracks: broadcast.tracks,
+            sfuOffer: tracksData?.sessionDescription || null,
+            requiresImmediateRenegotiation: Boolean(tracksData?.requiresImmediateRenegotiation),
+            sfuTracks: tracksData?.tracks || [],
           });
         } finally {
           clearTimeout(timeoutId);
         }
       } catch (err: any) {
-        return jsonResponse({ success: false, error: err.message || 'Malformed subscribe request.' }, 400);
+        return jsonResponse({ success: false, error: err?.message || 'Malformed subscribe request.' }, 400);
       }
     }
 

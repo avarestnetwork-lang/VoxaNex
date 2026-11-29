@@ -492,6 +492,14 @@ export interface IceServerConfig {
   credential?: string;
 }
 
+export interface BroadcastPublishedTrack {
+  trackName: string;
+  mid?: string;
+  kind: 'audio' | 'video';
+}
+
+export type BroadcastLifecycleStatus = 'connecting' | 'live' | 'reconnecting' | 'ended';
+
 export interface RoomBroadcast {
   id: string;
   roomId: string;
@@ -499,13 +507,24 @@ export interface RoomBroadcast {
   broadcasterNickname: string;
   broadcasterAvatar: string;
   sessionId?: string;
-  status: 'live' | 'ended';
+  tracks?: BroadcastPublishedTrack[];
+  status: BroadcastLifecycleStatus;
   startedAt: number;
+  lastHeartbeatAt?: number;
+  expiresAt?: number;
   viewerCount?: number;
   sourceType?: 'camera' | 'local_video';
   videoFileName?: string;
   isLooping?: boolean;
 }
 
-export type BroadcastSessionStatus = 'idle' | 'starting' | 'live' | 'ended' | 'unavailable' | 'error';
-
+export type BroadcastSessionStatus =
+  | 'idle'
+  | 'starting'
+  | 'connecting'
+  | 'live'
+  | 'reconnecting'
+  | 'ended'
+  | 'unavailable'
+  | 'error'
+  | 'autoplay_blocked';
