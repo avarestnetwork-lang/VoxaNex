@@ -9,6 +9,8 @@
  * 5. Publisher renegotiation uses registered-member authentication, while viewer renegotiation uses subscriber token.
  * 6. Guest fallback remains available for supported viewer/public operations (room list, ice servers, subscribe).
  * 7. Missing member authentication fails safely without falling back to guest tokens.
+ * 8. Guest viewer discovery and subscription workflow.
+ * 9. Worker ownership checks (unauthorized heartbeat/end rejected).
  */
 
 import worker from '../src/worker';
@@ -29,6 +31,12 @@ function assert(condition: boolean, label: string, detail?: string) {
     console.error(`❌ [FAILED] ${label}${detail ? ` — ${detail}` : ''}`);
     process.exitCode = 1;
   }
+}
+
+function matchEqParam(searchParams: URLSearchParams, key: string): string | null {
+  const val = searchParams.get(key);
+  if (!val || !val.startsWith('eq.')) return null;
+  return val.slice(3);
 }
 
 // Global mocks
@@ -60,6 +68,8 @@ const originalFetch = globalThis.fetch;
 const MOCK_SUPABASE_URL = 'https://mock.supabase.co';
 const MOCK_CALLS_APP_ID = 'cf_calls_app_secret_id_999';
 
+const mockRoomBroadcastsTable: any[] = [];
+
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
@@ -89,18 +99,38 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
   }
 
   if (urlStr.startsWith(`${MOCK_SUPABASE_URL}/auth/v1/user`)) {
-    return new Response(JSON.stringify({ id: 'user_111', email: 'user@test.local' }), { status: 200 });
+    const authHeader = (init?.headers as any)?.Authorization || (init?.headers as any)?.authorization || '';
+    if (authHeader.includes('mock_attacker_jwt')) {
+      return new Response(JSON.stringify({ id: 'user_999', email: 'attacker@test.local' }), { status: 200 });
+    }
+    if (authHeader.includes('mock_viewer_jwt')) {
+      return new Response(JSON.stringify({ id: 'user_222', email: 'bob@test.local' }), { status: 200 });
+    }
+    if (authHeader.includes('mock_') || authHeader.includes('Bearer ')) {
+      return new Response(JSON.stringify({ id: 'user_111', email: 'alice@test.local' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
   }
+
   if (urlStr.startsWith(`${MOCK_SUPABASE_URL}/rest/v1/profiles`)) {
     return new Response(JSON.stringify([{ id: 'user_111', nickname: 'Alice', avatar: '🦊' }]), { status: 200 });
   }
+
   if (urlStr.startsWith(`${MOCK_SUPABASE_URL}/rest/v1/room_broadcasts`)) {
+    const parsed = new URL(urlStr);
     const method = (init?.method || 'GET').toUpperCase();
     if (method === 'POST') {
       const body = JSON.parse(String(init?.body || '{}'));
-      return new Response(JSON.stringify([{ id: 'b_123', ...body, status: 'connecting' }]), { status: 201 });
+      const row = { id: 'b_123', broadcaster_id: 'user_111', ...body, status: 'connecting' };
+      mockRoomBroadcastsTable.push(row);
+      return new Response(JSON.stringify([row]), { status: 201 });
     }
-    return new Response(JSON.stringify([]), { status: 200 });
+    if (method === 'PATCH') {
+      return new Response(JSON.stringify([{ id: 'b_123', status: 'live' }]), { status: 200 });
+    }
+    const eqId = matchEqParam(parsed.searchParams, 'id');
+    const filtered = eqId ? mockRoomBroadcastsTable.filter(r => r.id === eqId) : mockRoomBroadcastsTable;
+    return new Response(JSON.stringify(filtered), { status: 200 });
   }
 
   return originalFetch(input, init);
@@ -199,14 +229,50 @@ async function runTests() {
     );
   }
 
-  // 4. Successful broadcaster operations with member token
+  // 4. Successful broadcaster operations with member token & Live viewer subscription (different viewer user)
   {
-    currentAuthToken = 'mock_member_jwt_token_xyz';
-    // Test startBroadcast with valid member token
+    currentAuthToken = 'mock_member_jwt_xyz';
+    mockRoomBroadcastsTable.length = 0;
     const startRes = await broadcastService.startBroadcast('room-bangla');
     assert(
       startRes.success === true && requestedAuthOptions?.isGuest === false,
       '9. startBroadcast with member token requested isGuest: false and succeeded'
+    );
+
+    // Populate live broadcast with tracks for subscription test
+    mockRoomBroadcastsTable.push({
+      id: 'b_123',
+      roomId: 'room-bangla',
+      broadcaster_id: 'user_111',
+      status: 'live',
+      sfu_session_id: 'cf_publisher_sess_1',
+      published_tracks: [{ kind: 'video', mid: '0', trackName: 'b_123_video_0' }],
+    });
+
+    // Switch token to a different registered viewer (user_222)
+    currentAuthToken = 'mock_viewer_jwt_222';
+    const subRes = await broadcastService.subscribeToBroadcast('b_123');
+    assert(
+      subRes.success === true,
+      '10. Viewer subscription succeeds with subscriber token issuance'
+    );
+  }
+
+  // 5. Worker Ownership enforcement (Unauthorized user cannot heartbeat or end another user's broadcast)
+  {
+    const broadcastId = 'b_123';
+    // Attacker tries to heartbeat/end broadcast owned by user_111
+    currentAuthToken = 'mock_attacker_jwt_999';
+    const heartbeatAttempt = await broadcastService.heartbeatBroadcast(broadcastId, 'live');
+    assert(
+      heartbeatAttempt.success === false,
+      '11. Non-owner (attacker) heartbeat is rejected by worker ownership check'
+    );
+
+    const endAttempt = await broadcastService.endBroadcast(broadcastId);
+    assert(
+      endAttempt.success === false,
+      '12. Non-owner (attacker) end broadcast is rejected by worker ownership check'
     );
   }
 
