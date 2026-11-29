@@ -6320,8 +6320,12 @@ async function authorizeConversationAccess(
     // ROOM LIVE BROADCAST (CLOUDFLARE CALLS / REALTIME SFU) API ROUTES
     // -------------------------------------------------------------------------
     const getBroadcastCallsConfig = () => {
-      const callsAppId = normalizeCredentialValue(env?.CALLS_APP_ID || env?.CLOUDFLARE_CALLS_APP_ID);
-      const callsAppSecret = normalizeCredentialValue(env?.CALLS_APP_SECRET || env?.CLOUDFLARE_CALLS_APP_SECRET);
+      const callsAppId =
+        normalizeCredentialValue(env?.CALLS_APP_ID) ||
+        normalizeCredentialValue(env?.CLOUDFLARE_CALLS_APP_ID);
+      const callsAppSecret =
+        normalizeCredentialValue(env?.CALLS_APP_SECRET) ||
+        normalizeCredentialValue(env?.CLOUDFLARE_CALLS_APP_SECRET);
       const missingBindings: string[] = [];
       if (!callsAppId) missingBindings.push('CALLS_APP_ID');
       if (!callsAppSecret) missingBindings.push('CALLS_APP_SECRET');
@@ -6344,15 +6348,303 @@ async function authorizeConversationAccess(
       return isAdultRoom(roomIdOrSlug) || isAdultRoom(normalized);
     };
 
-    const inspectSfuResponseError = (sfuData: any): { hasError: boolean; code?: string; message?: string } => {
+    const getSensitiveSecretsForRedaction = (callsCfg: { callsAppId: string; callsAppSecret: string }): string[] => {
+      return [
+        callsCfg.callsAppSecret,
+        callsCfg.callsAppId,
+        supabaseServiceKey,
+        supabaseAnonKey,
+        normalizeCredentialValue(env?.GUEST_SESSION_SECRET),
+        normalizeCredentialValue(env?.SFU_TOKEN_SECRET),
+        guestSecretInfo?.secret || '',
+      ].filter((s) => typeof s === 'string' && s.length >= 4);
+    };
+
+    const sanitizeUpstreamContentType = (rawHeader: string | null): string | undefined => {
+      if (!rawHeader || typeof rawHeader !== 'string') return undefined;
+      const mime = rawHeader.split(';')[0]?.trim().toLowerCase();
+      if (!mime || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(mime)) return undefined;
+      return mime.slice(0, 64);
+    };
+
+    const sanitizeUpstreamErrorCode = (
+      rawCode: unknown,
+      secretsToRedact: string[] = []
+    ): string | undefined => {
+      if (rawCode === null || rawCode === undefined) return undefined;
+      const str = String(rawCode).trim();
+      if (!str || str.length > 64) return undefined;
+      if (!/^[a-zA-Z0-9._:-]+$/.test(str)) return undefined;
+      for (const sec of secretsToRedact) {
+        if (sec && str.includes(sec)) return undefined;
+      }
+      return str;
+    };
+
+    const sanitizeUpstreamErrorDescription = (
+      rawDesc: unknown,
+      secretsToRedact: string[] = []
+    ): string | undefined => {
+      if (typeof rawDesc !== 'string') return undefined;
+      let clean = rawDesc.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+      if (!clean) return undefined;
+      // Do not echo HTML error pages from gateways/CDNs
+      if (/<\/?[a-z][^>]*>/i.test(clean)) return undefined;
+
+      for (const sec of secretsToRedact) {
+        if (sec && clean.includes(sec)) {
+          clean = clean.split(sec).join('[REDACTED]');
+        }
+      }
+      clean = clean
+        .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+        .replace(/(?:authorization|api[_-]?key|secret|token)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED_CREDENTIAL]')
+        .replace(/https?:\/\/rtc\.live\.cloudflare\.com\/[^\s"']+/gi, '[REDACTED_SFU_URL]')
+        .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?/g, '[REDACTED_JWT]')
+        .replace(/vx_[a-z0-9_]+_[A-Za-z0-9._-]+/gi, '[REDACTED_TOKEN]')
+        .replace(/\b[0-9a-f]{32,}\b/gi, '[REDACTED_ID]');
+
+      clean = clean.trim();
+      if (!clean) return undefined;
+      if (clean.length > 160) {
+        clean = `${clean.slice(0, 157)}...`;
+      }
+      return clean;
+    };
+
+    const extractSafeCloudflareErrorFields = (
+      parsedBody: any,
+      secretsToRedact: string[]
+    ): { upstreamErrorCode?: string; upstreamErrorDescription?: string } => {
+      if (!parsedBody || typeof parsedBody !== 'object') return {};
+      const firstCfErr = Array.isArray(parsedBody.errors) && parsedBody.errors[0] && typeof parsedBody.errors[0] === 'object'
+        ? parsedBody.errors[0]
+        : null;
+      const upstreamErrorCode = sanitizeUpstreamErrorCode(
+        parsedBody.errorCode ?? firstCfErr?.code ?? parsedBody.code,
+        secretsToRedact
+      );
+      const upstreamErrorDescription = sanitizeUpstreamErrorDescription(
+        parsedBody.errorDescription ?? firstCfErr?.message ?? parsedBody.message ?? parsedBody.error,
+        secretsToRedact
+      );
+      return {
+        ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
+        ...(upstreamErrorDescription ? { upstreamErrorDescription } : {}),
+      };
+    };
+
+    const createCloudflareSfuSession = async (
+      callsCfg: { callsAppId: string; callsAppSecret: string },
+      role: 'publisher' | 'subscriber'
+    ): Promise<
+      | { ok: true; sessionId: string; correlationId: string; upstreamStatus: number }
+      | {
+          ok: false;
+          httpStatus: number;
+          body: {
+            success: false;
+            code: string;
+            correlationId: string;
+            error: string;
+            upstreamStatus?: number;
+            upstreamContentType?: string;
+            upstreamErrorCode?: string;
+            upstreamErrorDescription?: string;
+          };
+        }
+    > => {
+      const correlationId = `sfu_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
+      const abortController = new AbortController();
+      const timeoutId = setTimeout(() => abortController.abort(), 6000);
+
+      let sfuRes: Response;
+      try {
+        // Matches official Cloudflare Realtime SFU POST /v1/apps/{appId}/sessions/new (no request body required)
+        sfuRes = await fetch(
+          `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/new`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${callsCfg.callsAppSecret}`,
+              Accept: 'application/json',
+            },
+            signal: abortController.signal,
+          }
+        );
+      } catch (err: any) {
+        clearTimeout(timeoutId);
+        const isTimeout = err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('abort');
+        const code = isTimeout ? 'SFU_UPSTREAM_TIMEOUT' : 'SFU_UPSTREAM_NETWORK_ERROR';
+        const error = isTimeout
+          ? 'Cloudflare Realtime SFU session creation timed out before responding.'
+          : 'Unable to reach Cloudflare Realtime SFU upstream service due to a network error.';
+        const httpStatus = isTimeout ? 504 : 502;
+        console.warn(
+          '[SFU] Session creation transport error',
+          JSON.stringify({ correlationId, role, code, isTimeout })
+        );
+        return {
+          ok: false,
+          httpStatus,
+          body: { success: false, code, correlationId, error },
+        };
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      const upstreamStatus = sfuRes.status;
+      const upstreamContentType = sanitizeUpstreamContentType(sfuRes.headers.get('content-type'));
+      const rawText = await sfuRes.text().catch(() => '');
+
+      let parsedBody: any = null;
+      let jsonValid = false;
+      if (rawText && rawText.trim().length > 0) {
+        try {
+          parsedBody = JSON.parse(rawText);
+          jsonValid = true;
+        } catch {
+          jsonValid = false;
+        }
+      }
+
+      const safeCfErr = jsonValid ? extractSafeCloudflareErrorFields(parsedBody, secretsToRedact) : {};
+
+      if (!sfuRes.ok) {
+        let code = 'SFU_UPSTREAM_HTTP_ERROR';
+        let httpStatus = 502;
+        let error = `Cloudflare Realtime SFU returned an unexpected HTTP ${upstreamStatus} response.`;
+
+        if (upstreamStatus === 401) {
+          code = 'SFU_UPSTREAM_AUTH_FAILED';
+          error = 'Cloudflare Realtime SFU rejected upstream authentication credentials (HTTP 401).';
+        } else if (upstreamStatus === 403) {
+          code = 'SFU_UPSTREAM_FORBIDDEN';
+          error = 'Cloudflare Realtime SFU denied access for this SFU application (HTTP 403).';
+        } else if (upstreamStatus === 404) {
+          code = 'SFU_UPSTREAM_NOT_FOUND';
+          error = 'Cloudflare Realtime SFU application endpoint was not found (HTTP 404).';
+        } else if (upstreamStatus === 400 || upstreamStatus === 422) {
+          code = 'SFU_UPSTREAM_BAD_REQUEST';
+          error = `Cloudflare Realtime SFU rejected the session creation request (HTTP ${upstreamStatus}).`;
+        } else if (upstreamStatus === 429) {
+          code = 'SFU_UPSTREAM_RATE_LIMITED';
+          httpStatus = 503;
+          error = 'Cloudflare Realtime SFU rate-limited session creation (HTTP 429). Please retry shortly.';
+        } else if (upstreamStatus >= 500) {
+          code = 'SFU_UPSTREAM_SERVER_ERROR';
+          error = `Cloudflare Realtime SFU encountered an upstream server error (HTTP ${upstreamStatus}).`;
+        }
+
+        console.warn(
+          '[SFU] Session creation HTTP failure',
+          JSON.stringify({
+            correlationId,
+            role,
+            code,
+            upstreamStatus,
+            ...(upstreamContentType ? { upstreamContentType } : {}),
+            ...safeCfErr,
+          })
+        );
+
+        return {
+          ok: false,
+          httpStatus,
+          body: {
+            success: false,
+            code,
+            correlationId,
+            error,
+            upstreamStatus,
+            ...(upstreamContentType ? { upstreamContentType } : {}),
+            ...safeCfErr,
+          },
+        };
+      }
+
+      if (!jsonValid || !parsedBody || typeof parsedBody !== 'object') {
+        const code = 'SFU_UPSTREAM_INVALID_JSON';
+        console.warn(
+          '[SFU] Session creation invalid JSON response',
+          JSON.stringify({
+            correlationId,
+            role,
+            code,
+            upstreamStatus,
+            ...(upstreamContentType ? { upstreamContentType } : {}),
+          })
+        );
+        return {
+          ok: false,
+          httpStatus: 502,
+          body: {
+            success: false,
+            code,
+            correlationId,
+            error: 'Cloudflare Realtime SFU returned an unreadable non-JSON response.',
+            upstreamStatus,
+            ...(upstreamContentType ? { upstreamContentType } : {}),
+          },
+        };
+      }
+
+      const rawSessionId = typeof parsedBody.sessionId === 'string' ? parsedBody.sessionId.trim() : '';
+      if (safeCfErr.upstreamErrorCode || !rawSessionId) {
+        const code = safeCfErr.upstreamErrorCode ? 'SFU_UPSTREAM_REJECTED' : 'SFU_INVALID_SESSION_RESPONSE';
+        const error = safeCfErr.upstreamErrorCode
+          ? 'Cloudflare Realtime SFU rejected session creation.'
+          : 'Cloudflare Realtime SFU response did not include a valid sessionId.';
+        console.warn(
+          '[SFU] Session creation missing or rejected sessionId',
+          JSON.stringify({
+            correlationId,
+            role,
+            code,
+            upstreamStatus,
+            ...(upstreamContentType ? { upstreamContentType } : {}),
+            ...safeCfErr,
+          })
+        );
+        return {
+          ok: false,
+          httpStatus: 502,
+          body: {
+            success: false,
+            code,
+            correlationId,
+            error,
+            upstreamStatus,
+            ...(upstreamContentType ? { upstreamContentType } : {}),
+            ...safeCfErr,
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        sessionId: rawSessionId,
+        correlationId,
+        upstreamStatus,
+      };
+    };
+
+    const inspectSfuResponseError = (
+      sfuData: any,
+      secretsToRedact: string[] = []
+    ): { hasError: boolean; code?: string; message?: string } => {
       if (!sfuData || typeof sfuData !== 'object') {
         return { hasError: true, code: 'MALFORMED_SFU_RESPONSE', message: 'Malformed response from Cloudflare Realtime SFU.' };
       }
       if (sfuData.errorCode) {
         return {
           hasError: true,
-          code: String(sfuData.errorCode),
-          message: String(sfuData.errorDescription || sfuData.errorCode),
+          code: sanitizeUpstreamErrorCode(sfuData.errorCode, secretsToRedact) || 'SFU_ERROR',
+          message:
+            sanitizeUpstreamErrorDescription(sfuData.errorDescription, secretsToRedact) ||
+            sanitizeUpstreamErrorCode(sfuData.errorCode, secretsToRedact) ||
+            'Cloudflare Realtime SFU error.',
         };
       }
       if (Array.isArray(sfuData.tracks)) {
@@ -6360,8 +6652,11 @@ async function authorizeConversationAccess(
         if (erroredTrack) {
           return {
             hasError: true,
-            code: String(erroredTrack.errorCode),
-            message: String(erroredTrack.errorDescription || erroredTrack.errorCode),
+            code: sanitizeUpstreamErrorCode(erroredTrack.errorCode, secretsToRedact) || 'SFU_TRACK_ERROR',
+            message:
+              sanitizeUpstreamErrorDescription(erroredTrack.errorDescription, secretsToRedact) ||
+              sanitizeUpstreamErrorCode(erroredTrack.errorCode, secretsToRedact) ||
+              'Cloudflare Realtime SFU track error.',
           };
         }
       }
@@ -6465,42 +6760,11 @@ async function authorizeConversationAccess(
           }, 503);
         }
 
-        // Create Cloudflare Calls publisher session with bounded timeout
-        let sfuSessionId: string | undefined;
-        const abortController = new AbortController();
-        const timeoutId = setTimeout(() => abortController.abort(), 6000);
-        try {
-          const sfuRes = await fetch(
-            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/new`,
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${callsCfg.callsAppSecret}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({}),
-              signal: abortController.signal,
-            }
-          );
-
-          if (sfuRes.ok) {
-            const sfuData: any = await sfuRes.json().catch(() => null);
-            if (sfuData && typeof sfuData.sessionId === 'string' && sfuData.sessionId.trim()) {
-              sfuSessionId = sfuData.sessionId.trim();
-            }
-          }
-        } catch {
-          // Upstream network or timeout error
-        } finally {
-          clearTimeout(timeoutId);
+        const sessionRes = await createCloudflareSfuSession(callsCfg, 'publisher');
+        if (!sessionRes.ok) {
+          return jsonResponse(sessionRes.body, sessionRes.httpStatus);
         }
-
-        if (!sfuSessionId) {
-          return jsonResponse({
-            success: false,
-            error: 'Failed to create Cloudflare Realtime SFU session upstream.',
-          }, 502);
-        }
+        const sfuSessionId = sessionRes.sessionId;
 
         const broadcasterProfile = await fetchMemberProfile(authResult.verifiedUserId, {
           supabaseUrl: baseSupabaseUrl,
@@ -6637,19 +6901,22 @@ async function authorizeConversationAccess(
           clearTimeout(timeoutId);
         }
 
+        const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
         const sfuData: any = await sfuRes.json().catch(() => null);
         if (!sfuRes.ok) {
+          const safeCfErr = extractSafeCloudflareErrorFields(sfuData, secretsToRedact);
           return jsonResponse(
             {
               success: false,
-              code: sfuData?.errorCode || 'SFU_TRACKS_FAILED',
-              error: sfuData?.errorDescription || `SFU track negotiation failed (HTTP ${sfuRes.status}).`,
+              code: safeCfErr.upstreamErrorCode || 'SFU_TRACKS_FAILED',
+              error: safeCfErr.upstreamErrorDescription || `SFU track negotiation failed (HTTP ${sfuRes.status}).`,
+              upstreamStatus: sfuRes.status,
             },
             sfuRes.status >= 400 && sfuRes.status < 500 ? 400 : 502
           );
         }
 
-        const sfuCheck = inspectSfuResponseError(sfuData);
+        const sfuCheck = inspectSfuResponseError(sfuData, secretsToRedact);
         if (sfuCheck.hasError) {
           return jsonResponse(
             {
@@ -6874,13 +7141,16 @@ async function authorizeConversationAccess(
           clearTimeout(timeoutId);
         }
 
+        const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
         const sfuData: any = await sfuRes.json().catch(() => null);
         if (!sfuRes.ok || sfuData?.errorCode) {
+          const safeCfErr = extractSafeCloudflareErrorFields(sfuData, secretsToRedact);
           return jsonResponse(
             {
               success: false,
-              code: sfuData?.errorCode || 'SFU_RENEGOTIATE_FAILED',
-              error: sfuData?.errorDescription || `SFU renegotiation failed (HTTP ${sfuRes.status}).`,
+              code: safeCfErr.upstreamErrorCode || 'SFU_RENEGOTIATE_FAILED',
+              error: safeCfErr.upstreamErrorDescription || `SFU renegotiation failed (HTTP ${sfuRes.status}).`,
+              upstreamStatus: sfuRes.status,
             },
             sfuRes.status >= 400 && sfuRes.status < 500 ? 400 : 502
           );
@@ -7057,33 +7327,17 @@ async function authorizeConversationAccess(
           }, 503);
         }
 
+        // Step 1: Create subscriber session on Cloudflare Calls SFU with safe diagnostics
+        const subSessionRes = await createCloudflareSfuSession(callsCfg, 'subscriber');
+        if (!subSessionRes.ok) {
+          return jsonResponse(subSessionRes.body, subSessionRes.httpStatus);
+        }
+        const subscriberSessionId = subSessionRes.sessionId;
+        const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
+
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), 7000);
         try {
-          // Step 1: Create subscriber session on Cloudflare Calls SFU
-          const sessionRes = await fetch(
-            `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/new`,
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${callsCfg.callsAppSecret}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({}),
-              signal: abortController.signal,
-            }
-          );
-
-          if (!sessionRes.ok) {
-            return jsonResponse({ success: false, error: 'Failed to create subscriber session on SFU.' }, 502);
-          }
-
-          const sessionData: any = await sessionRes.json().catch(() => null);
-          const subscriberSessionId = typeof sessionData?.sessionId === 'string' ? sessionData.sessionId : '';
-          if (!subscriberSessionId) {
-            return jsonResponse({ success: false, error: 'SFU did not return a valid subscriber sessionId.' }, 502);
-          }
-
           // Step 2: Pull broadcaster's published tracks into subscriber session (location: 'remote')
           const remoteTracksPayload = broadcast.tracks.map((t) => ({
             location: 'remote',
@@ -7106,22 +7360,28 @@ async function authorizeConversationAccess(
 
           const tracksData: any = await tracksRes.json().catch(() => null);
           if (!tracksRes.ok) {
+            const safeCfErr = extractSafeCloudflareErrorFields(tracksData, secretsToRedact);
             return jsonResponse(
               {
                 success: false,
-                code: tracksData?.errorCode || 'SFU_SUBSCRIBE_TRACKS_FAILED',
-                error: tracksData?.errorDescription || `Failed to subscribe to remote tracks (HTTP ${tracksRes.status}).`,
+                code: safeCfErr.upstreamErrorCode || 'SFU_SUBSCRIBE_TRACKS_FAILED',
+                correlationId: subSessionRes.correlationId,
+                upstreamStatus: tracksRes.status,
+                error:
+                  safeCfErr.upstreamErrorDescription ||
+                  `Failed to subscribe to remote tracks (HTTP ${tracksRes.status}).`,
               },
               502
             );
           }
 
-          const sfuCheck = inspectSfuResponseError(tracksData);
+          const sfuCheck = inspectSfuResponseError(tracksData, secretsToRedact);
           if (sfuCheck.hasError) {
             return jsonResponse(
               {
                 success: false,
                 code: sfuCheck.code || 'SFU_SUBSCRIBE_TRACK_ERROR',
+                correlationId: subSessionRes.correlationId,
                 error: sfuCheck.message || 'Broadcaster stream tracks are not available on the SFU yet.',
               },
               sfuCheck.code === 'not_found_track_error' ? 409 : 502

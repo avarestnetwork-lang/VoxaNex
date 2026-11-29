@@ -951,11 +951,13 @@ export const PublicChatPage: React.FC = () => {
       setIsPreviewingBroadcast(false);
     } else if (res.unavailable) {
       setBroadcastActionMsg(
-        res.error ||
+        broadcastService.formatBroadcastError(
+          res,
           'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured in this Worker environment.'
+        )
       );
     } else {
-      setBroadcastActionMsg(res.error || 'Failed to start broadcast.');
+      setBroadcastActionMsg(broadcastService.formatBroadcastError(res, 'Failed to start broadcast.'));
     }
   };
 
@@ -978,11 +980,13 @@ export const PublicChatPage: React.FC = () => {
       setActiveViewerBroadcast(res.broadcast);
     } else if (res.unavailable) {
       setBroadcastActionMsg(
-        res.error ||
+        broadcastService.formatBroadcastError(
+          res,
           'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured in this Worker environment.'
+        )
       );
     } else {
-      setBroadcastActionMsg(res.error || 'Failed to start broadcast.');
+      setBroadcastActionMsg(broadcastService.formatBroadcastError(res, 'Failed to start broadcast.'));
     }
   };
 
@@ -2858,9 +2862,9 @@ export const PublicChatPage: React.FC = () => {
                 )}
 
                 {broadcastActionMsg && (
-                  <div className="mb-3 p-2 rounded-lg bg-rose-950/60 border border-rose-800/60 text-rose-300 text-xs flex items-center justify-between">
-                    <span className="truncate">{broadcastActionMsg}</span>
-                    <button onClick={() => setBroadcastActionMsg(null)} className="text-rose-400 hover:text-white ml-2">
+                  <div className="mb-3 p-2 rounded-lg bg-rose-950/60 border border-rose-800/60 text-rose-300 text-xs flex items-start justify-between gap-2">
+                    <span className="break-words">{broadcastActionMsg}</span>
+                    <button onClick={() => setBroadcastActionMsg(null)} className="text-rose-400 hover:text-white ml-2 shrink-0">
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>

@@ -24,15 +24,22 @@ export interface RoomBroadcastsResponse {
 
 export interface StartBroadcastResponse {
   success: boolean;
+  statusCode?: number;
   broadcast?: RoomBroadcast;
   unavailable?: boolean;
   missingBindings?: string[];
   code?: string;
+  correlationId?: string;
+  upstreamStatus?: number;
+  upstreamContentType?: string;
+  upstreamErrorCode?: string;
+  upstreamErrorDescription?: string;
   error?: string;
 }
 
 export interface PublishTracksResponse {
   success: boolean;
+  statusCode?: number;
   data?: {
     sessionDescription?: RTCSessionDescriptionInit;
     requiresImmediateRenegotiation?: boolean;
@@ -47,6 +54,8 @@ export interface PublishTracksResponse {
   broadcast?: RoomBroadcast;
   unavailable?: boolean;
   code?: string;
+  correlationId?: string;
+  upstreamStatus?: number;
   error?: string;
 }
 
@@ -62,16 +71,24 @@ export interface SubscribeBroadcastResponse {
   sfuTracks?: any[];
   unavailable?: boolean;
   code?: string;
+  correlationId?: string;
+  upstreamStatus?: number;
+  upstreamContentType?: string;
+  upstreamErrorCode?: string;
+  upstreamErrorDescription?: string;
   error?: string;
 }
 
 export interface RenegotiateResponse {
   success: boolean;
+  statusCode?: number;
   data?: {
     sessionDescription?: RTCSessionDescriptionInit;
     requiresImmediateRenegotiation?: boolean;
   };
   code?: string;
+  correlationId?: string;
+  upstreamStatus?: number;
   error?: string;
 }
 
@@ -273,6 +290,26 @@ class BroadcastService {
     return { success: false, sfuConfigured: false, broadcasts: [] };
   }
 
+  public formatBroadcastError(
+    res: {
+      error?: string;
+      code?: string;
+      correlationId?: string;
+      upstreamStatus?: number;
+      statusCode?: number;
+    } | null | undefined,
+    fallback: string = 'Failed to start broadcast.'
+  ): string {
+    if (!res) return fallback;
+    const base =
+      (typeof res.error === 'string' && res.error.trim()) ||
+      (res.code ? `Broadcast error (${res.code})` : fallback);
+    const metaParts: string[] = [];
+    if (res.code && !base.includes(res.code)) metaParts.push(res.code);
+    if (res.correlationId) metaParts.push(`Ref: ${res.correlationId}`);
+    return metaParts.length > 0 ? `${base} [${metaParts.join(' · ')}]` : base;
+  }
+
   public async startBroadcast(
     roomId: string,
     options?: { sourceType?: 'camera' | 'local_video'; videoFileName?: string }
@@ -290,12 +327,32 @@ class BroadcastService {
       });
       const data = await res.json().catch(() => null);
       if (data && typeof data === 'object') {
-        return data as StartBroadcastResponse;
+        const structured = data as StartBroadcastResponse;
+        return {
+          statusCode: res.status,
+          ...structured,
+          error:
+            structured.error ||
+            (structured.success === false
+              ? structured.code
+                ? `Broadcast failed (${structured.code}).`
+                : `Failed to initiate broadcast (HTTP ${res.status}).`
+              : undefined),
+        };
       }
+      return {
+        success: false,
+        statusCode: res.status,
+        code: `HTTP_${res.status}`,
+        error: `Broadcast endpoint returned HTTP ${res.status} without a structured JSON response.`,
+      };
     } catch (err: any) {
-      return { success: false, error: err?.message || 'Network request failed' };
+      return {
+        success: false,
+        code: 'CLIENT_NETWORK_ERROR',
+        error: err?.message || 'Network request failed while starting broadcast.',
+      };
     }
-    return { success: false, error: 'Failed to initiate broadcast' };
   }
 
   public async publishTracks(params: {
@@ -315,12 +372,20 @@ class BroadcastService {
       });
       const data = await res.json().catch(() => null);
       if (data && typeof data === 'object') {
-        return data as PublishTracksResponse;
+        return {
+          statusCode: res.status,
+          ...(data as PublishTracksResponse),
+        };
       }
+      return {
+        success: false,
+        statusCode: res.status,
+        code: `HTTP_${res.status}`,
+        error: `Failed to publish media tracks to SFU (HTTP ${res.status}).`,
+      };
     } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to publish media tracks to SFU.' };
+      return { success: false, code: 'CLIENT_NETWORK_ERROR', error: err?.message || 'Failed to publish media tracks to SFU.' };
     }
-    return { success: false, error: 'Failed to publish media tracks to SFU.' };
   }
 
   public async renegotiateSession(params: {
@@ -338,12 +403,20 @@ class BroadcastService {
       });
       const data = await res.json().catch(() => null);
       if (data && typeof data === 'object') {
-        return data as RenegotiateResponse;
+        return {
+          statusCode: res.status,
+          ...(data as RenegotiateResponse),
+        };
       }
+      return {
+        success: false,
+        statusCode: res.status,
+        code: `HTTP_${res.status}`,
+        error: `SFU renegotiation failed (HTTP ${res.status}).`,
+      };
     } catch (err: any) {
-      return { success: false, error: err?.message || 'SFU renegotiation request failed.' };
+      return { success: false, code: 'CLIENT_NETWORK_ERROR', error: err?.message || 'SFU renegotiation request failed.' };
     }
-    return { success: false, error: 'SFU renegotiation failed.' };
   }
 
   public async heartbeatBroadcast(
@@ -404,10 +477,15 @@ class BroadcastService {
           ...(data as SubscribeBroadcastResponse),
         };
       }
+      return {
+        success: false,
+        statusCode: res.status,
+        code: `HTTP_${res.status}`,
+        error: `Subscription endpoint returned HTTP ${res.status}.`,
+      };
     } catch (err: any) {
-      return { success: false, error: err?.message || 'Subscription request failed' };
+      return { success: false, code: 'CLIENT_NETWORK_ERROR', error: err?.message || 'Subscription request failed' };
     }
-    return { success: false, error: 'Subscription failed' };
   }
 
   /**
