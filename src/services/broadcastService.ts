@@ -225,6 +225,9 @@ class BroadcastService {
   private async getHeaders(requiresRegisteredMember: boolean = false): Promise<Record<string, string>> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     const token = await getAuthToken(requiresRegisteredMember ? { isGuest: false } : { allowPublicFallback: true });
+    if (requiresRegisteredMember && !token) {
+      throw new Error('REGISTERED_MEMBER_AUTH_REQUIRED');
+    }
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
     }
@@ -315,7 +318,7 @@ class BroadcastService {
     options?: { sourceType?: 'camera' | 'local_video'; videoFileName?: string }
   ): Promise<StartBroadcastResponse> {
     try {
-      const headers = await this.getHeaders();
+      const headers = await this.getHeaders(true);
       const res = await fetch('/api/broadcast/start', {
         method: 'POST',
         headers,
@@ -347,6 +350,13 @@ class BroadcastService {
         error: `Broadcast endpoint returned HTTP ${res.status} without a structured JSON response.`,
       };
     } catch (err: any) {
+      if (err?.message === 'REGISTERED_MEMBER_AUTH_REQUIRED') {
+        return {
+          success: false,
+          code: 'REGISTERED_MEMBER_AUTH_REQUIRED',
+          error: 'Registered member authentication is required to start a broadcast.',
+        };
+      }
       return {
         success: false,
         code: 'CLIENT_NETWORK_ERROR',
@@ -364,7 +374,7 @@ class BroadcastService {
     waitForIceConnected?: boolean;
   }): Promise<PublishTracksResponse> {
     try {
-      const headers = await this.getHeaders();
+      const headers = await this.getHeaders(true);
       const res = await fetch('/api/broadcast/tracks/new', {
         method: 'POST',
         headers,
@@ -384,6 +394,13 @@ class BroadcastService {
         error: `Failed to publish media tracks to SFU (HTTP ${res.status}).`,
       };
     } catch (err: any) {
+      if (err?.message === 'REGISTERED_MEMBER_AUTH_REQUIRED') {
+        return {
+          success: false,
+          code: 'REGISTERED_MEMBER_AUTH_REQUIRED',
+          error: 'Registered member authentication is required to publish tracks.',
+        };
+      }
       return { success: false, code: 'CLIENT_NETWORK_ERROR', error: err?.message || 'Failed to publish media tracks to SFU.' };
     }
   }
@@ -395,7 +412,8 @@ class BroadcastService {
     subscriberToken?: string;
   }): Promise<RenegotiateResponse> {
     try {
-      const headers = await this.getHeaders();
+      const isPublisher = !params.subscriberToken;
+      const headers = await this.getHeaders(isPublisher);
       const res = await fetch('/api/broadcast/renegotiate', {
         method: 'POST',
         headers,
@@ -415,6 +433,13 @@ class BroadcastService {
         error: `SFU renegotiation failed (HTTP ${res.status}).`,
       };
     } catch (err: any) {
+      if (err?.message === 'REGISTERED_MEMBER_AUTH_REQUIRED') {
+        return {
+          success: false,
+          code: 'REGISTERED_MEMBER_AUTH_REQUIRED',
+          error: 'Registered member authentication is required for publisher session renegotiation.',
+        };
+      }
       return { success: false, code: 'CLIENT_NETWORK_ERROR', error: err?.message || 'SFU renegotiation request failed.' };
     }
   }
@@ -424,7 +449,7 @@ class BroadcastService {
     status?: BroadcastLifecycleStatus
   ): Promise<HeartbeatResponse> {
     try {
-      const headers = await this.getHeaders();
+      const headers = await this.getHeaders(true);
       const res = await fetch('/api/broadcast/heartbeat', {
         method: 'POST',
         headers,
@@ -435,6 +460,13 @@ class BroadcastService {
         return data as HeartbeatResponse;
       }
     } catch (err: any) {
+      if (err?.message === 'REGISTERED_MEMBER_AUTH_REQUIRED') {
+        return {
+          success: false,
+          code: 'REGISTERED_MEMBER_AUTH_REQUIRED',
+          error: 'Registered member authentication is required for broadcast heartbeat.',
+        };
+      }
       return { success: false, error: err?.message || 'Heartbeat failed.' };
     }
     return { success: false, error: 'Heartbeat failed.' };
@@ -445,7 +477,7 @@ class BroadcastService {
     options?: { keepalive?: boolean; reason?: string }
   ): Promise<{ success: boolean; error?: string }> {
     try {
-      const headers = await this.getHeaders();
+      const headers = await this.getHeaders(true);
       const res = await fetch('/api/broadcast/end', {
         method: 'POST',
         headers,
@@ -458,6 +490,9 @@ class BroadcastService {
       }
       return { success: false, error: data?.error || 'Failed to end broadcast' };
     } catch (err: any) {
+      if (err?.message === 'REGISTERED_MEMBER_AUTH_REQUIRED') {
+        return { success: false, error: 'Registered member authentication is required to end broadcast.' };
+      }
       return { success: false, error: err?.message || 'Network error' };
     }
   }
