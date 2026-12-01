@@ -21,6 +21,9 @@ import {
   endBroadcastRecord,
   normalizeBroadcastRoomId,
   sanitizePublishedTracks,
+  deriveViewerIdentity,
+  upsertBroadcastViewerLease,
+  leaveBroadcastViewerLease,
 } from './lib/broadcastRegistry';
 import {
   createDurableCallSession,
@@ -1558,7 +1561,17 @@ async function verifyCallConversationMembership(
 
 function sanitizeIceServers(candidate: any): any[] {
   if (!candidate) return [];
-  const list = Array.isArray(candidate) ? candidate : (Array.isArray(candidate?.iceServers) ? candidate.iceServers : []);
+  let list: any[] = [];
+  if (Array.isArray(candidate)) {
+    list = candidate;
+  } else if (Array.isArray(candidate?.iceServers)) {
+    list = candidate.iceServers;
+  } else if (candidate?.iceServers && typeof candidate.iceServers === 'object') {
+    list = [candidate.iceServers];
+  } else if (typeof candidate === 'object' && candidate.urls) {
+    list = [candidate];
+  }
+
   const valid: any[] = [];
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue;
@@ -1575,9 +1588,21 @@ function sanitizeIceServers(candidate: any): any[] {
       }
     }
     if (validUrls.length === 0) continue;
+
+    const hasTurnUrl = validUrls.some((u) => /^turns?:/i.test(u));
+    const cleanUsername = typeof entry.username === 'string' && entry.username.trim() ? entry.username.trim() : undefined;
+    const cleanCredential = typeof entry.credential === 'string' && entry.credential.trim() ? entry.credential.trim() : undefined;
+
+    if (hasTurnUrl && (!cleanUsername || !cleanCredential)) {
+      const stunOnlyUrls = validUrls.filter((u) => /^stun:/i.test(u));
+      if (stunOnlyUrls.length === 0) continue;
+      valid.push({ urls: stunOnlyUrls.length === 1 ? stunOnlyUrls[0] : stunOnlyUrls });
+      continue;
+    }
+
     const sanitizedEntry: any = { urls: validUrls.length === 1 ? validUrls[0] : validUrls };
-    if (typeof entry.username === 'string' && entry.username.trim()) sanitizedEntry.username = entry.username.trim();
-    if (typeof entry.credential === 'string' && entry.credential.trim()) sanitizedEntry.credential = entry.credential.trim();
+    if (cleanUsername) sanitizedEntry.username = cleanUsername;
+    if (cleanCredential) sanitizedEntry.credential = cleanCredential;
     valid.push(sanitizedEntry);
   }
   return valid;
@@ -5748,16 +5773,17 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
 
       const stunServers = [
-        { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }
+        { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
       ];
 
-      const turnTokenId = env?.TURN_TOKEN_ID;
-      const turnApiToken = env?.TURN_API_TOKEN;
+      const turnTokenId = normalizeCredentialValue(env?.TURN_TOKEN_ID);
+      const turnApiToken = normalizeCredentialValue(env?.TURN_API_TOKEN);
 
       if (turnTokenId && turnApiToken) {
         const abortController = new AbortController();
@@ -5777,33 +5803,48 @@ async function authorizeConversationAccess(
             const turnData: any = await turnRes.json().catch(() => null);
             const sanitizedTurnServers = sanitizeIceServers(turnData);
             if (sanitizedTurnServers.length > 0) {
-              return jsonResponse({ success: true, iceServers: [...stunServers, ...sanitizedTurnServers] });
+              const turnConfigured = sanitizedTurnServers.some((s: any) => {
+                const u = Array.isArray(s.urls) ? s.urls : [s.urls];
+                return u.some((item: string) => /^turns?:/i.test(item)) && Boolean(s.username && s.credential);
+              });
+              return jsonResponse({
+                success: true,
+                turnConfigured,
+                iceServers: [...stunServers, ...sanitizedTurnServers],
+              });
             }
           }
         } catch {
-          // Fall back to STUN on network, timeout, or API failure
+          // Fall back to static TURN or STUN on network, timeout, or API failure
         } finally {
           clearTimeout(timeoutId);
         }
       }
 
-      const turnUrl = env?.TURN_SERVER_URL;
-      const turnUsername = env?.TURN_USERNAME;
-      const turnCredential = env?.TURN_CREDENTIAL;
+      const turnUrl = normalizeCredentialValue(env?.TURN_SERVER_URL);
+      const turnUsername = normalizeCredentialValue(env?.TURN_USERNAME);
+      const turnCredential = normalizeCredentialValue(env?.TURN_CREDENTIAL);
       const servers: any[] = [...stunServers];
+      let staticTurnConfigured = false;
       if (turnUrl && turnUsername && turnCredential) {
-        const rawUrls = typeof turnUrl === 'string' ? turnUrl.split(',').map((s: string) => s.trim()) : [turnUrl];
-        const validUrls = rawUrls.filter((u: string) => /^(stun|turn|turns):/i.test(u));
-        if (validUrls.length > 0) {
-          servers.push({
-            urls: validUrls.length === 1 ? validUrls[0] : validUrls,
+        const rawUrls = turnUrl.split(',').map((s: string) => s.trim()).filter(Boolean);
+        const sanitizedStaticTurn = sanitizeIceServers([
+          {
+            urls: rawUrls,
             username: turnUsername,
             credential: turnCredential,
+          },
+        ]);
+        if (sanitizedStaticTurn.length > 0) {
+          servers.push(...sanitizedStaticTurn);
+          staticTurnConfigured = sanitizedStaticTurn.some((s: any) => {
+            const u = Array.isArray(s.urls) ? s.urls : [s.urls];
+            return u.some((item: string) => /^turns?:/i.test(item)) && Boolean(s.username && s.credential);
           });
         }
       }
 
-      return jsonResponse({ success: true, iceServers: servers });
+      return jsonResponse({ success: true, turnConfigured: staticTurnConfigured, iceServers: servers });
     }
 
     // GET /api/webrtc/signaling/:userId/events
@@ -7482,6 +7523,152 @@ async function authorizeConversationAccess(
         }
       } catch (err: any) {
         return jsonResponse({ success: false, error: err?.message || 'Malformed subscribe request.' }, 400);
+      }
+    }
+
+    // POST /api/broadcast/viewer/heartbeat
+    if (url.pathname === '/api/broadcast/viewer/heartbeat' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      const viewer = deriveViewerIdentity(authResult);
+      if (!viewer) {
+        return jsonResponse({ success: false, error: 'Unauthorized: Unable to resolve viewer identity.' }, 401);
+      }
+
+      try {
+        const body: any = await request.json();
+        const broadcastId = typeof body?.broadcastId === 'string' ? body.broadcastId.trim() : '';
+        if (!broadcastId) {
+          return jsonResponse({ success: false, error: 'Valid broadcastId is required.' }, 400);
+        }
+
+        const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
+        if (!existing.ok || !existing.data) {
+          return jsonResponse(
+            {
+              success: false,
+              code: existing.code,
+              error: existing.error || 'Broadcast session not found.',
+            },
+            existing.status
+          );
+        }
+
+        const broadcast = existing.data;
+        if (isBroadcastRoomAdult(broadcast.roomId) && !isAuthorizedForAdultRoom(authResult)) {
+          return jsonResponse(
+            { success: false, error: 'Forbidden: 18+ age verification required for this room.' },
+            403
+          );
+        }
+
+        if (broadcast.broadcasterId === authResult.verifiedUserId) {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'BROADCASTER_CANNOT_BE_VIEWER',
+              error: 'Broadcasters cannot be counted as viewers of their own broadcast.',
+            },
+            400
+          );
+        }
+
+        if (broadcast.status !== 'live' || !Array.isArray(broadcast.tracks) || broadcast.tracks.length === 0) {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'BROADCAST_NOT_LIVE',
+              error: 'Broadcast is not currently live.',
+            },
+            409
+          );
+        }
+
+        const leaseRes = await upsertBroadcastViewerLease(getBroadcastDbEnv(), {
+          broadcastId: broadcast.id,
+          viewer,
+        });
+        if (!leaseRes.ok || !leaseRes.data) {
+          return jsonResponse(
+            {
+              success: false,
+              code: leaseRes.code,
+              error: leaseRes.error || 'Failed to update viewer lease.',
+            },
+            leaseRes.status
+          );
+        }
+
+        return jsonResponse({
+          success: true,
+          broadcastId: leaseRes.data.broadcastId,
+          viewerCount: leaseRes.data.viewerCount,
+          viewerCountAvailable: leaseRes.data.viewerCountAvailable,
+        });
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err?.message || 'Malformed viewer heartbeat request.' }, 400);
+      }
+    }
+
+    // POST /api/broadcast/viewer/leave
+    if (url.pathname === '/api/broadcast/viewer/leave' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      const viewer = deriveViewerIdentity(authResult);
+      if (!viewer) {
+        return jsonResponse({ success: false, error: 'Unauthorized: Unable to resolve viewer identity.' }, 401);
+      }
+
+      try {
+        const rawText = await request.text().catch(() => '');
+        let body: any = {};
+        if (rawText && rawText.trim()) {
+          body = JSON.parse(rawText);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return jsonResponse({ success: false, error: 'Malformed viewer leave request body.' }, 400);
+          }
+        }
+        const broadcastId = typeof body.broadcastId === 'string' ? body.broadcastId.trim() : undefined;
+        const roomId = typeof body.roomId === 'string' ? body.roomId.trim() : undefined;
+
+        const leaveRes = await leaveBroadcastViewerLease(getBroadcastDbEnv(), {
+          broadcastId,
+          roomId,
+          viewer,
+        });
+        if (!leaveRes.ok || !leaveRes.data) {
+          return jsonResponse(
+            {
+              success: false,
+              code: leaveRes.code,
+              error: leaveRes.error || 'Failed to close viewer lease.',
+            },
+            leaveRes.status
+          );
+        }
+
+        return jsonResponse({
+          success: true,
+          ...leaveRes.data,
+        });
+      } catch (err: any) {
+        return jsonResponse({ success: false, error: err?.message || 'Malformed viewer leave request.' }, 400);
       }
     }
 

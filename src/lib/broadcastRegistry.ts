@@ -7,6 +7,15 @@ import {
 
 export const BROADCAST_LEASE_TTL_MS = 60_000;
 export const BROADCAST_HEARTBEAT_INTERVAL_MS = 15_000;
+export const VIEWER_LEASE_TTL_MS = 45_000;
+export const VIEWER_HEARTBEAT_INTERVAL_MS = 15_000;
+
+export interface ViewerIdentity {
+  viewerKey: string;
+  viewerType: 'member' | 'guest';
+  userId: string | null;
+  guestSessionId: string | null;
+}
 
 export interface BroadcastDbEnv {
   supabaseUrl?: string;
@@ -153,6 +162,35 @@ function validateDbEnv(dbEnv: BroadcastDbEnv): { ok: true; url: string; key: str
 }
 
 /**
+ * Derive a tamper-proof server-side viewer identity exclusively from verified auth output.
+ */
+export function deriveViewerIdentity(params: {
+  verifiedUserId: string;
+  isGuestCaller: boolean;
+  guestSession?: { id: string } | null;
+}): ViewerIdentity | null {
+  const uid = typeof params.verifiedUserId === 'string' ? params.verifiedUserId.trim() : '';
+  if (params.isGuestCaller) {
+    const guestId =
+      (params.guestSession?.id && String(params.guestSession.id).trim()) || uid;
+    if (!guestId) return null;
+    return {
+      viewerKey: `guest:${guestId}`,
+      viewerType: 'guest',
+      userId: null,
+      guestSessionId: guestId,
+    };
+  }
+  if (!uid) return null;
+  return {
+    viewerKey: `member:${uid}`,
+    viewerType: 'member',
+    userId: uid,
+    guestSessionId: null,
+  };
+}
+
+/**
  * Expire any stale leases for a room/broadcaster cleanly without affecting live heartbeating broadcasts.
  */
 export async function reapExpiredBroadcasts(
@@ -173,18 +211,199 @@ export async function reapExpiredBroadcasts(
   }
 
   try {
-    await fetch(`${envCheck.url}/rest/v1/room_broadcasts?${filters.join('&')}`, {
+    const res = await fetch(`${envCheck.url}/rest/v1/room_broadcasts?${filters.join('&')}`, {
       method: 'PATCH',
-      headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
+      headers: getDbHeaders(envCheck.key, { Prefer: 'return=representation' }),
       body: JSON.stringify({
         status: 'ended',
+        viewer_count: 0,
         ended_at: nowIso,
         ended_reason: 'heartbeat_expired',
         updated_at: nowIso,
       }),
     });
+    if (res.ok) {
+      const reapedRows: any[] = await res.json().catch(() => []);
+      if (Array.isArray(reapedRows) && reapedRows.length > 0) {
+        await Promise.all(
+          reapedRows
+            .map((r) => (r?.id ? String(r.id) : ''))
+            .filter(Boolean)
+            .map((id) => closeBroadcastViewersForBroadcast(dbEnv, id, nowMs))
+        );
+      }
+    }
   } catch {
     // Non-fatal cleanup
+  }
+}
+
+export async function reapExpiredBroadcastViewers(
+  dbEnv: BroadcastDbEnv,
+  options?: { broadcastId?: string; roomId?: string },
+  nowMs: number = Date.now()
+): Promise<void> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return;
+
+  const nowIso = new Date(nowMs).toISOString();
+  const filters = [
+    `left_at=is.null`,
+    `expires_at=lte.${encodeURIComponent(nowIso)}`,
+  ];
+  if (options?.broadcastId) {
+    filters.push(`broadcast_id=eq.${encodeURIComponent(options.broadcastId.trim())}`);
+  }
+  if (options?.roomId) {
+    filters.push(`room_id=eq.${encodeURIComponent(normalizeBroadcastRoomId(options.roomId))}`);
+  }
+
+  try {
+    await fetch(`${envCheck.url}/rest/v1/room_broadcast_viewers?${filters.join('&')}`, {
+      method: 'PATCH',
+      headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
+      body: JSON.stringify({
+        left_at: nowIso,
+        updated_at: nowIso,
+      }),
+    });
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export async function closeBroadcastViewersForBroadcast(
+  dbEnv: BroadcastDbEnv,
+  broadcastId: string,
+  nowMs: number = Date.now()
+): Promise<void> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok || !broadcastId) return;
+
+  const nowIso = new Date(nowMs).toISOString();
+  try {
+    await fetch(
+      `${envCheck.url}/rest/v1/room_broadcast_viewers?broadcast_id=eq.${encodeURIComponent(broadcastId)}&left_at=is.null`,
+      {
+        method: 'PATCH',
+        headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
+        body: JSON.stringify({
+          left_at: nowIso,
+          updated_at: nowIso,
+        }),
+      }
+    );
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export async function countActiveBroadcastViewers(
+  dbEnv: BroadcastDbEnv,
+  params: {
+    broadcastIds: string[];
+    roomId?: string;
+    broadcasterIdByBroadcastId?: Map<string, string>;
+  },
+  nowMs: number = Date.now()
+): Promise<{ available: boolean; counts: Map<string, number> }> {
+  const counts = new Map<string, number>();
+  const cleanIds = Array.from(
+    new Set(params.broadcastIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (cleanIds.length === 0) {
+    return { available: true, counts };
+  }
+
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) {
+    return { available: false, counts };
+  }
+
+  const canonicalRoomId = params.roomId ? normalizeBroadcastRoomId(params.roomId) : '';
+  const nowIso = new Date(nowMs).toISOString();
+
+  await reapExpiredBroadcastViewers(
+    dbEnv,
+    {
+      ...(cleanIds.length === 1 ? { broadcastId: cleanIds[0] } : {}),
+      ...(canonicalRoomId ? { roomId: canonicalRoomId } : {}),
+    },
+    nowMs
+  );
+
+  try {
+    const filters = [
+      `broadcast_id=in.(${cleanIds.map((id) => encodeURIComponent(id)).join(',')})`,
+      `left_at=is.null`,
+      `expires_at=gt.${encodeURIComponent(nowIso)}`,
+      `select=broadcast_id,room_id,viewer_key,user_id`,
+    ];
+    if (canonicalRoomId) {
+      filters.push(`room_id=eq.${encodeURIComponent(canonicalRoomId)}`);
+    }
+
+    const res = await fetch(`${envCheck.url}/rest/v1/room_broadcast_viewers?${filters.join('&')}`, {
+      headers: getDbHeaders(envCheck.key),
+    });
+    if (!res.ok) {
+      return { available: false, counts };
+    }
+
+    const rows: any[] = await res.json().catch(() => null as any);
+    if (!Array.isArray(rows)) {
+      return { available: false, counts };
+    }
+
+    const setsByBroadcast = new Map<string, Set<string>>();
+    for (const id of cleanIds) {
+      setsByBroadcast.set(id, new Set<string>());
+    }
+
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const bid = typeof row.broadcast_id === 'string' ? row.broadcast_id : '';
+      const vKey = typeof row.viewer_key === 'string' ? row.viewer_key : '';
+      if (!bid || !vKey || !setsByBroadcast.has(bid)) continue;
+      if (canonicalRoomId && row.room_id && normalizeBroadcastRoomId(String(row.room_id)) !== canonicalRoomId) {
+        continue;
+      }
+      const broadcasterId = params.broadcasterIdByBroadcastId?.get(bid);
+      if (broadcasterId && (row.user_id === broadcasterId || vKey === `member:${broadcasterId}`)) {
+        continue;
+      }
+      setsByBroadcast.get(bid)!.add(vKey);
+    }
+
+    for (const [bid, set] of setsByBroadcast.entries()) {
+      counts.set(bid, set.size);
+    }
+    return { available: true, counts };
+  } catch {
+    return { available: false, counts };
+  }
+}
+
+async function syncBroadcastViewerCountColumn(
+  dbEnv: BroadcastDbEnv,
+  broadcastId: string,
+  viewerCount: number
+): Promise<void> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return;
+  try {
+    await fetch(
+      `${envCheck.url}/rest/v1/room_broadcasts?id=eq.${encodeURIComponent(broadcastId)}`,
+      {
+        method: 'PATCH',
+        headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
+        body: JSON.stringify({
+          viewer_count: Math.max(0, Math.floor(viewerCount)),
+        }),
+      }
+    );
+  } catch {
+    // Non-fatal denormalized cache sync
   }
 }
 
@@ -346,6 +565,33 @@ export async function listActiveRoomBroadcasts(
           (!b.expiresAt || b.expiresAt > nowMs)
       );
 
+    if (broadcasts.length > 0) {
+      const broadcasterIdByBroadcastId = new Map<string, string>();
+      for (const b of broadcasts) {
+        broadcasterIdByBroadcastId.set(b.id, b.broadcasterId);
+      }
+      const viewerCountsRes = await countActiveBroadcastViewers(
+        dbEnv,
+        {
+          broadcastIds: broadcasts.map((b) => b.id),
+          roomId: canonicalRoomId,
+          broadcasterIdByBroadcastId,
+        },
+        nowMs
+      );
+      if (viewerCountsRes.available) {
+        for (const b of broadcasts) {
+          b.viewerCount = viewerCountsRes.counts.get(b.id) ?? 0;
+          b.viewerCountAvailable = true;
+        }
+      } else {
+        for (const b of broadcasts) {
+          b.viewerCount = 0;
+          b.viewerCountAvailable = false;
+        }
+      }
+    }
+
     return { ok: true, status: 200, data: broadcasts };
   } catch {
     return {
@@ -400,12 +646,15 @@ export async function getBroadcastById(
         headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
         body: JSON.stringify({
           status: 'ended',
+          viewer_count: 0,
           ended_at: nowIso,
           ended_reason: 'heartbeat_expired',
           updated_at: nowIso,
         }),
       }).catch(() => {});
+      await closeBroadcastViewersForBroadcast(dbEnv, cleanId, nowMs);
       broadcast.status = 'ended';
+      broadcast.viewerCount = 0;
     }
 
     return { ok: true, status: 200, data: broadcast };
@@ -590,7 +839,27 @@ export async function renewBroadcastHeartbeat(
       return { ok: false, status: 404, code: 'BROADCAST_NOT_FOUND', error: 'Broadcast session not found.' };
     }
 
-    return { ok: true, status: 200, data: rowToRoomBroadcast(rows[0]) };
+    const updatedBroadcast = rowToRoomBroadcast(rows[0]);
+    const viewerCountsRes = await countActiveBroadcastViewers(
+      dbEnv,
+      {
+        broadcastIds: [updatedBroadcast.id],
+        roomId: updatedBroadcast.roomId,
+        broadcasterIdByBroadcastId: new Map([[updatedBroadcast.id, updatedBroadcast.broadcasterId]]),
+      },
+      nowMs
+    );
+    if (viewerCountsRes.available) {
+      const count = viewerCountsRes.counts.get(updatedBroadcast.id) ?? 0;
+      updatedBroadcast.viewerCount = count;
+      updatedBroadcast.viewerCountAvailable = true;
+      await syncBroadcastViewerCountColumn(dbEnv, updatedBroadcast.id, count);
+    } else {
+      updatedBroadcast.viewerCount = 0;
+      updatedBroadcast.viewerCountAvailable = false;
+    }
+
+    return { ok: true, status: 200, data: updatedBroadcast };
   } catch {
     return {
       ok: false,
@@ -644,6 +913,7 @@ export async function endBroadcastRecord(
         headers: getDbHeaders(envCheck.key, { Prefer: 'return=representation' }),
         body: JSON.stringify({
           status: 'ended',
+          viewer_count: 0,
           ended_at: nowIso,
           ended_reason: cleanReason,
           updated_at: nowIso,
@@ -657,11 +927,13 @@ export async function endBroadcastRecord(
       return { ok: false, ...classified };
     }
 
+    await closeBroadcastViewersForBroadcast(dbEnv, params.broadcastId, nowMs);
+
     const rows: any[] = await res.json().catch(() => []);
     return {
       ok: true,
       status: 200,
-      data: rows[0] ? rowToRoomBroadcast(rows[0]) : { ...b, status: 'ended' },
+      data: rows[0] ? rowToRoomBroadcast(rows[0]) : { ...b, status: 'ended', viewerCount: 0 },
     };
   } catch {
     return {
@@ -669,6 +941,257 @@ export async function endBroadcastRecord(
       status: 503,
       code: 'BROADCAST_REGISTRY_NETWORK_ERROR',
       error: 'Failed to end broadcast in durable registry.',
+    };
+  }
+}
+
+export async function upsertBroadcastViewerLease(
+  dbEnv: BroadcastDbEnv,
+  params: {
+    broadcastId: string;
+    viewer: ViewerIdentity;
+  },
+  nowMs: number = Date.now()
+): Promise<
+  BroadcastRegistryResult<{
+    broadcastId: string;
+    viewerCount: number;
+    viewerCountAvailable: boolean;
+  }>
+> {
+  const existing = await getBroadcastById(dbEnv, params.broadcastId, nowMs);
+  if (!existing.ok || !existing.data) return existing as BroadcastRegistryResult<any>;
+
+  const b = existing.data;
+  if (b.status !== 'live' || !Array.isArray(b.tracks) || b.tracks.length === 0) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'BROADCAST_NOT_LIVE',
+      error: 'Broadcast session is not currently live.',
+    };
+  }
+
+  if (
+    (params.viewer.userId && params.viewer.userId === b.broadcasterId) ||
+    params.viewer.viewerKey === `member:${b.broadcasterId}`
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'BROADCASTER_CANNOT_BE_VIEWER',
+      error: 'Broadcasters cannot be counted as viewers of their own broadcast.',
+    };
+  }
+
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresIso = new Date(nowMs + VIEWER_LEASE_TTL_MS).toISOString();
+
+  try {
+    // Ensure a viewer moving into this broadcast/room never stays counted on a previous broadcast/room
+    await fetch(
+      `${envCheck.url}/rest/v1/room_broadcast_viewers?viewer_key=eq.${encodeURIComponent(params.viewer.viewerKey)}&broadcast_id=neq.${encodeURIComponent(b.id)}&left_at=is.null`,
+      {
+        method: 'PATCH',
+        headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
+        body: JSON.stringify({
+          left_at: nowIso,
+          updated_at: nowIso,
+        }),
+      }
+    ).catch(() => {});
+
+    const upsertRes = await fetch(
+      `${envCheck.url}/rest/v1/room_broadcast_viewers?on_conflict=broadcast_id,viewer_key`,
+      {
+        method: 'POST',
+        headers: getDbHeaders(envCheck.key, {
+          Prefer: 'resolution=merge-duplicates,return=representation',
+        }),
+        body: JSON.stringify({
+          broadcast_id: b.id,
+          room_id: b.roomId,
+          viewer_key: params.viewer.viewerKey,
+          viewer_type: params.viewer.viewerType,
+          user_id: params.viewer.userId,
+          guest_session_id: params.viewer.guestSessionId,
+          joined_at: nowIso,
+          last_heartbeat_at: nowIso,
+          expires_at: expiresIso,
+          left_at: null,
+          updated_at: nowIso,
+        }),
+      }
+    );
+
+    if (!upsertRes.ok) {
+      // Fail safe to unavailable count if migration has not yet been provisioned
+      return {
+        ok: true,
+        status: 200,
+        data: {
+          broadcastId: b.id,
+          viewerCount: 0,
+          viewerCountAvailable: false,
+        },
+      };
+    }
+
+    const countsRes = await countActiveBroadcastViewers(
+      dbEnv,
+      {
+        broadcastIds: [b.id],
+        roomId: b.roomId,
+        broadcasterIdByBroadcastId: new Map([[b.id, b.broadcasterId]]),
+      },
+      nowMs
+    );
+
+    if (!countsRes.available) {
+      return {
+        ok: true,
+        status: 200,
+        data: {
+          broadcastId: b.id,
+          viewerCount: 0,
+          viewerCountAvailable: false,
+        },
+      };
+    }
+
+    const count = countsRes.counts.get(b.id) ?? 0;
+    await syncBroadcastViewerCountColumn(dbEnv, b.id, count);
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        broadcastId: b.id,
+        viewerCount: count,
+        viewerCountAvailable: true,
+      },
+    };
+  } catch {
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        broadcastId: b.id,
+        viewerCount: 0,
+        viewerCountAvailable: false,
+      },
+    };
+  }
+}
+
+export async function leaveBroadcastViewerLease(
+  dbEnv: BroadcastDbEnv,
+  params: {
+    broadcastId?: string;
+    roomId?: string;
+    viewer: ViewerIdentity;
+  },
+  nowMs: number = Date.now()
+): Promise<
+  BroadcastRegistryResult<{
+    broadcastId?: string;
+    viewerCount: number;
+    viewerCountAvailable: boolean;
+  }>
+> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+
+  const cleanBroadcastId = typeof params.broadcastId === 'string' ? params.broadcastId.trim() : '';
+  const canonicalRoomId = params.roomId ? normalizeBroadcastRoomId(params.roomId) : '';
+  const nowIso = new Date(nowMs).toISOString();
+
+  const filters = [
+    `viewer_key=eq.${encodeURIComponent(params.viewer.viewerKey)}`,
+    `left_at=is.null`,
+  ];
+  if (cleanBroadcastId) {
+    filters.push(`broadcast_id=eq.${encodeURIComponent(cleanBroadcastId)}`);
+  } else if (canonicalRoomId) {
+    filters.push(`room_id=eq.${encodeURIComponent(canonicalRoomId)}`);
+  }
+
+  try {
+    const patchRes = await fetch(
+      `${envCheck.url}/rest/v1/room_broadcast_viewers?${filters.join('&')}`,
+      {
+        method: 'PATCH',
+        headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
+        body: JSON.stringify({
+          left_at: nowIso,
+          updated_at: nowIso,
+        }),
+      }
+    );
+
+    if (!patchRes.ok) {
+      return {
+        ok: true,
+        status: 200,
+        data: {
+          ...(cleanBroadcastId ? { broadcastId: cleanBroadcastId } : {}),
+          viewerCount: 0,
+          viewerCountAvailable: false,
+        },
+      };
+    }
+
+    if (cleanBroadcastId) {
+      const existing = await getBroadcastById(dbEnv, cleanBroadcastId, nowMs);
+      const broadcasterId = existing.ok && existing.data ? existing.data.broadcasterId : undefined;
+      const roomId = existing.ok && existing.data ? existing.data.roomId : canonicalRoomId || undefined;
+      const countsRes = await countActiveBroadcastViewers(
+        dbEnv,
+        {
+          broadcastIds: [cleanBroadcastId],
+          ...(roomId ? { roomId } : {}),
+          ...(broadcasterId
+            ? { broadcasterIdByBroadcastId: new Map([[cleanBroadcastId, broadcasterId]]) }
+            : {}),
+        },
+        nowMs
+      );
+      if (countsRes.available) {
+        const count = countsRes.counts.get(cleanBroadcastId) ?? 0;
+        await syncBroadcastViewerCountColumn(dbEnv, cleanBroadcastId, count);
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            broadcastId: cleanBroadcastId,
+            viewerCount: count,
+            viewerCountAvailable: true,
+          },
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ...(cleanBroadcastId ? { broadcastId: cleanBroadcastId } : {}),
+        viewerCount: 0,
+        viewerCountAvailable: false,
+      },
+    };
+  } catch {
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ...(cleanBroadcastId ? { broadcastId: cleanBroadcastId } : {}),
+        viewerCount: 0,
+        viewerCountAvailable: false,
+      },
     };
   }
 }

@@ -947,12 +947,41 @@ export const PublicChatPage: React.FC = () => {
           setIsMyBroadcastActive(false);
         }
 
-        // Detect if a broadcast currently being watched by a viewer has ended or expired
+        // Detect if a broadcast currently being watched by a viewer has ended/expired or updated viewerCount
         const currentlyWatching = activeViewerBroadcastRef.current;
-        if (currentlyWatching && currentlyWatching.broadcasterId !== user.id) {
-          const stillLive = list.some((b) => b.id === currentlyWatching.id && b.status === 'live');
-          if (!stillLive) {
-            setViewerBroadcastEnded(true);
+        if (currentlyWatching) {
+          const matched = list.find((b) => b.id === currentlyWatching.id);
+          if (currentlyWatching.broadcasterId !== user.id) {
+            if (!matched || matched.status !== 'live') {
+              setViewerBroadcastEnded(true);
+            } else if (
+              matched.viewerCount !== currentlyWatching.viewerCount ||
+              matched.viewerCountAvailable !== currentlyWatching.viewerCountAvailable
+            ) {
+              setActiveViewerBroadcast((prev) =>
+                prev && prev.id === matched.id
+                  ? {
+                      ...prev,
+                      viewerCount: matched.viewerCount,
+                      viewerCountAvailable: matched.viewerCountAvailable,
+                    }
+                  : prev
+              );
+            }
+          } else if (
+            matched &&
+            (matched.viewerCount !== currentlyWatching.viewerCount ||
+              matched.viewerCountAvailable !== currentlyWatching.viewerCountAvailable)
+          ) {
+            setActiveViewerBroadcast((prev) =>
+              prev && prev.id === matched.id
+                ? {
+                    ...prev,
+                    viewerCount: matched.viewerCount,
+                    viewerCountAvailable: matched.viewerCountAvailable,
+                  }
+                : prev
+            );
           }
         }
       }
@@ -975,6 +1004,13 @@ export const PublicChatPage: React.FC = () => {
         });
         setIsMyBroadcastActive(false);
         setActiveViewerBroadcast(null);
+      } else if (activeViewerBroadcastRef.current && activeViewerBroadcastRef.current.broadcasterId !== user.id) {
+        const watched = activeViewerBroadcastRef.current;
+        setActiveViewerBroadcast(null);
+        setViewerBroadcastEnded(false);
+        broadcastService
+          .leaveViewer(watched.id, { roomId: watched.roomId, keepalive: true })
+          .catch(() => {});
       }
     };
   }, [activeRoom.id, user.id]);
@@ -1081,6 +1117,23 @@ export const PublicChatPage: React.FC = () => {
     } else {
       setBroadcastActionMsg(broadcastService.formatBroadcastError(res, 'Failed to start broadcast.'));
     }
+  };
+
+  const handleViewerCountUpdate = (
+    broadcastId: string,
+    viewerCount: number,
+    viewerCountAvailable: boolean
+  ) => {
+    setRoomBroadcasts((prev) =>
+      prev.map((b) =>
+        b.id === broadcastId ? { ...b, viewerCount, viewerCountAvailable } : b
+      )
+    );
+    setActiveViewerBroadcast((prev) =>
+      prev && prev.id === broadcastId
+        ? { ...prev, viewerCount, viewerCountAvailable }
+        : prev
+    );
   };
 
   const handleBroadcastLive = (liveBroadcast: RoomBroadcast) => {
@@ -1920,6 +1973,13 @@ export const PublicChatPage: React.FC = () => {
         keepalive: true,
         reason: 'broadcaster_left_room',
       });
+    } else if (activeViewerBroadcastRef.current && activeViewerBroadcastRef.current.broadcasterId !== user.id) {
+      const watched = activeViewerBroadcastRef.current;
+      setActiveViewerBroadcast(null);
+      setViewerBroadcastEnded(false);
+      broadcastService
+        .leaveViewer(watched.id, { roomId: watched.roomId, keepalive: true })
+        .catch(() => {});
     }
     if (user.onlineVisibility !== 'stealth_invisible') {
       messagingService.leaveRoom(activeRoom.id, user.id);
@@ -3498,6 +3558,7 @@ export const PublicChatPage: React.FC = () => {
           onEndBroadcast={handleEndMyBroadcast}
           onBroadcastLive={handleBroadcastLive}
           onBroadcastFailed={handleBroadcastFailed}
+          onViewerCountUpdate={handleViewerCountUpdate}
           language={language}
         />
       )}

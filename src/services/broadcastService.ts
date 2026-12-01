@@ -101,41 +101,196 @@ export interface HeartbeatResponse {
   error?: string;
 }
 
+export interface ViewerHeartbeatResponse {
+  success: boolean;
+  statusCode?: number;
+  broadcastId?: string;
+  viewerCount?: number;
+  viewerCountAvailable?: boolean;
+  code?: string;
+  error?: string;
+}
+
 export const BROADCAST_HEARTBEAT_INTERVAL_MS = 15_000;
+export const VIEWER_HEARTBEAT_INTERVAL_MS = 15_000;
 
 const DEFAULT_BROADCAST_ICE_SERVERS: IceServerConfig[] = [
   { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
 ];
 
+export interface SanitizedIceDiagnostics {
+  iceServerCount: number;
+  hasTurnServer: boolean;
+  iceGatheringState: RTCIceGatheringState | string;
+  iceConnectionState: RTCIceConnectionState | string;
+  connectionState: RTCPeerConnectionState | string;
+  signalingState: string;
+  candidateTypes: string[];
+  localHasCandidates: boolean;
+  remoteHasCandidates: boolean;
+  renegotiationAttempted: boolean;
+}
+
+export function sanitizeClientIceServers(rawServers: unknown): IceServerConfig[] {
+  if (!Array.isArray(rawServers)) return [];
+  const valid: IceServerConfig[] = [];
+
+  for (const entry of rawServers) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawUrls = Array.isArray((entry as any).urls)
+      ? (entry as any).urls
+      : typeof (entry as any).urls === 'string'
+      ? [(entry as any).urls]
+      : [];
+
+    const validUrls = rawUrls
+      .filter((u: unknown): u is string => typeof u === 'string')
+      .map((u: string) => u.trim())
+      .filter((u: string) => /^(stun|turn|turns):/i.test(u));
+
+    if (validUrls.length === 0) continue;
+
+    const hasTurnUrl = validUrls.some((u: string) => /^turns?:/i.test(u));
+    const username =
+      typeof (entry as any).username === 'string' && (entry as any).username.trim()
+        ? (entry as any).username.trim()
+        : undefined;
+    const credential =
+      typeof (entry as any).credential === 'string' && (entry as any).credential.trim()
+        ? (entry as any).credential.trim()
+        : undefined;
+
+    if (hasTurnUrl && (!username || !credential)) {
+      const stunOnly = validUrls.filter((u: string) => /^stun:/i.test(u));
+      if (stunOnly.length === 0) continue;
+      valid.push({ urls: stunOnly.length === 1 ? stunOnly[0] : stunOnly });
+      continue;
+    }
+
+    const sanitized: IceServerConfig = {
+      urls: validUrls.length === 1 ? validUrls[0] : validUrls,
+    };
+    if (username) sanitized.username = username;
+    if (credential) sanitized.credential = credential;
+    valid.push(sanitized);
+  }
+
+  return valid;
+}
+
+function extractCandidateTypeFromEvent(ev: any): string | null {
+  const directType = ev?.candidate?.type;
+  if (typeof directType === 'string' && directType.trim()) {
+    return directType.trim().toLowerCase();
+  }
+  const candStr = ev?.candidate?.candidate;
+  if (typeof candStr === 'string') {
+    const match = candStr.match(/\btyp\s+(host|srflx|prflx|relay)\b/i);
+    if (match?.[1]) return match[1].toLowerCase();
+  }
+  return null;
+}
+
+function sdpContainsCandidates(sdp: string | undefined): boolean {
+  if (typeof sdp !== 'string' || !sdp) return false;
+  return /(?:^|\r?\n)a=candidate:/i.test(sdp);
+}
+
 export async function waitForIceGatheringComplete(
   pc: RTCPeerConnection,
-  timeoutMs: number = 1500
+  timeoutMs: number = 4000
 ): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return;
+  if (pc.iceGatheringState === 'complete' || pc.connectionState === 'closed') return;
+
+  const boundedTimeoutMs = Math.max(10, timeoutMs);
 
   await new Promise<void>((resolve) => {
     let settled = false;
+    let settleAfterServerCandidateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      pc.removeEventListener('icegatheringstatechange', onStateChange);
+      pc.removeEventListener('icecandidate', onIceCandidate);
+      pc.removeEventListener('connectionstatechange', onConnectionChange);
+      clearTimeout(hardTimer);
+      if (settleAfterServerCandidateTimer) {
+        clearTimeout(settleAfterServerCandidateTimer);
+        settleAfterServerCandidateTimer = null;
+      }
+    };
+
     const finish = () => {
       if (settled) return;
       settled = true;
-      pc.removeEventListener('icegatheringstatechange', onStateChange);
-      clearTimeout(timer);
+      cleanup();
       resolve();
     };
+
     const onStateChange = () => {
       if (pc.iceGatheringState === 'complete') {
         finish();
       }
     };
-    const timer = setTimeout(finish, timeoutMs);
+
+    const onConnectionChange = () => {
+      if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+        finish();
+      }
+    };
+
+    const onIceCandidate = (ev: any) => {
+      if (!ev || ev.candidate === null) {
+        finish();
+        return;
+      }
+      const candType = extractCandidateTypeFromEvent(ev);
+      if (
+        (candType === 'srflx' || candType === 'relay') &&
+        !settleAfterServerCandidateTimer &&
+        boundedTimeoutMs > 1200
+      ) {
+        settleAfterServerCandidateTimer = setTimeout(finish, Math.min(boundedTimeoutMs, 1200));
+      }
+    };
+
+    const hardTimer = setTimeout(finish, boundedTimeoutMs);
     pc.addEventListener('icegatheringstatechange', onStateChange);
+    pc.addEventListener('icecandidate', onIceCandidate);
+    pc.addEventListener('connectionstatechange', onConnectionChange);
+
+    // Re-check immediately in case state transitioned before listeners attached
+    if (pc.iceGatheringState === 'complete' || pc.connectionState === 'closed') {
+      finish();
+    }
   });
 }
 
 export async function waitForPeerConnectionConnected(
   pc: RTCPeerConnection,
-  timeoutMs: number = 12000
-): Promise<{ connected: boolean; error?: string }> {
+  timeoutMs: number = 12000,
+  diagnostics?: SanitizedIceDiagnostics
+): Promise<{ connected: boolean; error?: string; diagnostics?: SanitizedIceDiagnostics }> {
+  const snapshotDiagnostics = (): SanitizedIceDiagnostics | undefined => {
+    if (!diagnostics) return undefined;
+    return {
+      ...diagnostics,
+      iceGatheringState: pc.iceGatheringState || diagnostics.iceGatheringState,
+      iceConnectionState: pc.iceConnectionState || diagnostics.iceConnectionState,
+      connectionState: pc.connectionState || diagnostics.connectionState,
+      signalingState: (pc as any).signalingState || diagnostics.signalingState,
+    };
+  };
+
+  const buildFailureMessage = (baseMsg: string): string => {
+    const snap = snapshotDiagnostics();
+    if (!snap) return baseMsg;
+    console.warn('[BroadcastService] Publisher ICE negotiation failure', JSON.stringify(snap));
+    if (!snap.localHasCandidates && snap.candidateTypes.length === 0) {
+      return 'WebRTC peer connection failed during ICE negotiation (no local ICE candidates gathered).';
+    }
+    return baseMsg;
+  };
+
   const isConnectedNow = () =>
     pc.connectionState === 'connected' ||
     pc.iceConnectionState === 'connected' ||
@@ -146,17 +301,23 @@ export async function waitForPeerConnectionConnected(
     pc.connectionState === 'closed' ||
     pc.iceConnectionState === 'failed';
 
-  if (isConnectedNow()) return { connected: true };
-  if (isFailedNow()) return { connected: false, error: 'WebRTC peer connection failed during ICE negotiation.' };
+  if (isConnectedNow()) return { connected: true, diagnostics: snapshotDiagnostics() };
+  if (isFailedNow()) {
+    return {
+      connected: false,
+      error: buildFailureMessage('WebRTC peer connection failed during ICE negotiation.'),
+      diagnostics: snapshotDiagnostics(),
+    };
+  }
 
-  return await new Promise<{ connected: boolean; error?: string }>((resolve) => {
+  return await new Promise<{ connected: boolean; error?: string; diagnostics?: SanitizedIceDiagnostics }>((resolve) => {
     let settled = false;
     const cleanup = () => {
       pc.removeEventListener('connectionstatechange', onChange);
       pc.removeEventListener('iceconnectionstatechange', onChange);
       clearTimeout(timer);
     };
-    const finish = (result: { connected: boolean; error?: string }) => {
+    const finish = (result: { connected: boolean; error?: string; diagnostics?: SanitizedIceDiagnostics }) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -164,21 +325,26 @@ export async function waitForPeerConnectionConnected(
     };
     const onChange = () => {
       if (isConnectedNow()) {
-        finish({ connected: true });
+        finish({ connected: true, diagnostics: snapshotDiagnostics() });
       } else if (isFailedNow()) {
-        finish({ connected: false, error: 'WebRTC connection to Cloudflare SFU failed.' });
+        finish({
+          connected: false,
+          error: buildFailureMessage('WebRTC connection to Cloudflare SFU failed.'),
+          diagnostics: snapshotDiagnostics(),
+        });
       }
     };
     const timer = setTimeout(() => {
       if (isConnectedNow()) {
-        finish({ connected: true });
+        finish({ connected: true, diagnostics: snapshotDiagnostics() });
       } else {
         finish({
           connected: false,
-          error: 'Timed out establishing WebRTC media transport to Cloudflare Calls SFU.',
+          error: buildFailureMessage('Timed out establishing WebRTC media transport to Cloudflare Calls SFU.'),
+          diagnostics: snapshotDiagnostics(),
         });
       }
-    }, timeoutMs);
+    }, Math.max(10, timeoutMs));
 
     pc.addEventListener('connectionstatechange', onChange);
     pc.addEventListener('iceconnectionstatechange', onChange);
@@ -241,11 +407,17 @@ class BroadcastService {
       const headers = await this.getHeaders();
       const res = await fetch('/api/webrtc/ice-servers', { headers });
       const data: any = await res.json().catch(() => null);
-      if (data?.success && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-        return [
-          { urls: ['stun:stun.cloudflare.com:3478'] },
-          ...data.iceServers,
-        ];
+      if (res.ok && data?.success && Array.isArray(data.iceServers)) {
+        const sanitized = sanitizeClientIceServers(data.iceServers);
+        if (sanitized.length > 0) {
+          const alreadyHasCfStun = sanitized.some((entry) => {
+            const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+            return urls.some((u) => u.toLowerCase().includes('stun.cloudflare.com'));
+          });
+          return alreadyHasCfStun
+            ? sanitized
+            : [{ urls: ['stun:stun.cloudflare.com:3478'] }, ...sanitized];
+        }
       }
     } catch {
       // Use Cloudflare & Google STUN defaults
@@ -533,6 +705,92 @@ class BroadcastService {
     }
   }
 
+  public async sendViewerHeartbeat(broadcastId: string): Promise<ViewerHeartbeatResponse> {
+    if (!broadcastId) {
+      return { success: false, viewerCountAvailable: false, error: 'broadcastId is required.' };
+    }
+    try {
+      const headers = await this.getHeaders();
+      const res = await fetch('/api/broadcast/viewer/heartbeat', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ broadcastId }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && typeof data === 'object' && data.success) {
+        return {
+          statusCode: res.status,
+          success: true,
+          broadcastId: data.broadcastId || broadcastId,
+          viewerCount:
+            typeof data.viewerCount === 'number' && data.viewerCountAvailable === true
+              ? data.viewerCount
+              : undefined,
+          viewerCountAvailable: Boolean(data.viewerCountAvailable),
+        };
+      }
+      return {
+        success: false,
+        statusCode: res.status,
+        viewerCountAvailable: false,
+        code: data?.code,
+        error: data?.error || 'Viewer heartbeat failed.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        viewerCountAvailable: false,
+        code: 'CLIENT_NETWORK_ERROR',
+        error: err?.message || 'Viewer heartbeat network request failed.',
+      };
+    }
+  }
+
+  public async leaveViewer(
+    broadcastId?: string,
+    options?: { roomId?: string; keepalive?: boolean }
+  ): Promise<ViewerHeartbeatResponse> {
+    try {
+      const headers = await this.getHeaders();
+      const res = await fetch('/api/broadcast/viewer/leave', {
+        method: 'POST',
+        headers,
+        keepalive: Boolean(options?.keepalive),
+        body: JSON.stringify({
+          ...(broadcastId ? { broadcastId } : {}),
+          ...(options?.roomId ? { roomId: options.roomId } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && typeof data === 'object' && data.success) {
+        return {
+          statusCode: res.status,
+          success: true,
+          broadcastId: data.broadcastId,
+          viewerCount:
+            typeof data.viewerCount === 'number' && data.viewerCountAvailable === true
+              ? data.viewerCount
+              : undefined,
+          viewerCountAvailable: Boolean(data.viewerCountAvailable),
+        };
+      }
+      return {
+        success: false,
+        statusCode: res.status,
+        viewerCountAvailable: false,
+        code: data?.code,
+        error: data?.error || 'Viewer leave failed.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        viewerCountAvailable: false,
+        code: 'CLIENT_NETWORK_ERROR',
+        error: err?.message || 'Viewer leave network request failed.',
+      };
+    }
+  }
+
   /**
    * Publish local MediaStream tracks to a Cloudflare Calls SFU publisher session
    * and confirm live registry promotion only after SDP + ICE succeed.
@@ -545,6 +803,7 @@ class BroadcastService {
     success: boolean;
     peerConnection?: RTCPeerConnection;
     broadcast?: RoomBroadcast;
+    diagnostics?: SanitizedIceDiagnostics;
     error?: string;
   }> {
     const { broadcast, stream } = params;
@@ -557,10 +816,59 @@ class BroadcastService {
       return { success: false, error: 'No active audio or video tracks captured from media source.' };
     }
 
-    const iceServers = await this.fetchBroadcastIceServers();
+    const fetchedIceServers = await this.fetchBroadcastIceServers();
+    const iceServers =
+      sanitizeClientIceServers(fetchedIceServers).length > 0
+        ? sanitizeClientIceServers(fetchedIceServers)
+        : DEFAULT_BROADCAST_ICE_SERVERS;
+
+    const hasTurnServer = iceServers.some((s) => {
+      const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+      return urls.some((u) => /^turns?:/i.test(u)) && Boolean(s.username && s.credential);
+    });
+
     const pc = params.createPeerConnection
       ? params.createPeerConnection({ iceServers })
       : new RTCPeerConnection({ iceServers });
+
+    const candidateTypeSet = new Set<string>();
+    const diagnostics: SanitizedIceDiagnostics = {
+      iceServerCount: iceServers.length,
+      hasTurnServer,
+      iceGatheringState: pc.iceGatheringState || 'new',
+      iceConnectionState: pc.iceConnectionState || 'new',
+      connectionState: pc.connectionState || 'new',
+      signalingState: (pc as any).signalingState || 'stable',
+      candidateTypes: [],
+      localHasCandidates: false,
+      remoteHasCandidates: false,
+      renegotiationAttempted: false,
+    };
+
+    const onTrackDiagCandidate = (ev: any) => {
+      const candType = extractCandidateTypeFromEvent(ev);
+      if (candType && !candidateTypeSet.has(candType)) {
+        candidateTypeSet.add(candType);
+        diagnostics.candidateTypes = Array.from(candidateTypeSet);
+      }
+    };
+    const onTrackDiagState = () => {
+      diagnostics.iceGatheringState = pc.iceGatheringState || diagnostics.iceGatheringState;
+      diagnostics.iceConnectionState = pc.iceConnectionState || diagnostics.iceConnectionState;
+      diagnostics.connectionState = pc.connectionState || diagnostics.connectionState;
+      diagnostics.signalingState = (pc as any).signalingState || diagnostics.signalingState;
+    };
+    const detachDiagListeners = () => {
+      pc.removeEventListener('icecandidate', onTrackDiagCandidate);
+      pc.removeEventListener('icegatheringstatechange', onTrackDiagState);
+      pc.removeEventListener('iceconnectionstatechange', onTrackDiagState);
+      pc.removeEventListener('connectionstatechange', onTrackDiagState);
+    };
+
+    pc.addEventListener('icecandidate', onTrackDiagCandidate);
+    pc.addEventListener('icegatheringstatechange', onTrackDiagState);
+    pc.addEventListener('iceconnectionstatechange', onTrackDiagState);
+    pc.addEventListener('connectionstatechange', onTrackDiagState);
 
     try {
       for (const track of liveTracks) {
@@ -573,9 +881,16 @@ class BroadcastService {
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await waitForIceGatheringComplete(pc, 1500);
+      await waitForIceGatheringComplete(pc, 4000);
 
       const localDesc = pc.localDescription || offer;
+      if (!localDesc?.sdp || !localDesc.sdp.trim()) {
+        throw new Error('Failed to generate valid local WebRTC offer SDP.');
+      }
+      diagnostics.localHasCandidates =
+        sdpContainsCandidates(localDesc.sdp) || candidateTypeSet.size > 0;
+      onTrackDiagState();
+
       const { sfuTracks, trackMeta } = buildLocalTrackDescriptors(pc, broadcast.id);
 
       if (sfuTracks.length === 0) {
@@ -597,12 +912,17 @@ class BroadcastService {
 
       if (pubRes.data.sessionDescription) {
         const remoteDesc = pubRes.data.sessionDescription;
+        if (!remoteDesc.sdp || !remoteDesc.sdp.trim()) {
+          throw new Error('SFU returned an empty remote SDP session description.');
+        }
+        diagnostics.remoteHasCandidates = sdpContainsCandidates(remoteDesc.sdp);
         await pc.setRemoteDescription(new RTCSessionDescription(remoteDesc));
 
         if (pubRes.data.requiresImmediateRenegotiation && remoteDesc.type === 'offer') {
+          diagnostics.renegotiationAttempted = true;
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          await waitForIceGatheringComplete(pc, 1500);
+          await waitForIceGatheringComplete(pc, 4000);
           const ansDesc = pc.localDescription || answer;
           const renegRes = await this.renegotiateSession({
             sessionId: broadcast.sessionId,
@@ -612,10 +932,18 @@ class BroadcastService {
           if (!renegRes.success) {
             throw new Error(renegRes.error || 'SFU publisher renegotiation failed.');
           }
+          if (
+            renegRes.data?.sessionDescription?.sdp &&
+            (pc as any).signalingState === 'have-local-offer'
+          ) {
+            await pc.setRemoteDescription(
+              new RTCSessionDescription(renegRes.data.sessionDescription)
+            );
+          }
         }
       }
 
-      const iceStatus = await waitForPeerConnectionConnected(pc, 12000);
+      const iceStatus = await waitForPeerConnectionConnected(pc, 12000, diagnostics);
       if (!iceStatus.connected) {
         throw new Error(iceStatus.error || 'WebRTC connection to Cloudflare SFU could not be established.');
       }
@@ -625,17 +953,22 @@ class BroadcastService {
         throw new Error(liveRes.error || 'Failed to activate live broadcast state in durable registry.');
       }
 
+      detachDiagListeners();
       return {
         success: true,
         peerConnection: pc,
         broadcast: liveRes.broadcast,
+        diagnostics: iceStatus.diagnostics || diagnostics,
       };
     } catch (err: any) {
+      detachDiagListeners();
+      onTrackDiagState();
       try {
         pc.close();
       } catch {}
       return {
         success: false,
+        diagnostics,
         error: err?.message || 'Failed to publish stream to Cloudflare Calls SFU.',
       };
     }
@@ -706,7 +1039,7 @@ class BroadcastService {
       await pc.setRemoteDescription(new RTCSessionDescription(subRes.sfuOffer));
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await waitForIceGatheringComplete(pc, 1500);
+      await waitForIceGatheringComplete(pc, 4000);
 
       const finalAnswer = pc.localDescription || answer;
       if (subRes.requiresImmediateRenegotiation !== false) {

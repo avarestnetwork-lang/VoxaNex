@@ -3,6 +3,7 @@ import { RoomBroadcast, AppLanguage, BroadcastSessionStatus } from '../../types'
 import {
   broadcastService,
   BROADCAST_HEARTBEAT_INTERVAL_MS,
+  VIEWER_HEARTBEAT_INTERVAL_MS,
 } from '../../services/broadcastService';
 import {
   clampFloatingPosition,
@@ -40,6 +41,7 @@ export interface FloatingBroadcastViewerProps {
   onEndBroadcast?: () => void;
   onBroadcastLive?: (updatedBroadcast: RoomBroadcast) => void;
   onBroadcastFailed?: (errorMessage: string, broadcastId?: string) => void;
+  onViewerCountUpdate?: (broadcastId: string, viewerCount: number, viewerCountAvailable: boolean) => void;
   language: AppLanguage;
   isStartingLive?: boolean;
   errorMessage?: string | null;
@@ -62,6 +64,7 @@ export const FloatingBroadcastViewer: React.FC<FloatingBroadcastViewerProps> = (
   onEndBroadcast,
   onBroadcastLive,
   onBroadcastFailed,
+  onViewerCountUpdate,
   language,
   isStartingLive = false,
   errorMessage,
@@ -97,13 +100,28 @@ export const FloatingBroadcastViewer: React.FC<FloatingBroadcastViewerProps> = (
   const localMediaRef = useRef<MediaStream | null>(null);
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const heartbeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const viewerHeartbeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const viewerJoinedRef = useRef<boolean>(false);
   const objectUrlRef = useRef<string | null>(null);
+
+  const [liveViewerCount, setLiveViewerCount] = useState<number>(broadcast.viewerCount ?? 0);
+  const [liveViewerCountAvailable, setLiveViewerCountAvailable] = useState<boolean>(
+    Boolean(broadcast.viewerCountAvailable)
+  );
+
+  // Sync viewer count updates from parent room poll cleanly without touching media pipeline
+  useEffect(() => {
+    setLiveViewerCount(broadcast.viewerCount ?? 0);
+    setLiveViewerCountAvailable(Boolean(broadcast.viewerCountAvailable));
+  }, [broadcast.id, broadcast.viewerCount, broadcast.viewerCountAvailable]);
 
   // Latest callbacks kept in refs so useEffect does not restart active connections
   const onBroadcastLiveRef = useRef(onBroadcastLive);
   onBroadcastLiveRef.current = onBroadcastLive;
   const onBroadcastFailedRef = useRef(onBroadcastFailed);
   onBroadcastFailedRef.current = onBroadcastFailed;
+  const onViewerCountUpdateRef = useRef(onViewerCountUpdate);
+  onViewerCountUpdateRef.current = onViewerCountUpdate;
 
   const isLocalVideo =
     Boolean(localVideoFile) ||
@@ -206,6 +224,16 @@ export const FloatingBroadcastViewer: React.FC<FloatingBroadcastViewerProps> = (
       clearInterval(heartbeatIntervalRef.current);
       heartbeatIntervalRef.current = null;
     }
+    if (viewerHeartbeatIntervalRef.current) {
+      clearInterval(viewerHeartbeatIntervalRef.current);
+      viewerHeartbeatIntervalRef.current = null;
+    }
+    if (viewerJoinedRef.current) {
+      viewerJoinedRef.current = false;
+      broadcastService
+        .leaveViewer(broadcast.id, { roomId: broadcast.roomId, keepalive: true })
+        .catch(() => {});
+    }
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
@@ -231,6 +259,21 @@ export const FloatingBroadcastViewer: React.FC<FloatingBroadcastViewerProps> = (
     }
   };
 
+  // Best-effort viewer lease cleanup if browser tab closes or refreshes while watching
+  useEffect(() => {
+    if (isBroadcaster || isPreview) return;
+    const handleViewerPageHide = () => {
+      if (viewerJoinedRef.current) {
+        viewerJoinedRef.current = false;
+        broadcastService
+          .leaveViewer(broadcast.id, { roomId: broadcast.roomId, keepalive: true })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', handleViewerPageHide);
+    return () => window.removeEventListener('pagehide', handleViewerPageHide);
+  }, [broadcast.id, broadcast.roomId, isBroadcaster, isPreview]);
+
   // Handle upstream broadcast termination detected by room polling
   useEffect(() => {
     if (!isBroadcaster && isEnded) {
@@ -254,7 +297,17 @@ export const FloatingBroadcastViewer: React.FC<FloatingBroadcastViewerProps> = (
         const reportedStatus =
           pcState === 'disconnected' || pcState === 'connecting' ? 'reconnecting' : 'live';
         const hbRes = await broadcastService.heartbeatBroadcast(broadcastId, reportedStatus);
-        if (!isCancelled && !hbRes.success && hbRes.code === 'BROADCAST_ENDED') {
+        if (isCancelled) return;
+        if (hbRes.success && hbRes.broadcast) {
+          const nextAvail = Boolean(hbRes.broadcast.viewerCountAvailable);
+          const nextCount =
+            nextAvail && typeof hbRes.broadcast.viewerCount === 'number'
+              ? hbRes.broadcast.viewerCount
+              : 0;
+          setLiveViewerCount(nextCount);
+          setLiveViewerCountAvailable(nextAvail);
+          onViewerCountUpdateRef.current?.(broadcastId, nextCount, nextAvail);
+        } else if (!hbRes.success && hbRes.code === 'BROADCAST_ENDED') {
           setSessionState('ended');
           setStreamError('Broadcast lease expired or session ended.');
           if (heartbeatIntervalRef.current) {
@@ -580,6 +633,34 @@ export const FloatingBroadcastViewer: React.FC<FloatingBroadcastViewerProps> = (
         peerConnectionRef.current = subRes.peerConnection;
         monitorPeerState(subRes.peerConnection, false);
 
+        const sendViewerLeaseBeat = async () => {
+          if (isCancelled) return;
+          const hb = await broadcastService.sendViewerHeartbeat(broadcast.id);
+          if (isCancelled) return;
+          if (hb.success && hb.viewerCountAvailable && typeof hb.viewerCount === 'number') {
+            setLiveViewerCount(hb.viewerCount);
+            setLiveViewerCountAvailable(true);
+            onViewerCountUpdateRef.current?.(broadcast.id, hb.viewerCount, true);
+          } else if (!hb.success && hb.code === 'BROADCAST_NOT_LIVE') {
+            setSessionState('ended');
+            setStreamError('The broadcaster has ended this live stream.');
+            if (viewerHeartbeatIntervalRef.current) {
+              clearInterval(viewerHeartbeatIntervalRef.current);
+              viewerHeartbeatIntervalRef.current = null;
+            }
+          }
+        };
+
+        viewerJoinedRef.current = true;
+        sendViewerLeaseBeat();
+        if (viewerHeartbeatIntervalRef.current) {
+          clearInterval(viewerHeartbeatIntervalRef.current);
+        }
+        viewerHeartbeatIntervalRef.current = setInterval(
+          sendViewerLeaseBeat,
+          VIEWER_HEARTBEAT_INTERVAL_MS
+        );
+
         if (videoRef.current && subRes.remoteStream && subRes.remoteStream.getTracks().length > 0) {
           videoRef.current.loop = false;
           videoRef.current.src = '';
@@ -704,7 +785,10 @@ export const FloatingBroadcastViewer: React.FC<FloatingBroadcastViewerProps> = (
     ? 'Stream Unavailable'
     : 'Live Broadcast';
 
-  const viewerBadge = formatLiveViewerBadge(broadcast);
+  const viewerBadge = formatLiveViewerBadge({
+    viewerCount: liveViewerCount,
+    viewerCountAvailable: liveViewerCountAvailable,
+  });
   const isConnectingOverlay = sessionState === 'connecting' && !streamError && !errorMessage;
 
   const mainWindowClasses =
