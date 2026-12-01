@@ -22,6 +22,7 @@ import {
   normalizeBroadcastRoomId,
   sanitizePublishedTracks,
   deriveViewerIdentity,
+  isValidViewerInstanceId,
   upsertBroadcastViewerLease,
   leaveBroadcastViewerLease,
 } from './lib/broadcastRegistry';
@@ -7545,10 +7546,24 @@ async function authorizeConversationAccess(
 
       try {
         const body: any = await request.json();
-        const broadcastId = typeof body?.broadcastId === 'string' ? body.broadcastId.trim() : '';
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return jsonResponse({ success: false, error: 'Malformed viewer heartbeat request body.' }, 400);
+        }
+        const broadcastId = typeof body.broadcastId === 'string' ? body.broadcastId.trim() : '';
         if (!broadcastId) {
           return jsonResponse({ success: false, error: 'Valid broadcastId is required.' }, 400);
         }
+        if (!isValidViewerInstanceId(body.viewerInstanceId)) {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'INVALID_VIEWER_INSTANCE_ID',
+              error: 'Valid viewerInstanceId UUID is required.',
+            },
+            400
+          );
+        }
+        const viewerInstanceId = body.viewerInstanceId.trim().toLowerCase();
 
         const existing = await getBroadcastById(getBroadcastDbEnv(), broadcastId);
         if (!existing.ok || !existing.data) {
@@ -7595,6 +7610,7 @@ async function authorizeConversationAccess(
         const leaseRes = await upsertBroadcastViewerLease(getBroadcastDbEnv(), {
           broadcastId: broadcast.id,
           viewer,
+          viewerInstanceId,
         });
         if (!leaseRes.ok || !leaseRes.data) {
           return jsonResponse(
@@ -7644,6 +7660,17 @@ async function authorizeConversationAccess(
             return jsonResponse({ success: false, error: 'Malformed viewer leave request body.' }, 400);
           }
         }
+        if (!isValidViewerInstanceId(body.viewerInstanceId)) {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'INVALID_VIEWER_INSTANCE_ID',
+              error: 'Valid viewerInstanceId UUID is required.',
+            },
+            400
+          );
+        }
+        const viewerInstanceId = body.viewerInstanceId.trim().toLowerCase();
         const broadcastId = typeof body.broadcastId === 'string' ? body.broadcastId.trim() : undefined;
         const roomId = typeof body.roomId === 'string' ? body.roomId.trim() : undefined;
 
@@ -7651,6 +7678,7 @@ async function authorizeConversationAccess(
           broadcastId,
           roomId,
           viewer,
+          viewerInstanceId,
         });
         if (!leaveRes.ok || !leaveRes.data) {
           return jsonResponse(

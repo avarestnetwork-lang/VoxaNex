@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS public.room_broadcast_viewers (
     broadcast_id TEXT NOT NULL REFERENCES public.room_broadcasts(id) ON DELETE CASCADE,
     room_id TEXT NOT NULL,
     viewer_key TEXT NOT NULL,
+    viewer_instance_id UUID NOT NULL,
     viewer_type TEXT NOT NULL CHECK (viewer_type IN ('member', 'guest')),
     user_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE,
     guest_session_id UUID REFERENCES public.guest_sessions(id) ON DELETE CASCADE,
@@ -21,7 +22,7 @@ CREATE TABLE IF NOT EXISTS public.room_broadcast_viewers (
     left_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
 
-    CONSTRAINT uq_room_broadcast_viewer UNIQUE (broadcast_id, viewer_key),
+    CONSTRAINT uq_room_broadcast_viewer_instance UNIQUE (broadcast_id, viewer_key, viewer_instance_id),
     CONSTRAINT chk_room_broadcast_viewer_identity CHECK (
         (viewer_type = 'member' AND user_id IS NOT NULL AND guest_session_id IS NULL) OR
         (viewer_type = 'guest' AND user_id IS NULL AND guest_session_id IS NOT NULL)
@@ -33,7 +34,7 @@ CREATE INDEX IF NOT EXISTS idx_room_broadcast_viewers_active
     WHERE left_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_room_broadcast_viewers_viewer_active
-    ON public.room_broadcast_viewers (viewer_key, broadcast_id)
+    ON public.room_broadcast_viewers (viewer_key, viewer_instance_id, broadcast_id)
     WHERE left_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_room_broadcast_viewers_expires

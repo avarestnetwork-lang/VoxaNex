@@ -114,6 +114,59 @@ export interface ViewerHeartbeatResponse {
 export const BROADCAST_HEARTBEAT_INTERVAL_MS = 15_000;
 export const VIEWER_HEARTBEAT_INTERVAL_MS = 15_000;
 
+const VIEWER_INSTANCE_STORAGE_KEY = 'vx_broadcast_viewer_instance_id';
+const VIEWER_INSTANCE_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let memoryViewerInstanceId: string | null = null;
+
+function generateViewerInstanceUuid(): string {
+  const c = (globalThis as any)?.crypto;
+  if (c && typeof c.randomUUID === 'function') {
+    return String(c.randomUUID()).toLowerCase();
+  }
+  const bytes = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === 'function') {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * Return a tab-scoped viewerInstanceId stored in sessionStorage (never localStorage),
+ * falling back to per-tab in-memory storage if sessionStorage is unavailable.
+ */
+export function getOrCreateViewerInstanceId(): string {
+  try {
+    const ss = (globalThis as any)?.sessionStorage;
+    if (ss && typeof ss.getItem === 'function' && typeof ss.setItem === 'function') {
+      const existing = ss.getItem(VIEWER_INSTANCE_STORAGE_KEY);
+      if (existing && VIEWER_INSTANCE_UUID_RE.test(existing.trim())) {
+        const clean = existing.trim().toLowerCase();
+        memoryViewerInstanceId = clean;
+        return clean;
+      }
+      const created = generateViewerInstanceUuid();
+      ss.setItem(VIEWER_INSTANCE_STORAGE_KEY, created);
+      memoryViewerInstanceId = created;
+      return created;
+    }
+  } catch {
+    // sessionStorage unavailable (e.g., restricted context or test sandbox)
+  }
+
+  if (!memoryViewerInstanceId || !VIEWER_INSTANCE_UUID_RE.test(memoryViewerInstanceId)) {
+    memoryViewerInstanceId = generateViewerInstanceUuid();
+  }
+  return memoryViewerInstanceId;
+}
+
 const DEFAULT_BROADCAST_ICE_SERVERS: IceServerConfig[] = [
   { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
 ];
@@ -705,16 +758,20 @@ class BroadcastService {
     }
   }
 
-  public async sendViewerHeartbeat(broadcastId: string): Promise<ViewerHeartbeatResponse> {
+  public async sendViewerHeartbeat(
+    broadcastId: string,
+    viewerInstanceId?: string
+  ): Promise<ViewerHeartbeatResponse> {
     if (!broadcastId) {
       return { success: false, viewerCountAvailable: false, error: 'broadcastId is required.' };
     }
+    const instanceId = viewerInstanceId || getOrCreateViewerInstanceId();
     try {
       const headers = await this.getHeaders();
       const res = await fetch('/api/broadcast/viewer/heartbeat', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ broadcastId }),
+        body: JSON.stringify({ broadcastId, viewerInstanceId: instanceId }),
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data && typeof data === 'object' && data.success) {
@@ -748,8 +805,9 @@ class BroadcastService {
 
   public async leaveViewer(
     broadcastId?: string,
-    options?: { roomId?: string; keepalive?: boolean }
+    options?: { roomId?: string; keepalive?: boolean; viewerInstanceId?: string }
   ): Promise<ViewerHeartbeatResponse> {
+    const instanceId = options?.viewerInstanceId || getOrCreateViewerInstanceId();
     try {
       const headers = await this.getHeaders();
       const res = await fetch('/api/broadcast/viewer/leave', {
@@ -757,6 +815,7 @@ class BroadcastService {
         headers,
         keepalive: Boolean(options?.keepalive),
         body: JSON.stringify({
+          viewerInstanceId: instanceId,
           ...(broadcastId ? { broadcastId } : {}),
           ...(options?.roomId ? { roomId: options.roomId } : {}),
         }),

@@ -190,6 +190,13 @@ export function deriveViewerIdentity(params: {
   };
 }
 
+const VIEWER_INSTANCE_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidViewerInstanceId(raw: unknown): raw is string {
+  return typeof raw === 'string' && VIEWER_INSTANCE_UUID_REGEX.test(raw.trim());
+}
+
 /**
  * Expire any stale leases for a room/broadcaster cleanly without affecting live heartbeating broadcasts.
  */
@@ -950,6 +957,7 @@ export async function upsertBroadcastViewerLease(
   params: {
     broadcastId: string;
     viewer: ViewerIdentity;
+    viewerInstanceId: string;
   },
   nowMs: number = Date.now()
 ): Promise<
@@ -959,6 +967,16 @@ export async function upsertBroadcastViewerLease(
     viewerCountAvailable: boolean;
   }>
 > {
+  if (!isValidViewerInstanceId(params.viewerInstanceId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_VIEWER_INSTANCE_ID',
+      error: 'Valid viewerInstanceId UUID is required.',
+    };
+  }
+  const cleanInstanceId = params.viewerInstanceId.trim().toLowerCase();
+
   const existing = await getBroadcastById(dbEnv, params.broadcastId, nowMs);
   if (!existing.ok || !existing.data) return existing as BroadcastRegistryResult<any>;
 
@@ -991,9 +1009,10 @@ export async function upsertBroadcastViewerLease(
   const expiresIso = new Date(nowMs + VIEWER_LEASE_TTL_MS).toISOString();
 
   try {
-    // Ensure a viewer moving into this broadcast/room never stays counted on a previous broadcast/room
+    // Ensure THIS tab instance moving into a broadcast never remains active on a previous broadcast/room,
+    // without closing other open tabs belonging to the same authenticated viewer or guest session.
     await fetch(
-      `${envCheck.url}/rest/v1/room_broadcast_viewers?viewer_key=eq.${encodeURIComponent(params.viewer.viewerKey)}&broadcast_id=neq.${encodeURIComponent(b.id)}&left_at=is.null`,
+      `${envCheck.url}/rest/v1/room_broadcast_viewers?viewer_key=eq.${encodeURIComponent(params.viewer.viewerKey)}&viewer_instance_id=eq.${encodeURIComponent(cleanInstanceId)}&broadcast_id=neq.${encodeURIComponent(b.id)}&left_at=is.null`,
       {
         method: 'PATCH',
         headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }),
@@ -1005,7 +1024,7 @@ export async function upsertBroadcastViewerLease(
     ).catch(() => {});
 
     const upsertRes = await fetch(
-      `${envCheck.url}/rest/v1/room_broadcast_viewers?on_conflict=broadcast_id,viewer_key`,
+      `${envCheck.url}/rest/v1/room_broadcast_viewers?on_conflict=broadcast_id,viewer_key,viewer_instance_id`,
       {
         method: 'POST',
         headers: getDbHeaders(envCheck.key, {
@@ -1015,6 +1034,7 @@ export async function upsertBroadcastViewerLease(
           broadcast_id: b.id,
           room_id: b.roomId,
           viewer_key: params.viewer.viewerKey,
+          viewer_instance_id: cleanInstanceId,
           viewer_type: params.viewer.viewerType,
           user_id: params.viewer.userId,
           guest_session_id: params.viewer.guestSessionId,
@@ -1093,6 +1113,7 @@ export async function leaveBroadcastViewerLease(
     broadcastId?: string;
     roomId?: string;
     viewer: ViewerIdentity;
+    viewerInstanceId: string;
   },
   nowMs: number = Date.now()
 ): Promise<
@@ -1102,6 +1123,16 @@ export async function leaveBroadcastViewerLease(
     viewerCountAvailable: boolean;
   }>
 > {
+  if (!isValidViewerInstanceId(params.viewerInstanceId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_VIEWER_INSTANCE_ID',
+      error: 'Valid viewerInstanceId UUID is required.',
+    };
+  }
+  const cleanInstanceId = params.viewerInstanceId.trim().toLowerCase();
+
   const envCheck = validateDbEnv(dbEnv);
   if (!envCheck.ok) return envCheck.res;
 
@@ -1111,6 +1142,7 @@ export async function leaveBroadcastViewerLease(
 
   const filters = [
     `viewer_key=eq.${encodeURIComponent(params.viewer.viewerKey)}`,
+    `viewer_instance_id=eq.${encodeURIComponent(cleanInstanceId)}`,
     `left_at=is.null`,
   ];
   if (cleanBroadcastId) {
