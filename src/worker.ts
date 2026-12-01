@@ -6434,6 +6434,13 @@ async function authorizeConversationAccess(
       };
     };
 
+    const sfuTimeoutMs =
+      typeof (env as any)?.SFU_TIMEOUT_MS === 'number' && (env as any).SFU_TIMEOUT_MS > 0
+        ? (env as any).SFU_TIMEOUT_MS
+        : (typeof (env as any)?.SFU_TIMEOUT_MS === 'string' && parseInt((env as any).SFU_TIMEOUT_MS, 10) > 0
+            ? parseInt((env as any).SFU_TIMEOUT_MS, 10)
+            : 8000);
+
     const createCloudflareSfuSession = async (
       callsCfg: { callsAppId: string; callsAppSecret: string },
       role: 'publisher' | 'subscriber'
@@ -6457,7 +6464,7 @@ async function authorizeConversationAccess(
       const correlationId = `sfu_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
       const abortController = new AbortController();
-      const timeoutId = setTimeout(() => abortController.abort(), 6000);
+      const timeoutId = setTimeout(() => abortController.abort(), sfuTimeoutMs);
 
       let sfuRes: Response;
       let rawText = '';
@@ -6709,10 +6716,17 @@ async function authorizeConversationAccess(
         );
       }
 
+      const sanitizedBroadcasts = (registryRes.data || []).map((b) => ({
+        ...b,
+        videoFileName: undefined,
+        isLooping: undefined,
+        ...(b.broadcasterId !== authResult.verifiedUserId ? { sourceType: undefined } : {}),
+      }));
+
       return jsonResponse({
         success: true,
         sfuConfigured: callsCfg.isConfigured,
-        broadcasts: registryRes.data || [],
+        broadcasts: sanitizedBroadcasts,
       });
     }
 
@@ -6879,8 +6893,9 @@ async function authorizeConversationAccess(
         const hasLocalPublish = true;
 
         const abortController = new AbortController();
-        const timeoutId = setTimeout(() => abortController.abort(), 6000);
+        const timeoutId = setTimeout(() => abortController.abort(), sfuTimeoutMs);
         let sfuRes: Response;
+        let sfuData: any = null;
         try {
           const payload: Record<string, any> = { tracks };
           if (sessionDescription) {
@@ -6898,12 +6913,27 @@ async function authorizeConversationAccess(
               signal: abortController.signal,
             }
           );
+          sfuData = await sfuRes.json().catch(() => null);
+        } catch (sfuErr: any) {
+          const isTimeout =
+            abortController.signal.aborted ||
+            sfuErr?.name === 'AbortError' ||
+            String(sfuErr?.message || '').toLowerCase().includes('abort');
+          return jsonResponse(
+            {
+              success: false,
+              code: isTimeout ? 'SFU_UPSTREAM_TIMEOUT' : 'SFU_UPSTREAM_NETWORK_ERROR',
+              error: isTimeout
+                ? 'SFU track negotiation timed out before responding.'
+                : 'Unable to reach SFU upstream service during track publication.',
+            },
+            isTimeout ? 504 : 502
+          );
         } finally {
           clearTimeout(timeoutId);
         }
 
         const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
-        const sfuData: any = await sfuRes.json().catch(() => null);
         if (!sfuRes.ok) {
           const safeCfErr = extractSafeCloudflareErrorFields(sfuData, secretsToRedact);
           return jsonResponse(
@@ -7123,8 +7153,9 @@ async function authorizeConversationAccess(
         }
 
         const abortController = new AbortController();
-        const timeoutId = setTimeout(() => abortController.abort(), 6000);
+        const timeoutId = setTimeout(() => abortController.abort(), sfuTimeoutMs);
         let sfuRes: Response;
+        let sfuData: any = null;
         try {
           sfuRes = await fetch(
             `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(callsCfg.callsAppId)}/sessions/${encodeURIComponent(cleanSessionId)}/renegotiate`,
@@ -7138,12 +7169,27 @@ async function authorizeConversationAccess(
               signal: abortController.signal,
             }
           );
+          sfuData = await sfuRes.json().catch(() => null);
+        } catch (sfuErr: any) {
+          const isTimeout =
+            abortController.signal.aborted ||
+            sfuErr?.name === 'AbortError' ||
+            String(sfuErr?.message || '').toLowerCase().includes('abort');
+          return jsonResponse(
+            {
+              success: false,
+              code: isTimeout ? 'SFU_UPSTREAM_TIMEOUT' : 'SFU_UPSTREAM_NETWORK_ERROR',
+              error: isTimeout
+                ? 'SFU session renegotiation timed out before responding.'
+                : 'Unable to reach SFU upstream service during renegotiation.',
+            },
+            isTimeout ? 504 : 502
+          );
         } finally {
           clearTimeout(timeoutId);
         }
 
         const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
-        const sfuData: any = await sfuRes.json().catch(() => null);
         if (!sfuRes.ok || sfuData?.errorCode) {
           const safeCfErr = extractSafeCloudflareErrorFields(sfuData, secretsToRedact);
           return jsonResponse(
@@ -7337,7 +7383,7 @@ async function authorizeConversationAccess(
         const secretsToRedact = getSensitiveSecretsForRedaction(callsCfg);
 
         const abortController = new AbortController();
-        const timeoutId = setTimeout(() => abortController.abort(), 7000);
+        const timeoutId = setTimeout(() => abortController.abort(), sfuTimeoutMs);
         try {
           // Step 2: Pull broadcaster's published tracks into subscriber session (location: 'remote')
           const remoteTracksPayload = broadcast.tracks.map((t) => ({
@@ -7415,6 +7461,22 @@ async function authorizeConversationAccess(
             requiresImmediateRenegotiation: Boolean(tracksData?.requiresImmediateRenegotiation),
             sfuTracks: tracksData?.tracks || [],
           });
+        } catch (sfuErr: any) {
+          const isTimeout =
+            abortController.signal.aborted ||
+            sfuErr?.name === 'AbortError' ||
+            String(sfuErr?.message || '').toLowerCase().includes('abort');
+          return jsonResponse(
+            {
+              success: false,
+              code: isTimeout ? 'SFU_UPSTREAM_TIMEOUT' : 'SFU_UPSTREAM_NETWORK_ERROR',
+              correlationId: subSessionRes.correlationId,
+              error: isTimeout
+                ? 'SFU viewer subscription timed out before responding.'
+                : 'Unable to reach SFU upstream service while subscribing.',
+            },
+            isTimeout ? 504 : 502
+          );
         } finally {
           clearTimeout(timeoutId);
         }

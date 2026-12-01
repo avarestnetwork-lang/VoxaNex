@@ -35,6 +35,15 @@ import { AdPlacementBox } from '../components/ads/AdPlacementBox';
 import { broadcastService } from '../services/broadcastService';
 import { FloatingBroadcastViewer } from '../components/chat/FloatingBroadcastViewer';
 import {
+  BROADCAST_ANNOUNCEMENT_REMINDER_MS,
+  isBroadcastConfirmableActive,
+  reconcileBroadcastAnnouncements,
+  RoomBroadcastAnnouncement,
+  AnnouncementTrackerEntry,
+  validateWatchLiveAction,
+} from '../utils/broadcastAnnouncements';
+import { formatLiveViewerBadge } from '../utils/viewerCount';
+import {
   messagingService,
   RealtimePresenceMember,
   LinkPreviewData,
@@ -72,7 +81,6 @@ import {
   Camera,
   Radio,
   Film,
-  Repeat,
 } from 'lucide-react';
 
 interface ExtendedChatMessage extends ChatMessage {
@@ -805,8 +813,9 @@ export const PublicChatPage: React.FC = () => {
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
 
-  // Room Live Broadcast (Cloudflare Calls SFU) State
+  // Room Live Broadcast State
   const [roomBroadcasts, setRoomBroadcasts] = useState<RoomBroadcast[]>([]);
+  const [broadcastAnnouncements, setBroadcastAnnouncements] = useState<RoomBroadcastAnnouncement[]>([]);
   const [sfuConfigured, setSfuConfigured] = useState(false);
   const [activeViewerBroadcast, setActiveViewerBroadcast] = useState<RoomBroadcast | null>(null);
   const [viewerBroadcastEnded, setViewerBroadcastEnded] = useState(false);
@@ -819,17 +828,100 @@ export const PublicChatPage: React.FC = () => {
   const myActiveBroadcastRef = useRef<RoomBroadcast | null>(null);
   const activeViewerBroadcastRef = useRef<RoomBroadcast | null>(null);
   activeViewerBroadcastRef.current = activeViewerBroadcast;
+  const roomBroadcastsRef = useRef<RoomBroadcast[]>([]);
+  roomBroadcastsRef.current = roomBroadcasts;
+  const announcementTrackerRef = useRef<Map<string, AnnouncementTrackerEntry>>(new Map());
 
   const openBroadcastViewer = (targetBroadcast: RoomBroadcast) => {
+    if (targetBroadcast.roomId !== activeRoom.id) {
+      return;
+    }
+    if (
+      targetBroadcast.broadcasterId !== user.id &&
+      !isBroadcastConfirmableActive(targetBroadcast, activeRoom.id)
+    ) {
+      setNotificationMsg('This broadcast is no longer active in this room.');
+      setTimeout(() => setNotificationMsg(null), 2500);
+      return;
+    }
+    if (
+      activeViewerBroadcastRef.current &&
+      activeViewerBroadcastRef.current.id === targetBroadcast.id &&
+      !viewerBroadcastEnded
+    ) {
+      // Already open in active viewer — keep existing media/subscription intact
+      setBroadcastActionMsg(null);
+      return;
+    }
     setViewerBroadcastEnded(false);
     setBroadcastActionMsg(null);
     setActiveViewerBroadcast(targetBroadcast);
   };
 
+  const handleWatchLiveFromAnnouncement = (broadcastId: string) => {
+    const validation = validateWatchLiveAction({
+      broadcastId,
+      activeRoomId: activeRoom.id,
+      broadcasts: roomBroadcastsRef.current,
+      activeViewerBroadcast: activeViewerBroadcastRef.current,
+      isViewerEnded: viewerBroadcastEnded,
+    });
+
+    if (!validation.ok) {
+      setBroadcastAnnouncements((prev) => prev.filter((ann) => ann.broadcastId !== broadcastId));
+      setNotificationMsg(validation.reason);
+      setTimeout(() => setNotificationMsg(null), 2500);
+      return;
+    }
+
+    if (validation.action === 'already_open') {
+      return;
+    }
+
+    openBroadcastViewer(validation.broadcast);
+  };
+
+  // Reconcile transient, room-scoped live announcements without mutating persisted history or scrolling
+  useEffect(() => {
+    setBroadcastAnnouncements((prev) =>
+      reconcileBroadcastAnnouncements({
+        activeRoomId: activeRoom.id,
+        broadcasts: roomBroadcasts,
+        trackerMap: announcementTrackerRef.current,
+        existingAnnouncements: prev,
+        language,
+      })
+    );
+  }, [activeRoom.id, roomBroadcasts, language]);
+
+  // Controlled ~5 minute reminder cadence while broadcasts remain active in this room
+  useEffect(() => {
+    const hasConfirmedLive = roomBroadcasts.some((b) =>
+      isBroadcastConfirmableActive(b, activeRoom.id)
+    );
+    if (!hasConfirmedLive) return;
+
+    const timer = setInterval(() => {
+      setBroadcastAnnouncements((prev) =>
+        reconcileBroadcastAnnouncements({
+          activeRoomId: activeRoom.id,
+          broadcasts: roomBroadcastsRef.current,
+          trackerMap: announcementTrackerRef.current,
+          existingAnnouncements: prev,
+          language,
+        })
+      );
+    }, Math.min(30_000, BROADCAST_ANNOUNCEMENT_REMINDER_MS));
+
+    return () => clearInterval(timer);
+  }, [activeRoom.id, roomBroadcasts, language]);
+
   // Poll / fetch live broadcasts in current room & clean up active broadcast if room changes
   useEffect(() => {
     let cancel = false;
     setViewerBroadcastEnded(false);
+    announcementTrackerRef.current.clear();
+    setBroadcastAnnouncements([]);
 
     async function loadBroadcasts() {
       const res = await broadcastService.fetchRoomBroadcasts(activeRoom.id);
@@ -871,6 +963,8 @@ export const PublicChatPage: React.FC = () => {
     return () => {
       cancel = true;
       clearInterval(interval);
+      announcementTrackerRef.current.clear();
+      setBroadcastAnnouncements([]);
       // End active broadcast if broadcaster switches rooms or navigates away
       const activeOwn = myActiveBroadcastRef.current;
       if (activeOwn && activeOwn.broadcasterId === user.id) {
@@ -941,7 +1035,6 @@ export const PublicChatPage: React.FC = () => {
     setBroadcastActionMsg(null);
     const res = await broadcastService.startBroadcast(activeRoom.id, {
       sourceType: 'local_video',
-      videoFileName: previewVideoFile.name,
     });
     setIsStartingBroadcast(false);
     if (res.success && res.broadcast) {
@@ -953,7 +1046,7 @@ export const PublicChatPage: React.FC = () => {
       setBroadcastActionMsg(
         broadcastService.formatBroadcastError(
           res,
-          'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured in this Worker environment.'
+          'Live video broadcasting is temporarily unavailable.'
         )
       );
     } else {
@@ -982,7 +1075,7 @@ export const PublicChatPage: React.FC = () => {
       setBroadcastActionMsg(
         broadcastService.formatBroadcastError(
           res,
-          'Cloudflare Realtime SFU credentials (CALLS_APP_ID, CALLS_APP_SECRET) are not configured in this Worker environment.'
+          'Live video broadcasting is temporarily unavailable.'
         )
       );
     } else {
@@ -2335,6 +2428,37 @@ export const PublicChatPage: React.FC = () => {
                     {postInlineMessages.map((msg, idx) =>
                       renderChatMessageRow(msg, splitIndex + idx)
                     )}
+                    {broadcastAnnouncements
+                      .filter((ann) => ann.roomId === activeRoom.id)
+                      .map((ann) => (
+                        <div
+                          key={ann.id}
+                          data-testid="room-broadcast-announcement"
+                          className="p-3 my-2 rounded-xl bg-[#111728]/90 border border-emerald-800/50 text-xs text-slate-200 flex items-center justify-between gap-2.5 max-w-xl mx-auto shadow-sm"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <span className="text-lg select-none shrink-0">{ann.broadcasterAvatar || '📡'}</span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 mb-0.5">
+                                <span className="font-semibold text-emerald-300 text-[11px]">
+                                  ChatLustora Live
+                                </span>
+                                <span className="text-[10px] text-slate-500 font-mono">
+                                  {formatDhakaTime(ann.timestamp, language)}
+                                </span>
+                              </div>
+                              <p className="leading-relaxed break-words text-slate-200">{ann.content}</p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleWatchLiveFromAnnouncement(ann.broadcastId)}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0 cursor-pointer transition-colors shadow-sm"
+                          >
+                            Watch Live
+                          </button>
+                        </div>
+                      ))}
                   </>
                 );
               })()}
@@ -2848,15 +2972,15 @@ export const PublicChatPage: React.FC = () => {
             {/* TAB CONTENT 4: ROOM LIVE BROADCAST */}
             {sidebarTab === 'broadcast' && (
               <div className="flex-1 min-h-0 flex flex-col p-3 overflow-hidden">
-                {/* SFU Configuration Notice if Credentials Missing */}
+                {/* Broadcast Availability Notice */}
                 {!sfuConfigured && (
                   <div className="mb-3 p-2.5 rounded-xl bg-amber-950/40 border border-amber-800/60 text-amber-300 text-xs">
                     <div className="flex items-center gap-1.5 font-bold mb-1">
                       <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      <span>SFU Credentials Notice</span>
+                      <span>Live Broadcast Unavailable</span>
                     </div>
                     <p className="text-[11px] text-amber-200/80 leading-relaxed">
-                      Cloudflare Realtime SFU credentials (<code className="bg-black/40 px-1 rounded">CALLS_APP_ID</code>, <code className="bg-black/40 px-1 rounded">CALLS_APP_SECRET</code>) are not configured in this Worker environment.
+                      Live video broadcasting is temporarily unavailable in this room.
                     </p>
                   </div>
                 )}
@@ -2911,7 +3035,7 @@ export const PublicChatPage: React.FC = () => {
                         Start Room Broadcast
                       </div>
                       <div className="grid grid-cols-1 gap-2">
-                        {/* Option 1: Downloaded Video (MP4/WebM with Infinite Auto-Repeat) */}
+                        {/* Option 1: Prerecorded Video (MP4 / WebM) */}
                         <button
                           type="button"
                           onClick={handleSelectLocalVideoClick}
@@ -2921,16 +3045,16 @@ export const PublicChatPage: React.FC = () => {
                               ? 'bg-[#101729]/60 border-slate-800 text-slate-500 cursor-not-allowed'
                               : 'bg-gradient-to-r from-violet-950/60 to-indigo-950/40 border-violet-800/70 hover:border-violet-500 text-slate-200 hover:text-white cursor-pointer shadow-sm hover:shadow-violet-900/20'
                           }`}
-                          title={!sfuConfigured ? 'Cloudflare Calls SFU credentials required' : 'Select a downloaded MP4 or WebM video to broadcast continuously with infinite auto-repeat'}
+                          title={!sfuConfigured ? 'Live broadcasting is temporarily unavailable' : 'Select a prerecorded MP4 or WebM video to broadcast live'}
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div className="w-8 h-8 rounded-lg bg-violet-900/50 border border-violet-700/60 flex items-center justify-center shrink-0">
                               <Film className="w-4 h-4 text-violet-300" />
                             </div>
                             <div className="min-w-0">
-                              <span className="text-xs font-bold block truncate">Downloaded Video</span>
+                              <span className="text-xs font-bold block truncate">Prerecorded Video</span>
                               <span className="text-[10px] text-violet-300/80 block leading-tight">
-                                MP4 / WebM with Infinite Auto-Repeat
+                                Stream an MP4 or WebM video
                               </span>
                             </div>
                           </div>
@@ -2947,7 +3071,7 @@ export const PublicChatPage: React.FC = () => {
                               ? 'bg-[#101729]/60 border-slate-800 text-slate-500 cursor-not-allowed'
                               : 'bg-[#101729] hover:bg-[#141d33] border-slate-800 hover:border-emerald-600/70 text-slate-200 hover:text-white cursor-pointer shadow-sm'
                           }`}
-                          title={!sfuConfigured ? 'Cloudflare Calls SFU credentials required' : 'Broadcast live camera and microphone'}
+                          title={!sfuConfigured ? 'Live broadcasting is temporarily unavailable' : 'Broadcast live camera and microphone'}
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div className="w-8 h-8 rounded-lg bg-slate-800/80 border border-slate-700/60 flex items-center justify-center shrink-0">
@@ -2984,6 +3108,7 @@ export const PublicChatPage: React.FC = () => {
                   ) : (
                     roomBroadcasts.map((bcast) => {
                       const isMe = bcast.broadcasterId === user.id;
+                      const viewerBadge = formatLiveViewerBadge(bcast);
                       return (
                         <div
                           key={bcast.id}
@@ -2995,20 +3120,13 @@ export const PublicChatPage: React.FC = () => {
                               <div className="flex items-center gap-1.5">
                                 <span className="font-bold text-xs text-white truncate">{bcast.broadcasterNickname}</span>
                                 <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-rose-600 text-white shrink-0">
-                                  LIVE
+                                  {viewerBadge.badgeText}
                                 </span>
                               </div>
-                              <div className="mt-0.5">
-                                {bcast.sourceType === 'local_video' ? (
-                                  <span className="text-[10px] text-violet-300 font-mono flex items-center gap-1 truncate">
-                                    <Film className="w-2.5 h-2.5 text-violet-400 shrink-0" />
-                                    <span className="truncate">{bcast.videoFileName || 'Local Video'}</span>
-                                    <span className="text-[9px] text-violet-400/80 shrink-0">(Looping)</span>
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] text-slate-400 font-mono block">
-                                    {formatDhakaTime(new Date(bcast.startedAt).toISOString(), language)}
-                                  </span>
+                              <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400 font-mono">
+                                <span>Live Video</span>
+                                {!viewerBadge.isAvailable && viewerBadge.watchingText && (
+                                  <span>· {viewerBadge.watchingText}</span>
                                 )}
                               </div>
                             </div>
@@ -3027,7 +3145,7 @@ export const PublicChatPage: React.FC = () => {
                                 onClick={() => openBroadcastViewer(bcast)}
                                 className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer transition-colors shadow-sm flex items-center gap-1"
                               >
-                                <span>View</span>
+                                <span>Watch Live</span>
                               </button>
                             )}
                           </div>
@@ -3351,8 +3469,6 @@ export const PublicChatPage: React.FC = () => {
             startedAt: Date.now(),
             viewerCount: 0,
             sourceType: 'local_video',
-            videoFileName: previewVideoFile.name,
-            isLooping: true,
           }}
           isBroadcaster={true}
           localVideoFile={previewVideoFile}

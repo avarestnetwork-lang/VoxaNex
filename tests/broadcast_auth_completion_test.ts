@@ -67,6 +67,18 @@ function createMockJwt(userId: string): string {
   return `${header}.${payload}.sig_${userId}`;
 }
 
+function createExpiredMockJwt(userId: string): string {
+  const header = toBase64Url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = toBase64Url(
+    JSON.stringify({
+      sub: userId,
+      role: 'authenticated',
+      exp: Math.floor(Date.now() / 1000) - 3600,
+    })
+  );
+  return `${header}.${payload}.sig_expired_${userId}`;
+}
+
 // Global mocks setup
 const storageMap = new Map<string, string>();
 const originalLocalStorage = (globalThis as any).localStorage;
@@ -96,6 +108,7 @@ const ATTACKER_ID = '99999999-9999-4999-8999-999999999999';
 const jwtBroadcaster = createMockJwt(BROADCASTER_ID);
 const jwtViewerMember = createMockJwt(VIEWER_MEMBER_ID);
 const jwtAttacker = createMockJwt(ATTACKER_ID);
+const jwtExpired = createExpiredMockJwt(BROADCASTER_ID);
 
 const GUEST_SECRET = 'test_guest_secret_32bytes_hex_1234';
 process.env.GUEST_SESSION_SECRET = GUEST_SECRET;
@@ -643,13 +656,23 @@ async function runTests() {
     // 6d. Bob is rejected by Worker ownership checks when attempting publisher actions
     const bobTamperHb = await broadcastService.heartbeatBroadcast(broadcastId, 'live');
     assert(
-      bobTamperHb.success === false,
+      bobTamperHb.success === false && bobTamperHb.statusCode === 403,
       '6d. Registered non-owner Bob cannot renew heartbeat for Alice broadcast (Worker ownership 403)'
     );
     const bobTamperEnd = await broadcastService.endBroadcast(broadcastId);
     assert(
-      bobTamperEnd.success === false,
+      bobTamperEnd.success === false && bobTamperEnd.statusCode === 403,
       '6e. Registered non-owner Bob cannot end Alice broadcast (Worker ownership 403)'
+    );
+    const bobTamperPublish = await broadcastService.publishTracks({
+      broadcastId,
+      sessionId: publisherSessionId,
+      sessionDescription: { type: 'offer', sdp: 'v=0\r\no=- 445 2 IN IP4 127.0.0.1\r\n' },
+      tracks: [{ location: 'local', mid: '0', trackName: 'tamper_track' }],
+    });
+    assert(
+      bobTamperPublish.success === false && bobTamperPublish.statusCode === 403,
+      '6f. Registered non-owner Bob cannot publish tracks into Alice broadcast (Worker ownership 403)'
     );
 
     // ---------------------------------------------------------------------------
@@ -660,14 +683,24 @@ async function runTests() {
 
     const eveHb = await broadcastService.heartbeatBroadcast(broadcastId, 'live');
     assert(
-      eveHb.success === false,
+      eveHb.success === false && eveHb.statusCode === 403,
       '7a. Registered attacker Eve heartbeat is rejected with HTTP 403 by Worker ownership check'
     );
 
     const eveEnd = await broadcastService.endBroadcast(broadcastId);
     assert(
-      eveEnd.success === false,
+      eveEnd.success === false && eveEnd.statusCode === 403,
       '7b. Registered attacker Eve end request is rejected with HTTP 403 by Worker ownership check'
+    );
+
+    const eveReneg = await broadcastService.renegotiateSession({
+      broadcastId,
+      sessionId: publisherSessionId,
+      sessionDescription: { type: 'answer', sdp: 'v=0\r\no=- 446 2 IN IP4 127.0.0.1\r\n' },
+    });
+    assert(
+      eveReneg.success === false && eveReneg.statusCode === 403,
+      '7c. Registered attacker Eve publisher renegotiation is rejected with HTTP 403'
     );
 
     // ---------------------------------------------------------------------------
@@ -704,6 +737,104 @@ async function runTests() {
       postEndSub.success === false,
       '8d. Subscribing to an ended broadcast returns 404/409 error'
     );
+
+    // ---------------------------------------------------------------------------
+    // SECTION 9: Missing/Malformed/Expired JWT (401) & 18+ Adult Room Gates (403)
+    // ---------------------------------------------------------------------------
+    console.log('\n--- Section 9: Invalid Auth (401) & 18+ Adult Room Enforcement (403) ---');
+    const unauthRoomRes = await worker.fetch(
+      new Request('https://chatlustora.test/api/broadcast/room/room-bangla', { method: 'GET' }),
+      createWorkerEnv(),
+      {} as any
+    );
+    assert(unauthRoomRes.status === 401, '9a. Unauthenticated room broadcast listing returns HTTP 401');
+
+    const malformedJwtRes = await worker.fetch(
+      new Request('https://chatlustora.test/api/broadcast/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer not.a.jwt' },
+        body: JSON.stringify({ roomId: 'room-bangla' }),
+      }),
+      createWorkerEnv(),
+      {} as any
+    );
+    assert(malformedJwtRes.status === 401, '9b. Malformed JWT on /api/broadcast/start returns HTTP 401');
+
+    const expiredJwtRes = await worker.fetch(
+      new Request('https://chatlustora.test/api/broadcast/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtExpired}` },
+        body: JSON.stringify({ roomId: 'room-bangla' }),
+      }),
+      createWorkerEnv(),
+      {} as any
+    );
+    assert(expiredJwtRes.status === 401, '9c. Expired JWT on /api/broadcast/start returns HTTP 401');
+
+    // Registered member Alice starts an 18+ adult room broadcast in room-sex
+    setTestAuthTokenResolver(async () => jwtBroadcaster);
+    const adultStart = await broadcastService.startBroadcast('room-sex', { sourceType: 'camera' });
+    assert(adultStart.success === true && Boolean(adultStart.broadcast?.id), '9d. Registered member starts broadcast in 18+ room-sex');
+    const adultBroadcastId = adultStart.broadcast!.id;
+    await broadcastService.publishTracks({
+      broadcastId: adultBroadcastId,
+      sessionId: adultStart.broadcast!.sessionId!,
+      sessionDescription: { type: 'offer', sdp: 'v=0\r\no=- 777 2 IN IP4 127.0.0.1\r\n' },
+      tracks: [{ location: 'local', mid: '0', trackName: `${adultBroadcastId}_v0` }],
+    });
+    await broadcastService.heartbeatBroadcast(adultBroadcastId, 'live');
+
+    // Unverified guest is blocked from listing or subscribing to 18+ room-sex
+    storageMap.set('vx_guest_token', guest.token);
+    setTestAuthTokenResolver(null);
+    const unverifiedListAdult = await broadcastService.fetchRoomBroadcasts('room-sex');
+    assert(
+      unverifiedListAdult.success === false && unverifiedListAdult.statusCode === 403,
+      '9e. Unverified guest is blocked with HTTP 403 from listing 18+ adult room broadcasts'
+    );
+    const unverifiedSubAdult = await broadcastService.subscribeToBroadcast(adultBroadcastId);
+    assert(
+      unverifiedSubAdult.success === false && unverifiedSubAdult.statusCode === 403,
+      '9f. Unverified guest is blocked with HTTP 403 from subscribing to 18+ adult room broadcasts'
+    );
+
+    // 18+-verified guest IS permitted to list & subscribe in room-sex
+    const adultGuestRes = createGuestSession({
+      nickname: 'AdultGuestViewer',
+      avatar: '🦊',
+      languagePref: 'en',
+      gender: 'prefer_not_to_say',
+      is18Verified: true,
+      ageDeclarationAccepted: true,
+      ipAddress: '127.0.0.11',
+    });
+    const adultGuest = adultGuestRes.session!;
+    GUEST_ROWS.set(adultGuest.tokenHash, {
+      id: adultGuest.id,
+      session_token_hash: adultGuest.tokenHash,
+      nickname: adultGuest.nickname,
+      is_revoked: false,
+      age_verified: true,
+      is_18_verified: true,
+      status: 'active',
+      expires_at: new Date(adultGuest.expiresAt).toISOString(),
+    });
+    storageMap.set('vx_guest_token', adultGuest.token);
+
+    const verifiedListAdult = await broadcastService.fetchRoomBroadcasts('room-sex');
+    assert(
+      verifiedListAdult.success === true && verifiedListAdult.broadcasts.length === 1,
+      '9g. 18+-verified guest can discover active live broadcast in room-sex (HTTP 200)'
+    );
+    const verifiedSubAdult = await broadcastService.subscribeToBroadcast(adultBroadcastId);
+    assert(
+      verifiedSubAdult.success === true && Boolean(verifiedSubAdult.subscriberToken),
+      '9h. 18+-verified guest can subscribe to active live broadcast in room-sex'
+    );
+
+    // Clean up adult broadcast
+    setTestAuthTokenResolver(async () => jwtBroadcaster);
+    await broadcastService.endBroadcast(adultBroadcastId);
   } finally {
     // Restore all global state and mocks
     setTestAuthTokenResolver(null);

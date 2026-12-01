@@ -95,6 +95,7 @@ export function rowToRoomBroadcast(row: any): RoomBroadcast {
     lastHeartbeatAt: Number.isFinite(heartbeatAtMs) ? heartbeatAtMs : undefined,
     expiresAt: Number.isFinite(expiresAtMs) ? expiresAtMs : undefined,
     viewerCount: typeof row.viewer_count === 'number' ? row.viewer_count : 0,
+    viewerCountAvailable: Boolean(row.viewer_count_available),
     sourceType: row.source_type === 'local_video' ? 'local_video' : 'camera',
     videoFileName: typeof row.video_file_name === 'string' ? row.video_file_name : undefined,
     isLooping: Boolean(row.is_looping),

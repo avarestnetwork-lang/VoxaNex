@@ -16,6 +16,7 @@ export interface BroadcastStatusResponse {
 
 export interface RoomBroadcastsResponse {
   success: boolean;
+  statusCode?: number;
   sfuConfigured: boolean;
   broadcasts: RoomBroadcast[];
   code?: string;
@@ -94,6 +95,7 @@ export interface RenegotiateResponse {
 
 export interface HeartbeatResponse {
   success: boolean;
+  statusCode?: number;
   broadcast?: RoomBroadcast;
   code?: string;
   error?: string;
@@ -276,10 +278,14 @@ class BroadcastService {
       const res = await fetch(`/api/broadcast/room/${encodeURIComponent(roomId)}`, { headers });
       const data = await res.json().catch(() => null);
       if (data && typeof data === 'object' && Array.isArray(data.broadcasts)) {
-        return data as RoomBroadcastsResponse;
+        return {
+          statusCode: res.status,
+          ...(data as RoomBroadcastsResponse),
+        };
       }
       if (data && typeof data === 'object') {
         return {
+          statusCode: res.status,
           success: Boolean(data.success),
           sfuConfigured: Boolean(data.sfuConfigured),
           broadcasts: [],
@@ -287,6 +293,7 @@ class BroadcastService {
           error: data.error,
         };
       }
+      return { success: false, statusCode: res.status, sfuConfigured: false, broadcasts: [] };
     } catch (err) {
       console.warn('[BroadcastService] Failed to fetch room broadcasts:', err);
     }
@@ -457,8 +464,12 @@ class BroadcastService {
       });
       const data = await res.json().catch(() => null);
       if (data && typeof data === 'object') {
-        return data as HeartbeatResponse;
+        return {
+          statusCode: res.status,
+          ...(data as HeartbeatResponse),
+        };
       }
+      return { success: false, statusCode: res.status, error: 'Heartbeat failed.' };
     } catch (err: any) {
       if (err?.message === 'REGISTERED_MEMBER_AUTH_REQUIRED') {
         return {
@@ -469,13 +480,12 @@ class BroadcastService {
       }
       return { success: false, error: err?.message || 'Heartbeat failed.' };
     }
-    return { success: false, error: 'Heartbeat failed.' };
   }
 
   public async endBroadcast(
     broadcastId: string,
     options?: { keepalive?: boolean; reason?: string }
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; statusCode?: number; error?: string }> {
     try {
       const headers = await this.getHeaders(true);
       const res = await fetch('/api/broadcast/end', {
@@ -486,9 +496,9 @@ class BroadcastService {
       });
       const data = await res.json().catch(() => null);
       if (data && typeof data === 'object' && data.success) {
-        return { success: true };
+        return { success: true, statusCode: res.status };
       }
-      return { success: false, error: data?.error || 'Failed to end broadcast' };
+      return { success: false, statusCode: res.status, error: data?.error || 'Failed to end broadcast' };
     } catch (err: any) {
       if (err?.message === 'REGISTERED_MEMBER_AUTH_REQUIRED') {
         return { success: false, error: 'Registered member authentication is required to end broadcast.' };

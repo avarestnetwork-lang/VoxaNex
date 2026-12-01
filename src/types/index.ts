@@ -513,6 +513,7 @@ export interface RoomBroadcast {
   lastHeartbeatAt?: number;
   expiresAt?: number;
   viewerCount?: number;
+  viewerCountAvailable?: boolean;
   sourceType?: 'camera' | 'local_video';
   videoFileName?: string;
   isLooping?: boolean;
