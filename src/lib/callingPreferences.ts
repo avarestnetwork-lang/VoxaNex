@@ -35,8 +35,8 @@ export function getEffectiveCallingPreferences(
     return getDefaultCallPreferences();
   }
   return {
-    audioCallEnabled: user.audioCallEnabled !== false,
-    videoCallEnabled: user.isGuest ? false : user.videoCallEnabled !== false,
+    audioCallEnabled: user.audioCallEnabled === true,
+    videoCallEnabled: user.isGuest ? false : user.videoCallEnabled === true,
   };
 }
 

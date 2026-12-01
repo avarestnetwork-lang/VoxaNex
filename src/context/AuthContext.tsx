@@ -92,11 +92,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const saved = localStorage.getItem('voxanex_user_profile');
       if (saved) {
         const parsed = JSON.parse(saved);
-        const isGuest = parsed?.isGuest !== false;
+        const hasGuestToken = Boolean(guestSessionService.getStoredToken());
+        const hasEmail = Boolean(parsed?.email);
+        const isGuest = parsed?.isGuest === true || (parsed?.isGuest === undefined && hasGuestToken && !hasEmail);
         return {
           ...parsed,
-          audioCallEnabled: parsed?.audioCallEnabled !== false,
-          videoCallEnabled: isGuest ? false : parsed?.videoCallEnabled !== false,
+          isGuest,
+          audioCallEnabled: parsed?.audioCallEnabled === true,
+          videoCallEnabled: isGuest ? false : parsed?.videoCallEnabled === true,
         };
       }
     } catch {

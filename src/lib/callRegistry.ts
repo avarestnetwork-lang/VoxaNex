@@ -244,13 +244,14 @@ export async function fetchParticipantCallCapabilities(
       if (!profileRes.ok) {
         const errText = await profileRes.text().catch(() => '');
         if (isMissingCallPrefColumnError(profileRes.status, errText)) {
-          profileRes = await fetch(
-            `${db.url}/rest/v1/profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,nickname,avatar_url`,
-            { headers: getDbHeaders(db.key) }
-          );
-        } else {
-          return { ok: false, ...classifyCallDbError(profileRes.status, errText) };
+          return {
+            ok: false,
+            status: 503,
+            code: 'CALL_PREFERENCES_SCHEMA_MISSING',
+            error: 'Calling preference columns (audio_call_enabled, video_call_enabled) are missing from public.profiles schema.',
+          };
         }
+        return { ok: false, ...classifyCallDbError(profileRes.status, errText) };
       }
 
       if (!profileRes.ok) {
@@ -271,8 +272,8 @@ export async function fetchParticipantCallCapabilities(
             activeGuestSession: false,
             nickname: r.nickname || 'User',
             avatar: r.avatar_url || '👤',
-            audioCallEnabled: r.audio_call_enabled !== false,
-            videoCallEnabled: r.video_call_enabled !== false,
+            audioCallEnabled: r.audio_call_enabled === true,
+            videoCallEnabled: r.video_call_enabled === true,
           },
         };
       }

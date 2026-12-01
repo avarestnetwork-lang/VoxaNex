@@ -124,10 +124,10 @@ const MOCK_CALLS_APP_SECRET = 'phase1_calls_app_secret_top_secret_99';
 
 // Shared durable PostgreSQL simulation across independent Worker isolates
 const PROFILE_ROWS = new Map<string, any>([
-  [USER_A, { id: USER_A, nickname: 'AliceMember', avatar_url: '🦊', gender: 'female' }],
-  [USER_B, { id: USER_B, nickname: 'BobMember', avatar_url: '🦁', gender: 'male' }],
-  [USER_C, { id: USER_C, nickname: 'CharlieMember', avatar_url: '🐼', gender: 'male' }],
-  [USER_D, { id: USER_D, nickname: 'DanaMember', avatar_url: '🦋', gender: 'female' }],
+  [USER_A, { id: USER_A, nickname: 'AliceMember', avatar_url: '🦊', gender: 'female', audio_call_enabled: true, video_call_enabled: true }],
+  [USER_B, { id: USER_B, nickname: 'BobMember', avatar_url: '🦁', gender: 'male', audio_call_enabled: true, video_call_enabled: true }],
+  [USER_C, { id: USER_C, nickname: 'CharlieMember', avatar_url: '🐼', gender: 'male', audio_call_enabled: true, video_call_enabled: true }],
+  [USER_D, { id: USER_D, nickname: 'DanaMember', avatar_url: '🦋', gender: 'female', audio_call_enabled: true, video_call_enabled: true }],
 ]);
 
 const GUEST_ROWS = new Map<string, any>();
