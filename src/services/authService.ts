@@ -258,6 +258,8 @@ export const authService = {
         languagePreference: languagePref,
         safeFilterEnabled: true,
         notificationSounds: true,
+        audioCallEnabled: true,
+        videoCallEnabled: true,
         createdAt: new Date().toISOString(),
       };
       // Simulation mode must never claim database profile confirmation
@@ -331,6 +333,8 @@ export const authService = {
         languagePreference: 'en',
         safeFilterEnabled: true,
         notificationSounds: true,
+        audioCallEnabled: true,
+        videoCallEnabled: true,
         createdAt: new Date().toISOString(),
       };
       return { success: true, user: simulatedUser };
@@ -661,6 +665,8 @@ export const authService = {
                languagePreference: 'en',
                safeFilterEnabled: true,
                notificationSounds: true,
+               audioCallEnabled: true,
+               videoCallEnabled: true,
                createdAt: user.created_at,
              };
           }
@@ -689,6 +695,8 @@ export const authService = {
         languagePreference: 'en',
         safeFilterEnabled: Boolean(data.safe_filter_enabled),
         notificationSounds: Boolean(data.notification_sounds),
+        audioCallEnabled: data.audio_call_enabled !== false,
+        videoCallEnabled: data.video_call_enabled !== false,
         role: data.role || 'user',
         createdAt: data.created_at,
       };
@@ -741,6 +749,8 @@ export const authService = {
       if (updates.avatar !== undefined) supportedUpdates.avatar = updates.avatar;
       if (updates.safeFilterEnabled !== undefined) supportedUpdates.safeFilterEnabled = updates.safeFilterEnabled;
       if (updates.notificationSounds !== undefined) supportedUpdates.notificationSounds = updates.notificationSounds;
+      if (typeof updates.audioCallEnabled === 'boolean') supportedUpdates.audioCallEnabled = updates.audioCallEnabled;
+      if (typeof updates.videoCallEnabled === 'boolean') supportedUpdates.videoCallEnabled = updates.videoCallEnabled;
 
       // Route via authoritative Worker audit layer
       const res = await fetch('/api/auth/profile/update', {

@@ -2201,6 +2201,7 @@ export const PublicChatPage: React.FC = () => {
                 nickname: activeMaximizedWindow.partnerNickname,
                 avatar: activeMaximizedWindow.partnerAvatar,
                 gender: activeMaximizedWindow.partnerGender,
+                isGuest: activeMaximizedWindow.partnerIsGuest,
               }}
               currentUser={{
                 id: user.id,

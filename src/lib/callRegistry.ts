@@ -25,6 +25,18 @@ export interface CallRegistryResult<T = unknown> {
 interface ProfileSummary {
   nickname: string;
   avatar: string;
+  isGuest?: boolean;
+}
+
+export interface ParticipantCallCapabilities {
+  id: string;
+  exists: boolean;
+  isGuest: boolean;
+  activeGuestSession: boolean;
+  nickname: string;
+  avatar: string;
+  audioCallEnabled: boolean;
+  videoCallEnabled: boolean;
 }
 
 function validateDbEnv(
@@ -116,11 +128,13 @@ export function rowToCallSessionData(
       id: initiatorId,
       nickname: initProfile.nickname,
       avatar: initProfile.avatar,
+      ...(initProfile.isGuest !== undefined ? { isGuest: initProfile.isGuest } : {}),
     },
     callee: {
       id: calleeId,
       nickname: calleeProfile.nickname,
       avatar: calleeProfile.avatar,
+      ...(calleeProfile.isGuest !== undefined ? { isGuest: calleeProfile.isGuest } : {}),
     },
     mediaKind,
     status: mapRowStatus(row),
@@ -129,6 +143,19 @@ export function rowToCallSessionData(
     ...(typeof row.duration_seconds === 'number' ? { durationSeconds: row.duration_seconds } : {}),
     ...(typeof row.ended_reason === 'string' && row.ended_reason ? { endedReason: row.ended_reason } : {}),
   };
+}
+
+function isMissingCallPrefColumnError(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 404) return false;
+  const lower = (bodyText || '').toLowerCase();
+  return (
+    (lower.includes('audio_call_enabled') || lower.includes('video_call_enabled')) &&
+    (lower.includes('does not exist') ||
+      lower.includes('42703') ||
+      lower.includes('pgrst204') ||
+      lower.includes('schema cache') ||
+      lower.includes('could not find'))
+  );
 }
 
 async function fetchProfilesMap(
@@ -152,7 +179,30 @@ async function fetchProfilesMap(
             map.set(r.id, {
               nickname: r.nickname || 'User',
               avatar: r.avatar_url || '👤',
+              isGuest: false,
             });
+          }
+        }
+      }
+    }
+
+    const missingIds = cleanIds.filter((id) => !map.has(id));
+    if (missingIds.length > 0) {
+      const guestRes = await fetch(
+        `${db.url}/rest/v1/guest_sessions?id=in.(${missingIds.join(',')})&select=id,nickname,avatar`,
+        { headers: getDbHeaders(db.key) }
+      );
+      if (guestRes.ok) {
+        const guestRows: any = await guestRes.json().catch(() => []);
+        if (Array.isArray(guestRows)) {
+          for (const g of guestRows) {
+            if (g && typeof g.id === 'string' && !map.has(g.id)) {
+              map.set(g.id, {
+                nickname: g.nickname || 'Guest',
+                avatar: g.avatar || '⚡',
+                isGuest: true,
+              });
+            }
           }
         }
       }
@@ -161,6 +211,251 @@ async function fetchProfilesMap(
     // Non-fatal; fallback summaries used
   }
   return map;
+}
+
+export async function fetchParticipantCallCapabilities(
+  dbEnv: CallDbEnv,
+  userId: string,
+  options: { hintIsGuest?: boolean; nowMs?: number } = {}
+): Promise<CallRegistryResult<ParticipantCallCapabilities>> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return envCheck.res;
+  const db = { url: envCheck.url, key: envCheck.key };
+
+  const cleanId = (userId || '').trim();
+  if (!cleanId || !UUID_REGEX.test(cleanId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_PARTICIPANT_ID',
+      error: 'Invalid participant identifier.',
+    };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+
+  try {
+    if (options.hintIsGuest !== true) {
+      let profileRes = await fetch(
+        `${db.url}/rest/v1/profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,nickname,avatar_url,audio_call_enabled,video_call_enabled`,
+        { headers: getDbHeaders(db.key) }
+      );
+
+      if (!profileRes.ok) {
+        const errText = await profileRes.text().catch(() => '');
+        if (isMissingCallPrefColumnError(profileRes.status, errText)) {
+          profileRes = await fetch(
+            `${db.url}/rest/v1/profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,nickname,avatar_url`,
+            { headers: getDbHeaders(db.key) }
+          );
+        } else {
+          return { ok: false, ...classifyCallDbError(profileRes.status, errText) };
+        }
+      }
+
+      if (!profileRes.ok) {
+        const errText = await profileRes.text().catch(() => '');
+        return { ok: false, ...classifyCallDbError(profileRes.status, errText) };
+      }
+
+      const rows: any = await profileRes.json().catch(() => []);
+      if (Array.isArray(rows) && rows.length > 0 && rows[0]) {
+        const r = rows[0];
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            id: String(r.id || cleanId),
+            exists: true,
+            isGuest: false,
+            activeGuestSession: false,
+            nickname: r.nickname || 'User',
+            avatar: r.avatar_url || '👤',
+            audioCallEnabled: r.audio_call_enabled !== false,
+            videoCallEnabled: r.video_call_enabled !== false,
+          },
+        };
+      }
+    }
+
+    const guestRes = await fetch(
+      `${db.url}/rest/v1/guest_sessions?id=eq.${encodeURIComponent(cleanId)}&select=id,nickname,avatar,is_revoked,expires_at`,
+      { headers: getDbHeaders(db.key) }
+    );
+    if (!guestRes.ok) {
+      const errText = await guestRes.text().catch(() => '');
+      return { ok: false, ...classifyCallDbError(guestRes.status, errText) };
+    }
+
+    const guestRows: any = await guestRes.json().catch(() => []);
+    if (Array.isArray(guestRows) && guestRows.length > 0 && guestRows[0]) {
+      const g = guestRows[0];
+      const expiresMs = g.expires_at ? new Date(g.expires_at).getTime() : NaN;
+      const isActive = g.is_revoked === false && Number.isFinite(expiresMs) && nowMs < expiresMs;
+      return {
+        ok: true,
+        status: 200,
+        data: {
+          id: String(g.id || cleanId),
+          exists: true,
+          isGuest: true,
+          activeGuestSession: isActive,
+          nickname: g.nickname || 'Guest',
+          avatar: g.avatar || '⚡',
+          audioCallEnabled: isActive,
+          videoCallEnabled: false,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        id: cleanId,
+        exists: false,
+        isGuest: Boolean(options.hintIsGuest),
+        activeGuestSession: false,
+        nickname: 'User',
+        avatar: '👤',
+        audioCallEnabled: false,
+        videoCallEnabled: false,
+      },
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CALL_REGISTRY_NETWORK_ERROR',
+      error: 'Failed to inspect participant calling capabilities.',
+    };
+  }
+}
+
+export async function validateCallParticipantsAuthorization(
+  dbEnv: CallDbEnv,
+  params: {
+    actingUserId: string;
+    initiatorId: string;
+    calleeId: string;
+    mediaKind: CallMediaKind;
+    initiatorIsGuestHint?: boolean;
+    calleeIsGuestHint?: boolean;
+    action: 'initiate' | 'accept' | 'signal';
+  },
+  nowMs: number = Date.now()
+): Promise<
+  CallRegistryResult<{
+    initiator: ParticipantCallCapabilities;
+    callee: ParticipantCallCapabilities;
+  }>
+> {
+  const [initRes, calleeRes] = await Promise.all([
+    fetchParticipantCallCapabilities(dbEnv, params.initiatorId, {
+      hintIsGuest: params.initiatorIsGuestHint,
+      nowMs,
+    }),
+    fetchParticipantCallCapabilities(dbEnv, params.calleeId, {
+      hintIsGuest: params.calleeIsGuestHint,
+      nowMs,
+    }),
+  ]);
+
+  if (!initRes.ok || !initRes.data) {
+    return {
+      ok: false,
+      status: initRes.status,
+      code: initRes.code,
+      error: initRes.error,
+    };
+  }
+  if (!calleeRes.ok || !calleeRes.data) {
+    return {
+      ok: false,
+      status: calleeRes.status,
+      code: calleeRes.code,
+      error: calleeRes.error,
+    };
+  }
+
+  const initiator = initRes.data;
+  const callee = calleeRes.data;
+
+  if (!initiator.exists || (initiator.isGuest && !initiator.activeGuestSession)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CALL_PARTICIPANT_UNAVAILABLE',
+      error: 'Caller session is inactive, expired, or revoked.',
+    };
+  }
+
+  if (!callee.exists || (callee.isGuest && !callee.activeGuestSession)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CALL_PARTICIPANT_UNAVAILABLE',
+      error: 'Recipient session is unavailable, expired, or revoked.',
+    };
+  }
+
+  const actingIsGuest =
+    params.actingUserId === initiator.id ? initiator.isGuest : callee.isGuest;
+
+  if (params.mediaKind !== 'audio' && (initiator.isGuest || callee.isGuest)) {
+    return {
+      ok: false,
+      status: 403,
+      code: actingIsGuest ? 'GUEST_VIDEO_CALL_FORBIDDEN' : 'GUEST_PARTNER_VIDEO_FORBIDDEN',
+      error: actingIsGuest
+        ? 'Forbidden: Guest users can only participate in audio calls. Register for video calling.'
+        : 'Forbidden: Video calls are not supported with guest participants. Use audio calling instead.',
+    };
+  }
+
+  if (!initiator.isGuest) {
+    if (params.mediaKind === 'audio' && !initiator.audioCallEnabled) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'CALLER_AUDIO_CALL_DISABLED',
+        error: 'Audio calling is disabled in your Calling Preferences.',
+      };
+    }
+    if (params.mediaKind === 'video' && !initiator.videoCallEnabled) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'CALLER_VIDEO_CALL_DISABLED',
+        error: 'Video calling is disabled in your Calling Preferences.',
+      };
+    }
+  }
+
+  if (!callee.isGuest) {
+    if (params.mediaKind === 'audio' && !callee.audioCallEnabled) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'CALLEE_AUDIO_CALL_DISABLED',
+        error: 'This member has disabled incoming audio calls.',
+      };
+    }
+    if (params.mediaKind === 'video' && !callee.videoCallEnabled) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'CALLEE_VIDEO_CALL_DISABLED',
+        error: 'This member has disabled incoming video calls.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    data: { initiator, callee },
+  };
 }
 
 /**
@@ -307,6 +602,8 @@ export async function createDurableCallSession(
     calleeAvatar: string;
     mediaKind: CallMediaKind;
     conversationId: string;
+    initiatorIsGuest?: boolean;
+    calleeIsGuest?: boolean;
   },
   nowMs: number = Date.now()
 ): Promise<CallRegistryResult<CallSessionData>> {
@@ -315,6 +612,32 @@ export async function createDurableCallSession(
   const db = { url: envCheck.url, key: envCheck.key };
 
   const timedOutCalls = await reapStaleCalls(dbEnv, [params.initiatorId, params.calleeId], nowMs);
+
+  const authzCheck = await validateCallParticipantsAuthorization(
+    dbEnv,
+    {
+      actingUserId: params.initiatorId,
+      initiatorId: params.initiatorId,
+      calleeId: params.calleeId,
+      mediaKind: params.mediaKind,
+      initiatorIsGuestHint: params.initiatorIsGuest,
+      calleeIsGuestHint: params.calleeIsGuest,
+      action: 'initiate',
+    },
+    nowMs
+  );
+  if (!authzCheck.ok || !authzCheck.data) {
+    return {
+      ok: false,
+      status: authzCheck.status,
+      code: authzCheck.code,
+      error: authzCheck.error,
+      timedOutCalls,
+    };
+  }
+
+  const resolvedInitiator = authzCheck.data.initiator;
+  const resolvedCallee = authzCheck.data.callee;
 
   const policyCheck = await checkBlocksAndRestrictions(db, params.initiatorId, params.calleeId, nowMs);
   if (!policyCheck.allowed) {
@@ -400,8 +723,22 @@ export async function createDurableCallSession(
     }
 
     const profilesMap = new Map<string, ProfileSummary>([
-      [params.initiatorId, { nickname: params.initiatorNickname, avatar: params.initiatorAvatar }],
-      [params.calleeId, { nickname: params.calleeNickname, avatar: params.calleeAvatar }],
+      [
+        params.initiatorId,
+        {
+          nickname: resolvedInitiator.nickname || params.initiatorNickname,
+          avatar: resolvedInitiator.avatar || params.initiatorAvatar,
+          isGuest: resolvedInitiator.isGuest,
+        },
+      ],
+      [
+        params.calleeId,
+        {
+          nickname: resolvedCallee.nickname || params.calleeNickname,
+          avatar: resolvedCallee.avatar || params.calleeAvatar,
+          isGuest: resolvedCallee.isGuest,
+        },
+      ],
     ]);
 
     return {
@@ -528,6 +865,29 @@ export async function acceptDurableCall(
       status: 409,
       code: 'INVALID_CALL_STATE',
       error: `Cannot accept call in '${call.status}' state.`,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const authzCheck = await validateCallParticipantsAuthorization(
+    dbEnv,
+    {
+      actingUserId: calleeId,
+      initiatorId: call.initiator.id,
+      calleeId: call.callee.id,
+      mediaKind: call.mediaKind,
+      initiatorIsGuestHint: call.initiator.isGuest,
+      calleeIsGuestHint: call.callee.isGuest,
+      action: 'accept',
+    },
+    nowMs
+  );
+  if (!authzCheck.ok) {
+    return {
+      ok: false,
+      status: authzCheck.status,
+      code: authzCheck.code,
+      error: authzCheck.error,
       timedOutCalls: existing.timedOutCalls,
     };
   }
@@ -805,6 +1165,44 @@ export async function postDurableCallSignal(
       status: 409,
       code: 'CALL_ALREADY_TERMINAL',
       error: `Cannot signal on a call that is ${call.status}.`,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const authzCheck = await validateCallParticipantsAuthorization(
+    dbEnv,
+    {
+      actingUserId: params.senderId,
+      initiatorId: call.initiator.id,
+      calleeId: call.callee.id,
+      mediaKind: call.mediaKind,
+      initiatorIsGuestHint: call.initiator.isGuest,
+      calleeIsGuestHint: call.callee.isGuest,
+      action: 'signal',
+    },
+    nowMs
+  );
+  if (!authzCheck.ok || !authzCheck.data) {
+    return {
+      ok: false,
+      status: authzCheck.status,
+      code: authzCheck.code,
+      error: authzCheck.error,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  if (
+    (authzCheck.data.initiator.isGuest || authzCheck.data.callee.isGuest) &&
+    (params.type === 'offer' || params.type === 'answer') &&
+    typeof params.payload?.sdp === 'string' &&
+    /^m=video\b/im.test(params.payload.sdp)
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'GUEST_VIDEO_CALL_FORBIDDEN',
+      error: 'Forbidden: Video media sections are not permitted in guest audio call signaling.',
       timedOutCalls: existing.timedOutCalls,
     };
   }

@@ -38,7 +38,7 @@ interface AuthContextType {
   logout: () => Promise<{ success: boolean; error?: string }>;
   updatePreferences: (prefs: Partial<UserProfile>) => Promise<{ success: boolean; error?: string }>;
   isSupabaseActive: boolean;
-  hasPermission: (featureId: 'PROFILE_EDIT' | 'ACCOUNT_SETTINGS' | 'PRIVATE_DM' | 'PUBLIC_CHAT' | 'VOICE_VIDEO') => boolean;
+  hasPermission: (featureId: 'PROFILE_EDIT' | 'ACCOUNT_SETTINGS' | 'PRIVATE_DM' | 'PUBLIC_CHAT' | 'VOICE_VIDEO' | 'AUDIO_CALL') => boolean;
 }
 
 const GUEST_AVATARS = [
@@ -72,6 +72,8 @@ const createDefaultVisitorProfile = (): UserProfile => ({
   languagePreference: 'en',
   safeFilterEnabled: true,
   notificationSounds: true,
+  audioCallEnabled: true,
+  videoCallEnabled: false,
   createdAt: new Date().toISOString(),
 });
 
@@ -89,7 +91,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const saved = localStorage.getItem('voxanex_user_profile');
       if (saved) {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        const isGuest = parsed?.isGuest !== false;
+        return {
+          ...parsed,
+          audioCallEnabled: parsed?.audioCallEnabled !== false,
+          videoCallEnabled: isGuest ? false : parsed?.videoCallEnabled !== false,
+        };
       }
     } catch {
       // ignore
@@ -214,6 +222,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           is18Verified: Boolean(check.session?.is18Verified),
           ageDeclarationAccepted: Boolean(check.session?.ageDeclarationAccepted),
           gender: check.session?.gender as UserGender,
+          audioCallEnabled: true,
+          videoCallEnabled: false,
         }));
         setHasActiveSession(true);
         return true;
@@ -493,6 +503,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         languagePreference: res.session.languagePref,
         safeFilterEnabled: true,
         notificationSounds: true,
+        audioCallEnabled: true,
+        videoCallEnabled: false,
         createdAt: new Date().toISOString(),
       };
       latestUserRef.current = nextGuest;
@@ -513,6 +525,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           languagePreference: lang,
           safeFilterEnabled: true,
           notificationSounds: true,
+          audioCallEnabled: true,
+          videoCallEnabled: false,
           createdAt: new Date().toISOString(),
         };
         latestUserRef.current = devGuest;
@@ -659,6 +673,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       normalizedPrefs.nickname = cleanNick;
     }
 
+    if (user.isGuest && normalizedPrefs.videoCallEnabled === true) {
+      return {
+        success: false,
+        error: 'Video calling preferences are only available for registered members.',
+      };
+    }
+
     // Registered member updates must always fail closed if persistence fails or Supabase is unavailable
     if (!user.isGuest) {
       const res = await authService.updateProfile(user.id, normalizedPrefs);
@@ -670,6 +691,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser((prev) => ({
       ...prev,
       ...normalizedPrefs,
+      ...(prev.isGuest ? { videoCallEnabled: false } : {}),
     }));
     return { success: true };
   };
@@ -680,8 +702,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return true;
     }
 
-    // Guest = Explicitly Allowed Limited
-    const GUEST_ALLOWED_FEATURES = ['PUBLIC_CHAT', 'PRIVATE_DM'];
+    // Guest = Explicitly Allowed Limited (public chat, private DMs, and audio-only calling)
+    const GUEST_ALLOWED_FEATURES = ['PUBLIC_CHAT', 'PRIVATE_DM', 'AUDIO_CALL'];
     if (user.isGuest && hasActiveSession) {
       return GUEST_ALLOWED_FEATURES.includes(featureId);
     }

@@ -550,6 +550,7 @@ async function runTests() {
     status: 'active',
     expires_at: new Date(Date.now() + 3600_000).toISOString(),
   });
+  CONVERSATION_PARTICIPANTS.push({ conversation_id: CONV_AB, user_id: '', guest_id: guestAdult.id });
 
   const gUnverifiedRes = createGuestSession({
     nickname: 'GuestUnverified',
@@ -605,10 +606,15 @@ async function runTests() {
     JSON.stringify({ missingDbCall, directMissingRegistry })
   );
 
-  // Guest rejection across all WebRTC endpoints
-  const guestInit = await invokeIsolate(isolate1Env, '/api/webrtc/call/initiate', 'POST', guestAdult.token, {
+  // Guest audio-only access and video call rejection
+  const guestAudioInit = await invokeIsolate(isolate1Env, '/api/webrtc/call/initiate', 'POST', guestAdult.token, {
     calleeId: USER_B,
     mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  const guestVideoInit = await invokeIsolate(isolate1Env, '/api/webrtc/call/initiate', 'POST', guestAdult.token, {
+    calleeId: USER_B,
+    mediaKind: 'video',
     conversationId: CONV_AB,
   });
   const guestActive = await invokeIsolate(isolate1Env, '/api/webrtc/call/active', 'GET', guestAdult.token);
@@ -619,9 +625,21 @@ async function runTests() {
     isolate1Env,
     {} as any
   );
+  const guestCallId = guestAudioInit.data?.call?.callId;
+  if (guestCallId) {
+    await invokeIsolate(isolate1Env, '/api/webrtc/call/end', 'POST', guestAdult.token, {
+      callId: guestCallId,
+      reason: 'Test cleanup',
+    });
+  }
   assert(
-    guestInit.status === 403 && guestActive.status === 403 && guestSse.status === 403,
-    'A9. Guests are strictly blocked (403) on all private calling and signaling endpoints'
+    guestAudioInit.status === 200 &&
+      guestVideoInit.status === 403 &&
+      guestVideoInit.data?.code === 'GUEST_VIDEO_CALL_FORBIDDEN' &&
+      guestActive.status === 200 &&
+      guestSse.status === 200,
+    'A9. Valid guests can initiate audio calls, access active call & signaling (200), but are strictly forbidden (403 GUEST_VIDEO_CALL_FORBIDDEN) on video calls',
+    JSON.stringify({ guestAudioInit, guestVideoInit, guestActive })
   );
 
   // 1. Cross-isolate Initiate (Isolate 1) -> Active Lookup (Isolate 2) -> Accept (Isolate 2) -> Signals -> End (Isolate 1)

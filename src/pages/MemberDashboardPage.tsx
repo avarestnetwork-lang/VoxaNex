@@ -80,6 +80,8 @@ export const MemberDashboardPage: React.FC = () => {
   const [dmPolicy, setDmPolicy] = useState<'everyone' | 'connections_only' | 'nobody'>(user.allowDirectMessages || 'everyone');
   const [safeFilter, setSafeFilter] = useState(user.safeFilterEnabled);
   const [sounds, setSounds] = useState(user.notificationSounds);
+  const [audioCallEnabled, setAudioCallEnabled] = useState<boolean>(user.audioCallEnabled !== false);
+  const [videoCallEnabled, setVideoCallEnabled] = useState<boolean>(user.videoCallEnabled !== false);
 
   // Dirty-tracking to sync async session restoration without overwriting unsaved edits
   const [hasUnsavedIdentityChanges, setHasUnsavedIdentityChanges] = useState(false);
@@ -138,6 +140,8 @@ export const MemberDashboardPage: React.FC = () => {
       setDmPolicy(user.allowDirectMessages || 'everyone');
       setSafeFilter(user.safeFilterEnabled);
       setSounds(user.notificationSounds);
+      setAudioCallEnabled(user.audioCallEnabled !== false);
+      setVideoCallEnabled(user.videoCallEnabled !== false);
     }
   }, [user, hasUnsavedIdentityChanges, hasUnsavedPrivacyChanges]);
 
@@ -299,6 +303,8 @@ export const MemberDashboardPage: React.FC = () => {
         allowDirectMessages: dmPolicy,
         safeFilterEnabled: safeFilter,
         notificationSounds: sounds,
+        audioCallEnabled,
+        videoCallEnabled,
       });
 
       if (!prefRes.success) {
@@ -939,6 +945,65 @@ export const MemberDashboardPage: React.FC = () => {
                   </span>
                 </div>
               </label>
+            </div>
+
+            {/* Calling Preferences Section */}
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-4">
+              <div>
+                <h3 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider">
+                  {language === 'bn' ? 'কলের পছন্দসমূহ (Calling Preferences)' : 'Calling Preferences'}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {language === 'bn'
+                    ? 'আপনার অ্যাকাউন্টের জন্য অডিও এবং ভিডিও কলের প্রাপ্যতা স্বাধীনভাবে নিয়ন্ত্রণ করুন।'
+                    : 'Independently enable or disable incoming and outgoing audio and video calls.'}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex items-center justify-between cursor-pointer">
+                  <div>
+                    <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                      {language === 'bn' ? 'অডিও কল (Audio Calling)' : 'Audio Calling'}
+                    </span>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Allow 1-on-1 voice calls
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={audioCallEnabled}
+                    onChange={(e) => {
+                      setAudioCallEnabled(e.target.checked);
+                      setHasUnsavedPrivacyChanges(true);
+                    }}
+                    className="w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                  />
+                </label>
+
+                <label className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex items-center justify-between cursor-pointer">
+                  <div>
+                    <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                      {language === 'bn' ? 'ভিডিও কল (Video Calling)' : 'Video Calling'}
+                    </span>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {user.isGuest ? 'Member-only feature (locked)' : 'Allow 1-on-1 video calls'}
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={user.isGuest}
+                    checked={!user.isGuest && videoCallEnabled}
+                    onChange={(e) => {
+                      if (!user.isGuest) {
+                        setVideoCallEnabled(e.target.checked);
+                        setHasUnsavedPrivacyChanges(true);
+                      }
+                    }}
+                    className="w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500 disabled:opacity-50"
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="pt-2 flex justify-end">

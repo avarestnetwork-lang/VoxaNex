@@ -57,6 +57,8 @@ export const ProfileSettingsPage: React.FC = () => {
   const [dmPolicy, setDmPolicy] = useState<'everyone' | 'connections_only' | 'nobody'>(user.allowDirectMessages || 'everyone');
   const [safeFilter, setSafeFilter] = useState(user.safeFilterEnabled);
   const [sounds, setSounds] = useState(user.notificationSounds);
+  const [audioCallEnabled, setAudioCallEnabled] = useState<boolean>(user.audioCallEnabled !== false);
+  const [videoCallEnabled, setVideoCallEnabled] = useState<boolean>(user.videoCallEnabled !== false);
 
   // Dirty-tracking to sync async session restoration without overwriting unsaved edits
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
@@ -105,6 +107,8 @@ export const ProfileSettingsPage: React.FC = () => {
       setDmPolicy(user.allowDirectMessages || 'everyone');
       setSafeFilter(user.safeFilterEnabled);
       setSounds(user.notificationSounds);
+      setAudioCallEnabled(user.audioCallEnabled !== false);
+      setVideoCallEnabled(user.videoCallEnabled !== false);
     }
   }, [user, hasUnsavedChanges]);
 
@@ -172,6 +176,8 @@ export const ProfileSettingsPage: React.FC = () => {
         allowDirectMessages: dmPolicy,
         safeFilterEnabled: safeFilter,
         notificationSounds: sounds,
+        audioCallEnabled,
+        videoCallEnabled,
       });
 
       if (!prefRes.success) {
@@ -625,6 +631,49 @@ export const ProfileSettingsPage: React.FC = () => {
                     className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-violet-600 focus:ring-violet-500"
                   />
                 </label>
+              </div>
+
+              {/* Calling Preferences Section */}
+              <div className="pt-3 border-t border-slate-800 space-y-3">
+                <h4 className="text-xs font-bold text-white uppercase tracking-wider">Calling Preferences</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="p-3 rounded-xl border border-slate-800 bg-[#101729] flex items-center justify-between cursor-pointer">
+                    <div>
+                      <div className="text-xs font-bold text-white">Audio Calling</div>
+                      <div className="text-[10px] text-slate-400">Allow incoming & outgoing voice calls</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={audioCallEnabled}
+                      onChange={(e) => {
+                        setAudioCallEnabled(e.target.checked);
+                        setHasUnsavedChanges(true);
+                      }}
+                      className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-violet-600 focus:ring-violet-500"
+                    />
+                  </label>
+
+                  <label className="p-3 rounded-xl border border-slate-800 bg-[#101729] flex items-center justify-between cursor-pointer">
+                    <div>
+                      <div className="text-xs font-bold text-white">Video Calling</div>
+                      <div className="text-[10px] text-slate-400">
+                        {user.isGuest ? 'Member-only feature (locked)' : 'Allow incoming & outgoing video calls'}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      disabled={user.isGuest}
+                      checked={!user.isGuest && videoCallEnabled}
+                      onChange={(e) => {
+                        if (!user.isGuest) {
+                          setVideoCallEnabled(e.target.checked);
+                          setHasUnsavedChanges(true);
+                        }
+                      }}
+                      className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-violet-600 focus:ring-violet-500 disabled:opacity-50"
+                    />
+                  </label>
+                </div>
               </div>
             </div>
 

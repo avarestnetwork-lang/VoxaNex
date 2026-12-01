@@ -1388,7 +1388,12 @@ async function verifyCallConversationMembership(
   initiatorId: string,
   calleeId: string,
   dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string }
-): Promise<{ authorized: boolean; errorResponse?: Response }> {
+): Promise<{
+  authorized: boolean;
+  initiatorIsGuest?: boolean;
+  calleeIsGuest?: boolean;
+  errorResponse?: Response;
+}> {
   if (!dbEnv.supabaseUrl || !dbEnv.supabaseServiceKey) {
     return {
       authorized: false,
@@ -1538,17 +1543,11 @@ async function verifyCallConversationMembership(
       };
     }
 
-    if (initiatorIsGuest || calleeIsGuest) {
-      return {
-        authorized: false,
-        errorResponse: jsonResponse({
-          success: false,
-          error: 'Forbidden: Calls are only supported between registered users.',
-        }, 403),
-      };
-    }
-
-    return { authorized: true };
+    return {
+      authorized: true,
+      initiatorIsGuest,
+      calleeIsGuest,
+    };
   } catch (err: any) {
     return {
       authorized: false,
@@ -5710,7 +5709,7 @@ async function authorizeConversationAccess(
         const body: any = await request.json();
         const { updates } = body || {};
 
-        if (!updates || typeof updates !== 'object') {
+        if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
           return jsonResponse({ success: false, error: 'Bad Request: Missing update payload.' }, 400);
         }
 
@@ -5719,15 +5718,57 @@ async function authorizeConversationAccess(
           return jsonResponse({ success: false, error: 'Server configuration error: Database bindings missing.' }, 503);
         }
 
-        // Correction 2: Generic profile updates must never modify trusted verification fields.
-        const allowedUpdates: any = {
-          nickname: updates.nickname,
-          bio: updates.bio,
-          avatar_url: updates.avatar,
-          safe_filter_enabled: updates.safeFilterEnabled,
-          notification_sounds: updates.notificationSounds,
+        // Generic profile updates validate types and never modify trusted verification or role fields.
+        const allowedUpdates: Record<string, unknown> = {
           updated_at: new Date().toISOString(),
         };
+
+        if (updates.nickname !== undefined) {
+          if (typeof updates.nickname !== 'string' || updates.nickname.trim().length === 0) {
+            return jsonResponse({ success: false, error: 'Bad Request: Invalid nickname.' }, 400);
+          }
+          allowedUpdates.nickname = updates.nickname.trim().slice(0, 32);
+        }
+        if (updates.bio !== undefined) {
+          if (typeof updates.bio !== 'string') {
+            return jsonResponse({ success: false, error: 'Bad Request: Invalid bio format.' }, 400);
+          }
+          allowedUpdates.bio = updates.bio.slice(0, 255);
+        }
+        if (updates.avatar !== undefined) {
+          if (typeof updates.avatar !== 'string') {
+            return jsonResponse({ success: false, error: 'Bad Request: Invalid avatar format.' }, 400);
+          }
+          allowedUpdates.avatar_url = updates.avatar;
+        }
+        if (updates.safeFilterEnabled !== undefined) {
+          if (typeof updates.safeFilterEnabled !== 'boolean') {
+            return jsonResponse({ success: false, error: 'Bad Request: safeFilterEnabled must be boolean.' }, 400);
+          }
+          allowedUpdates.safe_filter_enabled = updates.safeFilterEnabled;
+        }
+        if (updates.notificationSounds !== undefined) {
+          if (typeof updates.notificationSounds !== 'boolean') {
+            return jsonResponse({ success: false, error: 'Bad Request: notificationSounds must be boolean.' }, 400);
+          }
+          allowedUpdates.notification_sounds = updates.notificationSounds;
+        }
+        if (updates.audioCallEnabled !== undefined) {
+          if (typeof updates.audioCallEnabled !== 'boolean') {
+            return jsonResponse({ success: false, error: 'Bad Request: audioCallEnabled must be boolean.' }, 400);
+          }
+          allowedUpdates.audio_call_enabled = updates.audioCallEnabled;
+        }
+        if (updates.videoCallEnabled !== undefined) {
+          if (typeof updates.videoCallEnabled !== 'boolean') {
+            return jsonResponse({ success: false, error: 'Bad Request: videoCallEnabled must be boolean.' }, 400);
+          }
+          allowedUpdates.video_call_enabled = updates.videoCallEnabled;
+        }
+
+        if (Object.keys(allowedUpdates).length <= 1) {
+          return jsonResponse({ success: false, error: 'Bad Request: No valid profile fields provided.' }, 400);
+        }
 
         // Perform authoritative update strictly scoped to the verifiedUserId.
         // Use 'Prefer: return=representation' to verify the target row was actually affected.
@@ -5757,7 +5798,14 @@ async function authorizeConversationAccess(
           }, 404);
         }
 
-        return jsonResponse({ success: true, message: 'Profile updated successfully.' });
+        return jsonResponse({
+          success: true,
+          message: 'Profile updated successfully.',
+          preferences: {
+            audioCallEnabled: updatedRows[0].audio_call_enabled !== false,
+            videoCallEnabled: updatedRows[0].video_call_enabled !== false,
+          },
+        });
       } catch (err: any) {
         return jsonResponse({ success: false, error: 'Malformed profile update request.' }, 400);
       }
@@ -5860,9 +5908,6 @@ async function authorizeConversationAccess(
         supabaseClient
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot access WebRTC signaling streams.' }, 403);
-      }
       if (authResult.verifiedUserId !== targetUserId) {
         return jsonResponse({ success: false, error: 'Unauthorized: Cannot subscribe to another user\'s signaling stream.' }, 403);
       }
@@ -5968,9 +6013,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot initiate audio or video calls.' }, 403);
-      }
 
       try {
         const body: any = await request.json();
@@ -5983,8 +6025,26 @@ async function authorizeConversationAccess(
 
         const cleanCalleeId = calleeId.trim();
 
-        if (mediaKind && mediaKind !== 'audio' && mediaKind !== 'video') {
+        if (mediaKind !== undefined && mediaKind !== 'audio' && mediaKind !== 'video') {
           return jsonResponse({ success: false, error: 'Invalid mediaKind. Must be audio or video.' }, 400);
+        }
+
+        const effectiveMediaKind: 'audio' | 'video' =
+          mediaKind === 'audio' || mediaKind === 'video'
+            ? mediaKind
+            : authResult.isGuestCaller
+            ? 'audio'
+            : 'video';
+
+        if (authResult.isGuestCaller && effectiveMediaKind !== 'audio') {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'GUEST_VIDEO_CALL_FORBIDDEN',
+              error: 'Forbidden: Guest users can only place audio calls. Register a free account to unlock video calls.',
+            },
+            403
+          );
         }
 
         if (!conversationId || typeof conversationId !== 'string') {
@@ -6004,20 +6064,45 @@ async function authorizeConversationAccess(
           return membershipCheck.errorResponse || jsonResponse({ success: false, error: 'Forbidden: Caller or callee is not a valid participant in this conversation.' }, 403);
         }
 
-        const [initiatorProfile, calleeProfile] = await Promise.all([
-          fetchMemberProfile(initiatorId, { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }),
-          fetchMemberProfile(cleanCalleeId, { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }),
-        ]);
+        if (authResult.isGuestCaller !== Boolean(membershipCheck.initiatorIsGuest)) {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'CALLER_IDENTITY_MISMATCH',
+              error: 'Forbidden: Caller authentication type does not match conversation membership.',
+            },
+            403
+          );
+        }
+
+        if ((membershipCheck.initiatorIsGuest || membershipCheck.calleeIsGuest) && effectiveMediaKind !== 'audio') {
+          return jsonResponse(
+            {
+              success: false,
+              code: authResult.isGuestCaller ? 'GUEST_VIDEO_CALL_FORBIDDEN' : 'GUEST_PARTNER_VIDEO_FORBIDDEN',
+              error: authResult.isGuestCaller
+                ? 'Forbidden: Guest users can only place audio calls. Register a free account to unlock video calls.'
+                : 'Forbidden: Video calls are not available with guest participants. Please place an audio call instead.',
+            },
+            403
+          );
+        }
 
         const createRes = await createDurableCallSession(getCallDbEnv(), {
           initiatorId,
-          initiatorNickname: initiatorProfile.nickname,
-          initiatorAvatar: initiatorProfile.avatar,
+          initiatorNickname: authResult.isGuestCaller
+            ? authResult.guestSession?.nickname || 'Guest'
+            : 'User',
+          initiatorAvatar: authResult.isGuestCaller
+            ? authResult.guestSession?.avatar || '⚡'
+            : '👤',
           calleeId: cleanCalleeId,
-          calleeNickname: calleeProfile.nickname,
-          calleeAvatar: calleeProfile.avatar,
-          mediaKind: mediaKind || 'video',
+          calleeNickname: 'User',
+          calleeAvatar: '👤',
+          mediaKind: effectiveMediaKind,
           conversationId: conversationId.trim(),
+          initiatorIsGuest: Boolean(membershipCheck.initiatorIsGuest),
+          calleeIsGuest: Boolean(membershipCheck.calleeIsGuest),
         });
 
         await emitTimedOutCallEvents(createRes.timedOutCalls);
@@ -6056,9 +6141,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot accept calls.' }, 403);
-      }
 
       try {
         const body: any = await request.json();
@@ -6101,9 +6183,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot participate in calls.' }, 403);
-      }
 
       try {
         const body: any = await request.json();
@@ -6155,9 +6234,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot participate in calls.' }, 403);
-      }
 
       try {
         const body: any = await request.json();
@@ -6211,9 +6287,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot participate in calls.' }, 403);
-      }
 
       try {
         const body: any = await request.json();
@@ -6271,9 +6344,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot access calls.' }, 403);
-      }
 
       const activeRes = await getActiveCallForUserDurable(getCallDbEnv(), authResult.verifiedUserId);
       await emitTimedOutCallEvents(activeRes.timedOutCalls);
@@ -6301,9 +6371,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot access call sessions.' }, 403);
-      }
 
       const afterParam = url.searchParams.get('after') || undefined;
       const sigListRes = await getCallSignalsDurable(
@@ -6337,9 +6404,6 @@ async function authorizeConversationAccess(
         env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
-      if (authResult.isGuestCaller) {
-        return jsonResponse({ success: false, error: 'Guests cannot access call sessions.' }, 403);
-      }
 
       const callRes = await getDurableCallById(getCallDbEnv(), callId);
       await emitTimedOutCallEvents(callRes.timedOutCalls);

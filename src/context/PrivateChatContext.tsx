@@ -13,6 +13,7 @@ export interface FloatingChatWindow {
   partnerNickname: string;
   partnerAvatar: string;
   partnerGender?: string;
+  partnerIsGuest?: boolean;
   isMinimized: boolean;
   isMaximized: boolean;
   displayMode: ConversationDisplayMode;
@@ -27,7 +28,7 @@ interface PrivateChatContextType {
   openWindows: FloatingChatWindow[];
   autoOpenPrivateChats: boolean;
   setAutoOpenPrivateChats: (val: boolean) => void;
-  openChat: (partner: { id: string; nickname: string; avatar: string; gender?: string }) => Promise<void>;
+  openChat: (partner: { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean }) => Promise<void>;
   closeChat: (conversationId: string) => void;
   minimizeChat: (conversationId: string) => void;
   maximizeChat: (conversationId: string) => void;
@@ -77,6 +78,7 @@ export function consolidateWindows(windows: FloatingChatWindow[]): FloatingChatW
         partnerNickname: w.partnerNickname || existing.partnerNickname,
         partnerAvatar: w.partnerAvatar || existing.partnerAvatar,
         partnerGender: w.partnerGender || existing.partnerGender,
+        partnerIsGuest: w.partnerIsGuest ?? existing.partnerIsGuest,
         messages: mergedMessages,
         unreadCount,
         draft,
@@ -142,6 +144,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
       partnerNickname: w.partnerNickname,
       partnerAvatar: w.partnerAvatar,
       partnerGender: w.partnerGender,
+      partnerIsGuest: w.partnerIsGuest,
       displayMode: w.displayMode,
       isMinimized: w.isMinimized,
       isMaximized: w.isMaximized,
@@ -158,7 +161,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const knownConversationIdsRef = useRef<Set<string>>(new Set());
   const closedConversationIdsRef = useRef<Set<string>>(new Set());
-  const partnerByConvIdRef = useRef<Map<string, { id: string; nickname: string; avatar: string; gender?: string }>>(new Map());
+  const partnerByConvIdRef = useRef<Map<string, { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean }>>(new Map());
 
   // Play subtle notification sound
   const playBeep = () => {
@@ -222,6 +225,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
                   nickname: c.partnerNickname,
                   avatar: c.partnerAvatar,
                   gender: c.partnerGender,
+                  isGuest: c.partnerIsGuest,
                 });
               }
             });
@@ -251,7 +255,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
   }, [user.id, user.isGuest]);
 
   // Open or focus a chat window with a partner (Rule 1: Always starts in 'floating' mode)
-  const openChat = useCallback(async (partner: { id: string; nickname: string; avatar: string; gender?: string }) => {
+  const openChat = useCallback(async (partner: { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean }) => {
     if (!user.id || !partner.id || partner.id === user.id) return;
 
     // Use canonical UUID for the conversation
@@ -264,6 +268,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
       nickname: partner.nickname,
       avatar: partner.avatar,
       gender: partner.gender,
+      isGuest: partner.isGuest,
     });
 
     console.log('[DIAGNOSTIC] private_popup_opened', { conversationId, partnerId: partner.id });
@@ -283,6 +288,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 partnerNickname: partner.nickname || w.partnerNickname,
                 partnerAvatar: partner.avatar || w.partnerAvatar,
                 partnerGender: partner.gender || w.partnerGender,
+                partnerIsGuest: partner.isGuest ?? w.partnerIsGuest,
                 isOpen: true,
                 displayMode: 'floating',
                 isMaximized: false,
@@ -300,6 +306,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
             partnerNickname: partner.nickname,
             partnerAvatar: partner.avatar,
             partnerGender: partner.gender,
+            partnerIsGuest: partner.isGuest,
             isMinimized: false,
             isMaximized: false,
             displayMode: 'floating',
@@ -514,12 +521,14 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const partnerNickname = partnerInfo?.nickname || cachedPartner?.nickname || msg.senderNickname || 'User';
     const partnerAvatar = partnerInfo?.avatar || cachedPartner?.avatar || msg.senderAvatar || '👤';
     const partnerGender = partnerInfo?.gender || cachedPartner?.gender;
+    const partnerIsGuest = cachedPartner?.isGuest;
     if (partnerId) {
       partnerByConvIdRef.current.set(conversationId, {
         id: partnerId,
         nickname: partnerNickname,
         avatar: partnerAvatar,
         gender: partnerGender,
+        isGuest: partnerIsGuest,
       });
     }
 
@@ -539,6 +548,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 partnerNickname: partnerNickname || w.partnerNickname,
                 partnerAvatar: partnerAvatar || w.partnerAvatar,
                 partnerGender: partnerGender || w.partnerGender,
+                partnerIsGuest: partnerIsGuest ?? w.partnerIsGuest,
                 messages: w.messages.some((m) => m.id === msg.id) ? w.messages : [...w.messages, msg],
                 unreadCount: isFocused ? 0 : w.unreadCount + 1,
                 isOpen: true,
@@ -556,6 +566,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
             partnerNickname,
             partnerAvatar,
             partnerGender,
+            partnerIsGuest,
             isMinimized: false,
             isMaximized: false,
             displayMode: 'floating',

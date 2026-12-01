@@ -246,3 +246,7 @@ export const useRouter = (): RouterContextType => {
   }
   return context;
 };
+
+export const useOptionalRouter = (): RouterContextType | undefined => {
+  return useContext(RouterContext);
+};

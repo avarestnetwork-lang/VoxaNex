@@ -162,9 +162,9 @@ export default function App() {
   return (
     <LanguageProvider>
       <AuthProvider>
-        <CallProvider>
-          <ThemeProvider>
-            <RouterProvider>
+        <RouterProvider>
+          <CallProvider>
+            <ThemeProvider>
               <PrivateChatProvider>
                 <ConsentProvider>
                   <AppRoutes />
@@ -173,9 +173,9 @@ export default function App() {
                   <AdSenseScriptLoader />
                 </ConsentProvider>
               </PrivateChatProvider>
-            </RouterProvider>
-          </ThemeProvider>
-        </CallProvider>
+            </ThemeProvider>
+          </CallProvider>
+        </RouterProvider>
       </AuthProvider>
     </LanguageProvider>
   );

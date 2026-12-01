@@ -18,6 +18,7 @@ export class WebRTCService {
   private inFlightCallHydrations = new Set<string>();
   private recoveryTimer: ReturnType<typeof setInterval> | null = null;
   private activeUserId: string | null = null;
+  private activeIsGuest: boolean | undefined = undefined;
 
   // Callbacks
   private onRemoteStreamCallbacks: Set<(stream: MediaStream) => void> = new Set();
@@ -285,7 +286,7 @@ export class WebRTCService {
   /**
    * Initialize signaling stream (Supabase Realtime + SSE + Active Call Recovery) with Authorization Bearer header
    */
-  public subscribeToSignaling(userId: string): () => void {
+  public subscribeToSignaling(userId: string, isGuest?: boolean): () => void {
     if (this.customSseCleanup) {
       this.customSseCleanup();
       this.customSseCleanup = null;
@@ -296,12 +297,16 @@ export class WebRTCService {
     }
     this.stopRecoveryLoop();
     this.activeUserId = userId;
+    this.activeIsGuest = isGuest;
 
     // 1. Custom SSE Stream with Bearer Token header
     const cleanupSse = connectCustomSSE({
       url: `/api/webrtc/signaling/${encodeURIComponent(userId)}/events`,
       headers: async () => {
-        const token = await getAuthToken({ isGuest: false, userId });
+        const token = await getAuthToken({
+          ...(isGuest !== undefined ? { isGuest } : {}),
+          userId,
+        });
         const headers: Record<string, string> = {};
         if (token) {
           headers['Authorization'] = `Bearer ${token}`;
@@ -356,6 +361,7 @@ export class WebRTCService {
       this.stopRecoveryLoop();
       if (this.activeUserId === userId) {
         this.activeUserId = null;
+        this.activeIsGuest = undefined;
       }
     };
   }
@@ -364,7 +370,10 @@ export class WebRTCService {
    * Helper to get authenticated headers for /api/webrtc/* calls
    */
   private async getAuthHeaders(): Promise<Record<string, string>> {
-    const token = await getAuthToken({ isGuest: false });
+    const token = await getAuthToken({
+      ...(this.activeIsGuest !== undefined ? { isGuest: this.activeIsGuest } : {}),
+      ...(this.activeUserId ? { userId: this.activeUserId } : {}),
+    });
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
@@ -599,7 +608,7 @@ export class WebRTCService {
     calleeAvatar: string;
     mediaKind: CallMediaKind;
     conversationId?: string;
-  }): Promise<{ success: boolean; call?: CallSessionData; error?: string }> {
+  }): Promise<{ success: boolean; call?: CallSessionData; code?: string; error?: string }> {
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetch('/api/webrtc/call/initiate', {
@@ -607,13 +616,18 @@ export class WebRTCService {
         headers,
         body: JSON.stringify(params),
       });
-      const data = (await res.json()) as { success?: boolean; call?: CallSessionData; error?: string };
+      const data = (await res.json()) as {
+        success?: boolean;
+        call?: CallSessionData;
+        code?: string;
+        error?: string;
+      };
       if (data.success && data.call) {
         this.currentCall = data.call;
         this.ensureRecoveryLoop(params.initiatorId);
         return { success: true, call: data.call };
       }
-      return { success: false, error: data.error || 'Failed to initiate call.' };
+      return { success: false, code: data.code, error: data.error || 'Failed to initiate call.' };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error initiating call.' };
     }
@@ -622,7 +636,10 @@ export class WebRTCService {
   /**
    * Accept incoming call with auth headers and immediately recover any queued signals
    */
-  public async acceptCall(callId: string, calleeId: string): Promise<{ success: boolean; call?: CallSessionData; error?: string }> {
+  public async acceptCall(
+    callId: string,
+    calleeId: string
+  ): Promise<{ success: boolean; call?: CallSessionData; code?: string; error?: string }> {
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetch('/api/webrtc/call/accept', {
@@ -630,14 +647,19 @@ export class WebRTCService {
         headers,
         body: JSON.stringify({ callId, calleeId }),
       });
-      const data = (await res.json()) as { success?: boolean; call?: CallSessionData; error?: string };
+      const data = (await res.json()) as {
+        success?: boolean;
+        call?: CallSessionData;
+        code?: string;
+        error?: string;
+      };
       if (data.success && data.call) {
         this.currentCall = data.call;
         this.ensureRecoveryLoop(calleeId);
         void this.syncCallSignals(callId);
         return { success: true, call: data.call };
       }
-      return { success: false, error: data.error || 'Failed to accept call.' };
+      return { success: false, code: data.code, error: data.error || 'Failed to accept call.' };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error accepting call.' };
     }

@@ -78,6 +78,8 @@ export interface UserProfile {
   videoDeviceId?: string;
   safeFilterEnabled: boolean;
   notificationSounds: boolean;
+  audioCallEnabled?: boolean;
+  videoCallEnabled?: boolean;
   role?: 'user' | 'moderator' | 'admin';
   createdAt: string;
 }

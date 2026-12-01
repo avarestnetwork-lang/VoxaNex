@@ -1,7 +1,13 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from './AuthContext';
 import { useLanguage } from './LanguageContext';
+import { useOptionalRouter } from './RouterContext';
 import { webrtcService } from '../services/webrtcService';
+import {
+  evaluateIncomingCallAcceptGate,
+  evaluateOutgoingCallGate,
+  mapCallServerErrorMessage,
+} from '../lib/callingPreferences';
 import { CallSessionData, CallMediaKind, CallSessionStatus } from '../types';
 import { Button } from '../components/ui/Button';
 import {
@@ -14,6 +20,8 @@ import {
   Mic,
   MicOff,
   AlertTriangle,
+  UserPlus,
+  X,
 } from 'lucide-react';
 
 interface CallContextType {
@@ -25,13 +33,18 @@ interface CallContextType {
   micActive: boolean;
   connectionState: RTCPeerConnectionState;
   deviceError: string | null;
+  callNotice: { message: string; requiresRegistration?: boolean } | null;
+  clearCallNotice: () => void;
   initiateCall: (params: {
     calleeId: string;
     calleeNickname: string;
     calleeAvatar: string;
     mediaKind: CallMediaKind;
     conversationId?: string;
-  }) => Promise<{ success: boolean; error?: string }>;
+    partnerIsGuest?: boolean;
+    partnerAudioCallEnabled?: boolean;
+    partnerVideoCallEnabled?: boolean;
+  }) => Promise<{ success: boolean; code?: string; requiresRegistration?: boolean; error?: string }>;
   acceptIncomingCall: () => Promise<void>;
   rejectIncomingCall: () => Promise<void>;
   endCurrentCall: (reason?: string) => Promise<void>;
@@ -44,8 +57,9 @@ interface CallContextType {
 const CallContext = createContext<CallContextType | undefined>(undefined);
 
 export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user } = useAuth();
+  const { user, hasActiveSession } = useAuth();
   const { language } = useLanguage();
+  const router = useOptionalRouter();
 
   const [activeCall, setActiveCall] = useState<CallSessionData | null>(null);
   const [incomingCall, setIncomingCall] = useState<CallSessionData | null>(null);
@@ -57,6 +71,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [micActive, setMicActive] = useState(true);
   const [connectionState, setConnectionState] = useState<RTCPeerConnectionState>('new');
   const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [callNotice, setCallNotice] = useState<{ message: string; requiresRegistration?: boolean } | null>(null);
   const [isCallModalOpen, setIsCallModalOpen] = useState(false);
   const [isCallingInProgress, setIsCallingInProgress] = useState(false);
 
@@ -67,11 +82,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Subscribe to SSE incoming calls & signals when user is authenticated registered member
+  // Subscribe to SSE incoming calls & signals when user has an active registered or guest session
   useEffect(() => {
-    if (!user || !user.id || user.isGuest) return;
+    if (!user || !user.id || !hasActiveSession) return;
 
-    const unsubscribe = webrtcService.subscribeToSignaling(user.id);
+    const unsubscribe = webrtcService.subscribeToSignaling(user.id, user.isGuest);
 
     const unsubIncoming = webrtcService.onIncomingCall((call) => {
       setIncomingCall(call);
@@ -134,7 +149,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         clearInterval(durationTimerRef.current);
       }
     };
-  }, [user?.id, user?.isGuest]);
+  }, [user?.id, user?.isGuest, hasActiveSession]);
 
   // Bind local stream to video ref
   useEffect(() => {
@@ -169,11 +184,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       window.removeEventListener('beforeunload', handleUnload);
       window.removeEventListener('pagehide', handleUnload);
-      if (!user?.id || user.isGuest) {
+      if (!user?.id || !hasActiveSession) {
         webrtcService.cleanupPeerConnection();
       }
     };
-  }, [activeCall, user?.id, user?.isGuest]);
+  }, [activeCall, user?.id, hasActiveSession]);
 
   /**
    * Initiate call to recipient
@@ -185,16 +200,43 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       calleeAvatar: string;
       mediaKind: CallMediaKind;
       conversationId?: string;
-    }): Promise<{ success: boolean; error?: string }> => {
-      if (user.isGuest) {
-        return { success: false, error: 'Guests cannot initiate audio or video calls. Please register an account.' };
+      partnerIsGuest?: boolean;
+      partnerAudioCallEnabled?: boolean;
+      partnerVideoCallEnabled?: boolean;
+    }): Promise<{ success: boolean; code?: string; requiresRegistration?: boolean; error?: string }> => {
+      const gate = evaluateOutgoingCallGate({
+        currentUser: user,
+        hasActiveSession,
+        mediaKind: params.mediaKind,
+        partnerIsGuest: params.partnerIsGuest,
+        partnerAudioCallEnabled: params.partnerAudioCallEnabled,
+        partnerVideoCallEnabled: params.partnerVideoCallEnabled,
+        language,
+      });
+
+      if (!gate.allowed) {
+        setCallNotice({
+          message: gate.error || 'Calling is not available.',
+          requiresRegistration: gate.requiresRegistration,
+        });
+        if (gate.requiresRegistration) {
+          router?.navigate('/user/register');
+        }
+        return {
+          success: false,
+          code: gate.code,
+          requiresRegistration: gate.requiresRegistration,
+          error: gate.error,
+        };
       }
+
       if (isCallingInProgress) {
         return { success: false, error: 'A call connection attempt is already in progress.' };
       }
 
       setIsCallingInProgress(true);
       setDeviceError(null);
+      setCallNotice(null);
       setCallDuration(0);
 
       const mediaRes = await webrtcService.acquireLocalMedia({
@@ -234,19 +276,51 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } else {
         webrtcService.cleanupPeerConnection();
         setLocalStream(null);
-        setDeviceError(res.error || 'Failed to place call.');
-        return { success: false, error: res.error };
+        const mappedError = mapCallServerErrorMessage(res.code, res.error, language);
+        const needsReg = res.code === 'GUEST_VIDEO_CALL_FORBIDDEN';
+        setDeviceError(mappedError);
+        setCallNotice({ message: mappedError, requiresRegistration: needsReg });
+        if (needsReg) {
+          router?.navigate('/user/register');
+        }
+        return {
+          success: false,
+          code: res.code,
+          requiresRegistration: needsReg,
+          error: mappedError,
+        };
       }
     },
-    [user, isCallingInProgress]
+    [user, hasActiveSession, isCallingInProgress, language, router]
   );
 
   /**
    * Recipient accepts call
    */
   const handleAcceptIncomingCall = useCallback(async () => {
-    if (!incomingCall || user.isGuest) return;
+    if (!incomingCall) return;
+
+    const gate = evaluateIncomingCallAcceptGate({
+      currentUser: user,
+      hasActiveSession,
+      mediaKind: incomingCall.mediaKind,
+      initiatorIsGuest: incomingCall.initiator?.isGuest,
+      language,
+    });
+
+    if (!gate.allowed) {
+      setCallNotice({
+        message: gate.error || 'Unable to accept call.',
+        requiresRegistration: gate.requiresRegistration,
+      });
+      if (gate.requiresRegistration) {
+        router?.navigate('/user/register');
+      }
+      return;
+    }
+
     setDeviceError(null);
+    setCallNotice(null);
     setCallDuration(0);
 
     const mediaRes = await webrtcService.acquireLocalMedia({
@@ -274,11 +348,17 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIncomingCall(null);
       setIsCallModalOpen(true);
     } else {
-      setDeviceError(res.error || 'Failed to accept call.');
+      const mappedError = mapCallServerErrorMessage(res.code, res.error, language);
+      const needsReg = res.code === 'GUEST_VIDEO_CALL_FORBIDDEN';
+      setDeviceError(mappedError);
+      setCallNotice({ message: mappedError, requiresRegistration: needsReg });
+      if (needsReg) {
+        router?.navigate('/user/register');
+      }
       setIncomingCall(null);
       webrtcService.cleanupPeerConnection();
     }
-  }, [incomingCall, user.id, user.isGuest]);
+  }, [incomingCall, user, hasActiveSession, language, router]);
 
   /**
    * Recipient rejects call
@@ -343,6 +423,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         micActive,
         connectionState,
         deviceError,
+        callNotice,
+        clearCallNotice: () => setCallNotice(null),
         initiateCall: handleInitiateCall,
         acceptIncomingCall: handleAcceptIncomingCall,
         rejectIncomingCall: handleRejectIncomingCall,
@@ -357,6 +439,44 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       {/* Hidden Audio Element for reliable remote audio playback */}
       <audio ref={remoteAudioRef} autoPlay playsInline />
+
+      {/* Calling Restriction / Registration Prompt Toast */}
+      {callNotice && (
+        <div
+          role="alert"
+          data-testid="call-notice-toast"
+          className="fixed top-6 left-1/2 -translate-x-1/2 z-[90] max-w-md w-[calc(100vw-24px)] bg-[#0d1424] border border-amber-500/60 rounded-2xl p-4 shadow-2xl text-white"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="flex-1 min-w-0 space-y-2">
+              <p className="text-xs leading-relaxed text-amber-100">{callNotice.message}</p>
+              {callNotice.requiresRegistration && (
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => {
+                      setCallNotice(null);
+                      router?.navigate('/user/register');
+                    }}
+                  >
+                    <UserPlus className="w-3.5 h-3.5 mr-1.5" />
+                    <span>{language === 'bn' ? 'ফ্রি অ্যাকাউন্ট তৈরি করুন' : 'Register Free Account'}</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+            <button
+              onClick={() => setCallNotice(null)}
+              className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 shrink-0 cursor-pointer"
+              aria-label="Dismiss call notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Incoming Call Banner */}
       {incomingCall && (
@@ -376,22 +496,45 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
             </div>
           </div>
 
-          <p className="text-xs text-slate-400 mb-4">
-            {language === 'bn'
-              ? 'একটি নতুন কল এসেছে। রিসিভ করতে সম্মতি দিন।'
-              : 'Incoming 1-on-1 WebRTC call session. Click Accept to establish peer connection.'}
-          </p>
+          {user.isGuest && incomingCall.mediaKind === 'video' ? (
+            <p className="text-xs text-amber-300 bg-amber-950/40 border border-amber-500/40 rounded-lg p-2.5 mb-4">
+              {language === 'bn'
+                ? 'গেস্ট অ্যাকাউন্টে ভিডিও কল গ্রহণ করা যায় না। ভিডিও কল করতে ফ্রি অ্যাকাউন্ট তৈরি করুন।'
+                : 'Guest accounts cannot accept video calls. Register a free account to unlock video calls.'}
+            </p>
+          ) : (
+            <p className="text-xs text-slate-400 mb-4">
+              {language === 'bn'
+                ? 'একটি নতুন কল এসেছে। রিসিভ করতে সম্মতি দিন।'
+                : 'Incoming 1-on-1 WebRTC call session. Click Accept to establish peer connection.'}
+            </p>
+          )}
 
           <div className="flex items-center gap-2">
-            <Button
-              variant="accent"
-              size="md"
-              className="flex-1 bg-emerald-600 hover:bg-emerald-500"
-              onClick={handleAcceptIncomingCall}
-            >
-              <PhoneCall className="w-4 h-4 mr-1.5" />
-              <span>{language === 'bn' ? 'গ্রহণ করুন' : 'Accept'}</span>
-            </Button>
+            {user.isGuest && incomingCall.mediaKind === 'video' ? (
+              <Button
+                variant="primary"
+                size="md"
+                className="flex-1"
+                onClick={() => {
+                  setIncomingCall(null);
+                  router?.navigate('/user/register');
+                }}
+              >
+                <UserPlus className="w-4 h-4 mr-1.5" />
+                <span>{language === 'bn' ? 'রেজিস্টার করুন' : 'Register'}</span>
+              </Button>
+            ) : (
+              <Button
+                variant="accent"
+                size="md"
+                className="flex-1 bg-emerald-600 hover:bg-emerald-500"
+                onClick={handleAcceptIncomingCall}
+              >
+                <PhoneCall className="w-4 h-4 mr-1.5" />
+                <span>{language === 'bn' ? 'গ্রহণ করুন' : 'Accept'}</span>
+              </Button>
+            )}
             <Button
               variant="danger"
               size="md"

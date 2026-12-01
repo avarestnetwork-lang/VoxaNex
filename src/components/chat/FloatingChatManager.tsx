@@ -78,6 +78,7 @@ export const FloatingChatWindowView: React.FC<{ window: FloatingChatWindow }> = 
           nickname: win.partnerNickname,
           avatar: win.partnerAvatar,
           gender: win.partnerGender,
+          isGuest: win.partnerIsGuest,
         }}
         currentUser={{
           id: user.id,
