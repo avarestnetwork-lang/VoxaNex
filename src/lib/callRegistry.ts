@@ -272,7 +272,7 @@ export async function fetchParticipantCallCapabilities(
             activeGuestSession: false,
             nickname: r.nickname || 'User',
             avatar: r.avatar_url || '👤',
-            audioCallEnabled: r.audio_call_enabled === true,
+            audioCallEnabled: r.audio_call_enabled !== false,
             videoCallEnabled: r.video_call_enabled === true,
           },
         };

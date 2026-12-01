@@ -98,7 +98,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return {
           ...parsed,
           isGuest,
-          audioCallEnabled: parsed?.audioCallEnabled === true,
+          audioCallEnabled: parsed?.audioCallEnabled !== false,
           videoCallEnabled: isGuest ? false : parsed?.videoCallEnabled === true,
         };
       }
@@ -225,7 +225,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           is18Verified: Boolean(check.session?.is18Verified),
           ageDeclarationAccepted: Boolean(check.session?.ageDeclarationAccepted),
           gender: check.session?.gender as UserGender,
-          audioCallEnabled: true,
+          audioCallEnabled: prev.audioCallEnabled !== false,
           videoCallEnabled: false,
         }));
         setHasActiveSession(true);
