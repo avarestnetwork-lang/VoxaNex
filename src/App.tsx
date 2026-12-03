@@ -51,7 +51,9 @@ const AppRoutes: React.FC = () => {
   const { currentRoute, params } = useRouter();
   const { isLoading, hasActiveSession } = useAuth();
 
-  if (isLoading) {
+  const isAdminRoute = currentRoute === '/admin' || currentRoute.startsWith('/admin/');
+
+  if (isLoading && !isAdminRoute) {
     return (
       <div className="flex items-center justify-center min-h-screen">
         <div className="text-slate-500 font-medium">Loading ChatLustora...</div>
@@ -106,6 +108,20 @@ const AppRoutes: React.FC = () => {
         return <AdminLoginPage />;
       case '/admin':
       case '/admin/dashboard':
+      case '/admin/overview':
+      case '/admin/members':
+      case '/admin/moderators':
+      case '/admin/super-users':
+      case '/admin/bans':
+      case '/admin/reports':
+      case '/admin/broadcasts':
+      case '/admin/dating':
+      case '/admin/shop':
+      case '/admin/blog-forum':
+      case '/admin/ads':
+      case '/admin/settings':
+      case '/admin/health':
+      case '/admin/audit-logs':
         return (
           <AdminRouteGuard>
             <AdminDashboardPage />
@@ -145,6 +161,14 @@ const AppRoutes: React.FC = () => {
     }
   };
 
+  if (isAdminRoute) {
+    return (
+      <div className="min-h-screen bg-[#080D18] text-slate-100 antialiased overflow-x-clip max-w-full">
+        {renderCurrentPage()}
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors overflow-x-clip max-w-full">
       {/* Top Brand Accent Line */}
@@ -158,6 +182,20 @@ const AppRoutes: React.FC = () => {
   );
 };
 
+const PublicWidgets: React.FC = () => {
+  const { currentRoute } = useRouter();
+  if (currentRoute === '/admin' || currentRoute.startsWith('/admin/')) {
+    return null;
+  }
+  return (
+    <>
+      <FloatingChatManager />
+      <CentralizedAdCoordinator />
+      <AdSenseScriptLoader />
+    </>
+  );
+};
+
 export default function App() {
   return (
     <LanguageProvider>
@@ -168,9 +206,7 @@ export default function App() {
               <PrivateChatProvider>
                 <ConsentProvider>
                   <AppRoutes />
-                  <FloatingChatManager />
-                  <CentralizedAdCoordinator />
-                  <AdSenseScriptLoader />
+                  <PublicWidgets />
                 </ConsentProvider>
               </PrivateChatProvider>
             </ThemeProvider>

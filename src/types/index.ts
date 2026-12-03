@@ -80,7 +80,7 @@ export interface UserProfile {
   notificationSounds: boolean;
   audioCallEnabled?: boolean;
   videoCallEnabled?: boolean;
-  role?: 'user' | 'moderator' | 'admin';
+  role?: 'user' | 'moderator' | 'super_user' | 'admin';
   createdAt: string;
 }
 
@@ -541,3 +541,133 @@ export type BroadcastSessionStatus =
   | 'unavailable'
   | 'error'
   | 'autoplay_blocked';
+
+export type AdminSectionId =
+  | 'overview'
+  | 'members'
+  | 'moderators'
+  | 'super-users'
+  | 'bans'
+  | 'reports'
+  | 'broadcasts'
+  | 'dating'
+  | 'shop'
+  | 'blog-forum'
+  | 'ads'
+  | 'settings'
+  | 'health'
+  | 'audit-logs';
+
+export interface AdminSessionUser {
+  username: string;
+  role: 'admin';
+  sessionStatus?: string;
+  issuedAt?: string;
+  expiresAt?: string;
+}
+
+export interface AdminMemberRecord {
+  id: string;
+  nickname: string;
+  email?: string | null;
+  avatar: string;
+  bio: string;
+  role: 'user' | 'moderator' | 'super_user' | 'admin';
+  accountStatus: 'active' | 'deactivated' | 'banned' | 'suspended';
+  is18Verified: boolean;
+  ageVerificationStatus?: string;
+  safeFilterEnabled: boolean;
+  notificationSounds: boolean;
+  audioCallEnabled: boolean;
+  videoCallEnabled: boolean;
+  onlineVisibility: string;
+  allowDiscoverability: boolean;
+  allowDirectMessages: string;
+  deletedAt: string | null;
+  deactivatedAt?: string | null;
+  deactivatedBy?: string | null;
+  deactivationReason?: string | null;
+  createdAt: string | null;
+  updatedAt?: string | null;
+  lastSignInAt?: string | null;
+  emailConfirmedAt?: string | null;
+  invitedAt?: string | null;
+  activeRestriction?: UserRestrictionRecord | null;
+}
+
+export interface AdminAuditEntry {
+  id: string;
+  actorId: string;
+  actorNickname: string;
+  actorRole: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details?: Record<string, any>;
+  timestamp: string;
+}
+
+export interface AdminOverviewResponse {
+  success: boolean;
+  dbAvailable: boolean;
+  counts: {
+    totalMembers: number | null;
+    activeMembers: number | null;
+    deactivatedMembers: number | null;
+    suspendedOrBannedCount: number | null;
+    activeModerators: number | null;
+    superUsersCount: number | null;
+    pendingReports: number | null;
+    pendingAppeals: number | null;
+    activeBroadcasts: number | null;
+  };
+  recentActivity: AdminAuditEntry[];
+  capabilities: Record<string, boolean>;
+  unavailableModules: Array<{ id: string; label: string; reason: string }>;
+}
+
+export interface AdminHealthResponse {
+  success: boolean;
+  checkedAt: string;
+  overallStatus: 'operational' | 'degraded';
+  services: {
+    worker: { ok: boolean; status: string; environment: string };
+    supabaseDb: { configured: boolean; ok: boolean; status: string; latencyMs: number | null; httpStatus: number | null };
+    supabaseAuthAdmin: { configured: boolean; ok: boolean; status: string; latencyMs: number | null; httpStatus: number | null };
+    realtimeSfu: { configured: boolean; status: string };
+    r2MediaStorage: { configured: boolean; status: string };
+    guestSigningSecret: { configured: boolean; status: string };
+  };
+  schemaChecks: {
+    profilesAccountStatusColumn: boolean;
+    moderatorAssignmentsTable: boolean;
+    superUserRoleEnum: boolean;
+    migrationRequired: boolean;
+    migrationFile: string;
+  };
+}
+
+export interface AdminModeratorRecord {
+  id: string;
+  userId: string;
+  username: string;
+  nickname: string;
+  email?: string | null;
+  avatar: string;
+  roomId: string;
+  gender: string;
+  status: 'active' | 'suspended' | 'revoked';
+  role: string;
+  accountStatus: string;
+  assignedBy?: string | null;
+  assignedAt: string;
+  suspendedBy?: string | null;
+  suspendedAt?: string | null;
+  suspendReason?: string | null;
+}
+
+export interface AdminBroadcastItem extends RoomBroadcast {
+  endedReason?: string;
+}
+
+

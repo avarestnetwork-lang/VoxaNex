@@ -356,7 +356,13 @@ export const authService = {
 
       // Retrieve full profile from database and merge auth metadata
       const profile = await this.getProfile(data.user.id, data.user);
-      return { success: true, user: profile || undefined };
+      if (!profile) {
+        return {
+          success: false,
+          error: 'Your account has been deactivated or suspended. Please contact an administrator.',
+        };
+      }
+      return { success: true, user: profile };
     } catch (err: any) {
       return { success: false, error: sanitizeAuthError(err) };
     }
@@ -675,6 +681,17 @@ export const authService = {
       }
 
       if (!data) return null;
+
+      const standingStatus = typeof data.account_status === 'string' ? data.account_status.toLowerCase() : 'active';
+      if (data.deleted_at || standingStatus === 'deactivated' || standingStatus === 'banned') {
+        clearPersistedMemberAgeDeclaration();
+        try {
+          await supabase.auth.signOut({ scope: 'local' });
+        } catch {
+          // Best-effort local sign-out for deactivated/banned accounts
+        }
+        return null;
+      }
 
       const isDb18Verified = Boolean(data.is_18_verified);
       return {

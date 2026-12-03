@@ -1,6 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect } from 'react';
 import { useRouter } from '../../context/RouterContext';
-import { ShieldAlert, Lock, Loader2 } from 'lucide-react';
+import { Lock, Loader2, Shield } from 'lucide-react';
+import type { AdminSessionUser } from '../../types';
+
+interface AdminSessionContextValue {
+  adminUser: AdminSessionUser | null;
+}
+
+const AdminSessionContext = createContext<AdminSessionContextValue>({ adminUser: null });
+
+export const useAdminSession = (): AdminSessionContextValue => useContext(AdminSessionContext);
 
 interface AdminRouteGuardProps {
   children: React.ReactNode;
@@ -10,6 +19,7 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) =>
   const { navigate } = useRouter();
   const [checking, setChecking] = useState(true);
   const [authorized, setAuthorized] = useState(false);
+  const [adminUser, setAdminUser] = useState<AdminSessionUser | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -25,25 +35,35 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) =>
         if (res.ok) {
           const data = (await res.json().catch(() => ({}))) as {
             success?: boolean;
-            user?: { role?: string };
+            user?: AdminSessionUser;
           };
           if (data.success && data.user?.role === 'admin') {
+            setAdminUser({
+              username: data.user.username || 'Admin',
+              role: 'admin',
+              sessionStatus: data.user.sessionStatus || 'active',
+              issuedAt: data.user.issuedAt,
+              expiresAt: data.user.expiresAt,
+            });
             setAuthorized(true);
           } else {
             setAuthorized(false);
+            setAdminUser(null);
             navigate('/admin/login');
           }
         } else {
           setAuthorized(false);
+          setAdminUser(null);
           if (res.status === 401 || res.status === 403) {
             navigate('/admin/login');
           } else {
             setErrorMsg('Unable to verify administrator session.');
           }
         }
-      } catch (err) {
+      } catch {
         if (!isMounted) return;
         setAuthorized(false);
+        setAdminUser(null);
         setErrorMsg('Network error while checking authorization status.');
       } finally {
         if (isMounted) {
@@ -60,34 +80,39 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) =>
 
   if (checking) {
     return (
-      <div className="min-h-[70vh] flex flex-col items-center justify-center p-6 bg-slate-950 text-slate-100">
-        <div className="flex items-center gap-3 p-6 bg-[#0c1222] border border-slate-800 rounded-2xl shadow-xl">
-          <Loader2 className="w-5 h-5 text-rose-500 animate-spin" />
-          <span className="text-xs font-mono font-medium text-slate-300">
-            Verifying Cryptographic Admin Session...
+      <div className="min-h-screen flex flex-col items-center justify-center p-6 bg-[#080D18] text-slate-100">
+        <div className="flex items-center gap-3 px-6 py-4 bg-[#0D1526] border border-slate-800/80 rounded-lg">
+          <Loader2 className="w-4 h-4 text-violet-400 animate-spin" />
+          <span className="text-xs font-mono text-slate-300">
+            Verifying Administrator Session...
           </span>
         </div>
       </div>
     );
   }
 
-  if (!authorized) {
+  if (!authorized || !adminUser) {
     return (
-      <div className="min-h-[70vh] flex items-center justify-center p-6 bg-slate-950 text-slate-100">
-        <div className="max-w-md w-full p-8 bg-[#0c1222] border border-rose-900/60 rounded-2xl shadow-2xl text-center space-y-4">
-          <div className="w-12 h-12 rounded-full bg-rose-950 text-rose-400 flex items-center justify-center mx-auto border border-rose-800">
-            <Lock className="w-6 h-6" />
+      <div className="min-h-screen flex items-center justify-center p-6 bg-[#080D18] text-slate-100">
+        <div className="max-w-md w-full p-8 bg-[#0D1526] border border-rose-900/50 rounded-lg text-center space-y-4">
+          <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded border border-rose-800/60 bg-rose-950/50 text-rose-300 text-[11px] font-mono">
+            <Shield className="w-3.5 h-3.5" />
+            <span>ADMIN ACCESS REQUIRED</span>
           </div>
-          <h2 className="text-xl font-bold text-white">Access Denied</h2>
+          <div className="w-11 h-11 rounded-lg bg-rose-950/70 text-rose-400 flex items-center justify-center mx-auto border border-rose-800/60">
+            <Lock className="w-5 h-5" />
+          </div>
+          <h2 className="text-lg font-bold text-white">Access Denied</h2>
           <p className="text-xs text-slate-400 leading-relaxed">
-            {errorMsg || 'You must be authenticated as an authorized administrator to view this console.'}
+            {errorMsg || 'You must authenticate with a verified administrator session to enter this control center.'}
           </p>
           <div className="pt-2">
             <button
+              type="button"
               onClick={() => navigate('/admin/login')}
-              className="px-5 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs rounded-xl transition-all cursor-pointer shadow-lg shadow-rose-600/20"
+              className="px-5 py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-semibold text-xs rounded-lg transition-colors cursor-pointer"
             >
-              Go to Admin Login
+              Sign In to Admin Console
             </button>
           </div>
         </div>
@@ -95,5 +120,9 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) =>
     );
   }
 
-  return <>{children}</>;
+  return (
+    <AdminSessionContext.Provider value={{ adminUser }}>
+      {children}
+    </AdminSessionContext.Provider>
+  );
 };

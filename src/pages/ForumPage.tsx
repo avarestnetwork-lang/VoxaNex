@@ -118,7 +118,7 @@ export const ForumPage: React.FC = () => {
       authorId: user.id,
       authorNickname: user.nickname,
       authorAvatar: user.avatar,
-      authorRole: user.role || (user.email?.includes('admin') ? 'admin' : 'user'),
+      authorRole: user.role === 'super_user' ? 'user' : user.role || (user.email?.includes('admin') ? 'admin' : 'user'),
       title: newTitle.trim(),
       category: newCategory,
       categoryLabel: catLabels[newCategory],
@@ -148,7 +148,7 @@ export const ForumPage: React.FC = () => {
       authorId: user.id,
       authorNickname: user.nickname,
       authorAvatar: user.avatar,
-      authorRole: user.role || 'user',
+      authorRole: user.role === 'super_user' ? 'user' : user.role || 'user',
       content: replyContent.trim(),
     });
 

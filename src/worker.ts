@@ -38,6 +38,10 @@ import {
   ALLOWED_SIGNAL_TYPES,
   AllowedSignalType,
 } from './lib/callRegistry';
+import {
+  handleWorkerAdminGovernanceRoute,
+  recordAdminAuditLog,
+} from './lib/adminGovernance';
 
 /**
  * ChatLustora Cloudflare Workers Edge Entrypoint
@@ -899,6 +903,110 @@ async function fetchMemberProfile(
     console.error('[Worker] Error fetching member profile:', err);
   }
   return fallback;
+}
+
+async function enforceActiveAccountStanding(
+  verifiedUserId: string,
+  isGuestCaller: boolean,
+  dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string },
+  scope: 'all' | 'rooms' | 'direct_messages' | 'matching' | 'calls' = 'all'
+): Promise<Response | null> {
+  if (!dbEnv.supabaseUrl || !dbEnv.supabaseServiceKey || !verifiedUserId) {
+    return null;
+  }
+
+  const serviceHeaders = {
+    apikey: dbEnv.supabaseServiceKey,
+    Authorization: `Bearer ${dbEnv.supabaseServiceKey}`,
+  };
+
+  // 1. Registered members: check soft deactivation (deleted_at) and account_status
+  if (!isGuestCaller) {
+    try {
+      let profRes = await fetch(
+        `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=id,deleted_at,account_status`,
+        { headers: serviceHeaders }
+      );
+      if (!profRes.ok) {
+        const errText = await profRes.text().catch(() => '');
+        if (isMissingColumnError(profRes.status, errText, 'account_status')) {
+          profRes = await fetch(
+            `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=id,deleted_at`,
+            { headers: serviceHeaders }
+          );
+        }
+      }
+      if (profRes.ok) {
+        const rows: any = await profRes.json().catch(() => []);
+        if (Array.isArray(rows) && rows.length === 1) {
+          const prof = rows[0];
+          if (prof?.deleted_at || prof?.account_status === 'deactivated') {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'ACCOUNT_DEACTIVATED',
+                error: 'Forbidden: Account has been deactivated.',
+              },
+              403
+            );
+          }
+          if (prof?.account_status === 'banned') {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'ACCOUNT_BANNED',
+                error: 'Forbidden: Account is permanently banned.',
+              },
+              403
+            );
+          }
+        }
+      }
+    } catch {
+      // Non-fatal in minimal test mocks
+    }
+  }
+
+  // 2. Check active sanctions in public.user_restrictions
+  try {
+    const restrRes = await fetch(
+      `${dbEnv.supabaseUrl}/rest/v1/user_restrictions?user_id=eq.${encodeURIComponent(verifiedUserId)}&active=eq.true&select=restriction_type,scope,expires_at`,
+      { headers: serviceHeaders }
+    );
+    if (restrRes.ok) {
+      const rows: any = await restrRes.json().catch(() => []);
+      const nowMs = Date.now();
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (!r) continue;
+          if (r.expires_at) {
+            const expMs = new Date(r.expires_at).getTime();
+            if (Number.isFinite(expMs) && expMs <= nowMs) continue;
+          }
+          const rScope = String(r.scope || 'all').toLowerCase();
+          if (rScope !== 'all' && rScope !== scope) continue;
+          const rType = String(r.restriction_type || '').toLowerCase();
+          if (rType === 'banned_permanent' || rType === 'muted' || rType.startsWith('suspended')) {
+            return jsonResponse(
+              {
+                success: false,
+                code: 'ACCOUNT_RESTRICTED',
+                error:
+                  rType === 'banned_permanent'
+                    ? 'Forbidden: Account is permanently banned.'
+                    : `Forbidden: Account is currently restricted (${rType}).`,
+              },
+              403
+            );
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal in minimal test mocks
+  }
+
+  return null;
 }
 
 // Global in-memory maps for Edge instance
@@ -2275,6 +2383,9 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             user: {
               username: verify.payload.sub,
               role: 'admin',
+              sessionStatus: 'active',
+              issuedAt: verify.payload.iat ? new Date(verify.payload.iat).toISOString() : undefined,
+              expiresAt: verify.payload.exp ? new Date(verify.payload.exp).toISOString() : undefined,
             },
           },
           200,
@@ -2294,6 +2405,26 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
 
         const csrfError = validateAdminCsrf(request, url, env);
         if (csrfError) return csrfError;
+
+        const logoutToken = extractAdminTokenFromRequest(request);
+        const logoutVerify = await verifyAdminTokenDetailed(logoutToken, env.JWT_SECRET);
+        if (logoutVerify.valid && baseSupabaseUrl && supabaseServiceKey) {
+          const actorName = String(logoutVerify.payload?.sub || 'Admin');
+          const auditPromise = recordAdminAuditLog(
+            baseSupabaseUrl,
+            supabaseServiceKey,
+            actorName,
+            'admin_logout',
+            'admin_session',
+            actorName,
+            { method: 'manual_logout' }
+          );
+          if (ctx?.waitUntil) {
+            ctx.waitUntil(auditPromise);
+          } else {
+            await auditPromise;
+          }
+        }
 
         const cookie = `admin_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
         return jsonResponse({ success: true }, 200, adminNoStoreHeaders({ 'Set-Cookie': cookie }));
@@ -2363,6 +2494,30 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         }
       };
 
+      // Delegate Control Center Governance Routes (Overview, Health, Members, Moderators, Super Users, Broadcasts, Immutable Audit Logs)
+      const governanceRes = await handleWorkerAdminGovernanceRoute(request, url, normalizedAdminPath, {
+        baseSupabaseUrl,
+        supabaseServiceKey,
+        supabaseAnonKey,
+        verifiedAdminUsername,
+        isDevMode,
+        env,
+        getSettings: () => workerPlatformSettings,
+        setSettings: (next) => {
+          workerPlatformSettings = next;
+        },
+        onBroadcastEnded: (roomId, broadcastId, reason) => {
+          broadcastToRoom(roomId, 'broadcast_ended', {
+            broadcastId,
+            roomId,
+            reason,
+          });
+        },
+      });
+      if (governanceRes) {
+        return governanceRes;
+      }
+
       // GET /api/admin/settings & POST /api/admin/settings
       if (normalizedAdminPath === '/api/admin/settings') {
         if (request.method === 'GET') {
@@ -2419,26 +2574,6 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           return jsonResponse({ success: true, settings: workerPlatformSettings }, 200, adminNoStoreHeaders());
         }
         return jsonResponse({ success: false, error: 'Method Not Allowed' }, 405, adminNoStoreHeaders({ Allow: 'GET, POST' }));
-      }
-
-      // GET /api/admin/moderators, POST /api/admin/moderators, DELETE /api/admin/moderators/:id
-      // (Phase 2 scope boundary: return read-only empty list on GET, explicit 501 on mutations)
-      if (
-        normalizedAdminPath === '/api/admin/moderators' ||
-        /^\/api\/admin\/moderators\/[^/]+$/.test(normalizedAdminPath)
-      ) {
-        if (normalizedAdminPath === '/api/admin/moderators' && request.method === 'GET') {
-          return jsonResponse(
-            { success: true, moderators: [], phase2Pending: true },
-            200,
-            adminNoStoreHeaders()
-          );
-        }
-        return jsonResponse(
-          { success: false, error: 'Moderator account management is scheduled for Phase 2.' },
-          501,
-          adminNoStoreHeaders()
-        );
       }
 
       // GET /api/admin/age-assurance/config & POST /api/admin/age-assurance/revoke
@@ -2805,33 +2940,6 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
       }
 
-      // GET /api/admin/audit-logs
-      if (normalizedAdminPath === '/api/admin/audit-logs' && request.method === 'GET') {
-        if (!hasSupabaseAdminDb) {
-          if (isDevMode) {
-            return jsonResponse({ success: true, auditLogs: [], logs: [] }, 200, adminNoStoreHeaders());
-          }
-          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
-        }
-        const dbRes = await supabaseAdminFetch('moderation_audit_logs?select=*&order=created_at.desc&limit=100');
-        if (!dbRes.ok) {
-          return jsonResponse({ success: false, error: 'Failed to load audit logs.' }, 502, adminNoStoreHeaders());
-        }
-        const rows = (await dbRes.json().catch(() => [])) as any[];
-        const auditLogs = (Array.isArray(rows) ? rows : []).map((row) => ({
-          id: row.id,
-          actorId: row.actor_id,
-          actorNickname: row.actor_nickname,
-          actorRole: row.actor_role,
-          action: row.action,
-          targetType: row.target_type,
-          targetId: row.target_id,
-          details: row.details || {},
-          timestamp: row.created_at,
-        }));
-        return jsonResponse({ success: true, auditLogs, logs: auditLogs }, 200, adminNoStoreHeaders());
-      }
-
       // GET /api/admin/media & DELETE /api/admin/media/:id
       if (normalizedAdminPath === '/api/admin/media' && request.method === 'GET') {
         if (!hasSupabaseAdminDb) {
@@ -3099,6 +3207,14 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
       if ('errorResponse' in authResult) {
         return authResult.errorResponse;
       }
+
+      const uploadStandingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        authResult.isGuestCaller,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (uploadStandingBlock) return uploadStandingBlock;
 
       if (!env?.CHAT_MEDIA) {
         return jsonResponse({
@@ -4159,6 +4275,14 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
 
           const { verifiedUserId, isGuestCaller, guestSession } = authResult;
 
+          const roomStandingBlock = await enforceActiveAccountStanding(
+            verifiedUserId,
+            isGuestCaller,
+            { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+            'rooms'
+          );
+          if (roomStandingBlock) return roomStandingBlock;
+
           // 2. Validate senderType
           const senderType = clientSenderType || 'guest';
           if (!['registered', 'guest'].includes(senderType)) {
@@ -4841,6 +4965,14 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         if (!verifiedUserId || !callerType) {
           return jsonResponse({ success: false, error: 'Unauthorized: Authentication required.' }, 401);
         }
+
+        const convCreateStandingBlock = await enforceActiveAccountStanding(
+          verifiedUserId,
+          callerType === 'guest',
+          { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+          'direct_messages'
+        );
+        if (convCreateStandingBlock) return convCreateStandingBlock;
 
         const body: any = await request.json().catch(() => ({}));
         const { userId: bodyUserId, partnerId } = body || {};
@@ -5569,6 +5701,14 @@ async function authorizeConversationAccess(
           }
 
           const { verifiedUserId, isGuestCaller, guestSession } = authResult;
+
+          const dmStandingBlock = await enforceActiveAccountStanding(
+            verifiedUserId,
+            isGuestCaller,
+            { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+            'direct_messages'
+          );
+          if (dmStandingBlock) return dmStandingBlock;
 
           // 2. Validate senderType
           const clientSenderType = body?.senderType;
@@ -6625,6 +6765,14 @@ async function authorizeConversationAccess(
           error: 'Forbidden: Profile updates via this endpoint are restricted to registered members.',
         }, 403);
       }
+
+      const profileStandingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        false,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (profileStandingBlock) return profileStandingBlock;
 
       try {
         const body: any = await request.json();
@@ -7787,6 +7935,14 @@ async function authorizeConversationAccess(
       if (authResult.isGuestCaller) {
         return jsonResponse({ success: false, error: 'Guests cannot start a room live broadcast.' }, 403);
       }
+
+      const bcastStandingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        false,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (bcastStandingBlock) return bcastStandingBlock;
 
       try {
         const body: any = await request.json();

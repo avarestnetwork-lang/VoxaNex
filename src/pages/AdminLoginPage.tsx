@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useRouter } from '../context/RouterContext';
-import { Shield, Lock, User, Key, AlertTriangle, ArrowRight, CheckCircle2 } from 'lucide-react';
+import { Shield, Lock, User, Key, AlertTriangle, ArrowRight } from 'lucide-react';
 
 export const AdminLoginPage: React.FC = () => {
   const { navigate } = useRouter();
@@ -22,6 +22,7 @@ export const AdminLoginPage: React.FC = () => {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         credentials: 'same-origin',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
         },
@@ -37,10 +38,9 @@ export const AdminLoginPage: React.FC = () => {
       if (!res.ok || !data.success) {
         setError(data.error || 'Authentication failed. Invalid administrator credentials.');
       } else {
-        // Successfully logged in
-        navigate('/admin/dashboard');
+        navigate('/admin/overview');
       }
-    } catch (err) {
+    } catch {
       setPassword('');
       setError('Connection error. Unable to reach authentication server.');
     } finally {
@@ -49,34 +49,31 @@ export const AdminLoginPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-[80vh] flex items-center justify-center px-4 py-12 bg-slate-950 text-slate-100">
-      <div className="w-full max-w-md space-y-8 p-8 bg-[#0c1222] border border-slate-800 rounded-2xl shadow-2xl">
-        {/* Header Badge & Title */}
-        <div className="text-center space-y-3">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-rose-950/60 border border-rose-800/60 text-rose-300 text-xs font-mono font-semibold">
-            <Shield className="w-3.5 h-3.5 text-rose-400" />
-            <span>Restricted Operations Console</span>
+    <div className="min-h-screen flex items-center justify-center px-4 py-12 bg-[#080D18] text-slate-100">
+      <div className="w-full max-w-md space-y-7 p-8 bg-[#0D1526] border border-slate-800/90 rounded-lg">
+        <div className="space-y-3">
+          <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded bg-violet-950/60 border border-violet-700/50 text-violet-300 text-[11px] font-mono font-semibold">
+            <Shield className="w-3.5 h-3.5 text-violet-400" />
+            <span>CHATLUSTORA OPS CONSOLE</span>
           </div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">
-            Administrator Authentication
+          <h1 className="text-xl font-bold tracking-tight text-white">
+            Administrator Sign In
           </h1>
-          <p className="text-xs text-slate-400 max-w-sm mx-auto">
-            Authorized administrators only. All access attempts are logged and audited.
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Restricted governance and platform control console. Authenticated administrators only; all session events are recorded in immutable audit logs.
           </p>
         </div>
 
-        {/* Error Banner */}
         {error && (
-          <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-800/80 text-rose-200 text-xs flex items-start gap-3 animate-in fade-in">
+          <div className="p-3.5 rounded-lg bg-rose-950/50 border border-rose-800/70 text-rose-200 text-xs flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             <div className="leading-relaxed">{error}</div>
           </div>
         )}
 
-        {/* Login Form */}
-        <form onSubmit={handleSubmit} className="space-y-5">
+        <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
+            <label className="block text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
               Administrator Username
             </label>
             <div className="relative">
@@ -87,16 +84,16 @@ export const AdminLoginPage: React.FC = () => {
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="Enter admin username..."
+                placeholder="Enter administrator username"
                 required
                 autoComplete="username"
-                className="w-full pl-10 pr-4 py-2.5 bg-[#101729] border border-slate-700/80 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500 transition-all"
+                className="w-full pl-10 pr-4 py-2.5 bg-[#080D18] border border-slate-700/80 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-violet-500 focus:ring-1 focus:ring-violet-500 transition-colors"
               />
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
+            <label className="block text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
               Administrator Password
             </label>
             <div className="relative">
@@ -107,10 +104,10 @@ export const AdminLoginPage: React.FC = () => {
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••••••••••"
+                placeholder="Enter password"
                 required
                 autoComplete="current-password"
-                className="w-full pl-10 pr-4 py-2.5 bg-[#101729] border border-slate-700/80 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500 transition-all"
+                className="w-full pl-10 pr-4 py-2.5 bg-[#080D18] border border-slate-700/80 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-violet-500 focus:ring-1 focus:ring-violet-500 transition-colors"
               />
             </div>
           </div>
@@ -118,23 +115,22 @@ export const AdminLoginPage: React.FC = () => {
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-rose-600 to-orange-600 hover:from-rose-500 hover:to-orange-500 text-white font-bold text-xs tracking-wide shadow-lg shadow-rose-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+            className="w-full py-2.5 px-4 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold text-xs tracking-wide flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
           >
             {loading ? (
               <span>Authenticating Session...</span>
             ) : (
               <>
-                <span>Authenticate & Open Dashboard</span>
+                <span>Authenticate & Open Console</span>
                 <ArrowRight className="w-4 h-4" />
               </>
             )}
           </button>
         </form>
 
-        {/* Security Warning Notice */}
-        <div className="pt-4 border-t border-slate-800/80 text-center text-[11px] text-slate-500 flex items-center justify-center gap-1.5">
-          <Lock className="w-3.5 h-3.5 text-slate-500" />
-          <span>Protected with HTTP-Only secure cookies & strict rate limiting</span>
+        <div className="pt-4 border-t border-slate-800/80 text-[11px] text-slate-500 flex items-center gap-2">
+          <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          <span>HttpOnly strict session cookies with cryptographic HMAC verification</span>
         </div>
       </div>
     </div>

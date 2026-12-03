@@ -14,6 +14,7 @@ import {
   cleanupExpiredSessions,
 } from './src/server/guestSessionManager';
 import { adminAuthMiddleware, parseCookies } from './src/server/adminAuthMiddleware';
+import { handleWorkerAdminGovernanceRoute, recordAdminAuditLog } from './src/lib/adminGovernance';
 import {
   registerRoomStream,
   registerConversationStream,
@@ -1599,13 +1600,54 @@ export function createExpressApp(dbEnvOverride?: {
   const loginAttemptsMap = new Map<string, { count: number; resetAt: number }>();
   const defaultModHash = bcrypt.hashSync('mod123456', 10);
 
+  const validateExpressAdminCsrf = (req: express.Request, res: express.Response): boolean => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+    const cookies = parseCookies(req.headers.cookie);
+    if (!cookies['admin_token']) return true;
+    const origin = (req.headers.origin as string | undefined) || '';
+    const referer = (req.headers.referer as string | undefined) || '';
+    const host = (req.headers.host as string | undefined) || 'localhost:3000';
+    const expectedOrigin = `http://${host}`;
+    const expectedHttpsOrigin = `https://${host}`;
+    if (origin) {
+      if (origin === expectedOrigin || origin === expectedHttpsOrigin || origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) {
+        return true;
+      }
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.status(403).json({ success: false, error: 'Forbidden: Cross-site request blocked.' });
+      return false;
+    }
+    if (referer) {
+      try {
+        const refOrigin = new URL(referer).origin;
+        if (refOrigin === expectedOrigin || refOrigin === expectedHttpsOrigin || refOrigin.startsWith('http://localhost:') || refOrigin.startsWith('http://127.0.0.1:')) {
+          return true;
+        }
+      } catch {
+        // invalid referer
+      }
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.status(403).json({ success: false, error: 'Forbidden: Invalid referer origin.' });
+      return false;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.status(403).json({ success: false, error: 'Forbidden: Origin header required.' });
+    return false;
+  };
+
   app.get('/api/admin/me', adminAuthMiddleware('moderator'), (req, res) => {
     const adminUser = (req as any).adminUser;
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Pragma', 'no-cache');
     res.json({
       success: true,
       user: {
         username: adminUser?.username || 'admin',
         role: adminUser?.role || 'admin',
+        sessionStatus: 'active',
+        issuedAt: adminUser?.iat ? new Date(adminUser.iat * 1000).toISOString() : undefined,
+        expiresAt: adminUser?.exp ? new Date(adminUser.exp * 1000).toISOString() : undefined,
       },
     });
   });
@@ -1712,8 +1754,33 @@ export function createExpressApp(dbEnvOverride?: {
     }
   });
 
-  app.post('/api/admin/logout', (req, res) => {
+  app.post('/api/admin/logout', async (req, res) => {
+    if (!validateExpressAdminCsrf(req, res)) return;
     res.setHeader('Cache-Control', 'private, no-store');
+    const cookies = parseCookies(req.headers.cookie);
+    const secret = process.env.JWT_SECRET;
+    if (cookies['admin_token'] && secret && baseSupabaseUrl && supabaseServiceKey) {
+      try {
+        const decoded: any = jwt.verify(cookies['admin_token'], secret, {
+          algorithms: ['HS256'],
+          issuer: 'chatlustora-auth',
+          audience: 'chatlustora-admin',
+        });
+        if (decoded?.role === 'admin') {
+          await recordAdminAuditLog(
+            baseSupabaseUrl,
+            supabaseServiceKey,
+            String(decoded.username || 'Admin'),
+            'admin_logout',
+            'admin_session',
+            String(decoded.username || 'Admin'),
+            { method: 'manual_logout' }
+          );
+        }
+      } catch {
+        // Ignore expired/invalid cookie during logout clear
+      }
+    }
     res.clearCookie('admin_token', {
       path: '/',
       httpOnly: true,
@@ -1813,12 +1880,61 @@ export function createExpressApp(dbEnvOverride?: {
     res.json({ success: true });
   });
 
-  app.get('/api/admin/moderators', adminAuthMiddleware('moderator'), (req, res) => {
-    const defaultMods = [
-      { id: 'mod-1', roomId: 'all', userId: 'mod_admin', nickname: 'Global Moderator', assignedAt: new Date().toISOString() },
-    ];
-    res.json({ success: true, moderators: defaultMods });
-  });
+  const bridgeGovernanceToExpress: express.RequestHandler = async (req, res, next) => {
+    if (!validateExpressAdminCsrf(req, res)) return;
+    try {
+      const host = (req.headers.host as string) || 'localhost:3000';
+      const targetUrl = new URL(req.originalUrl, `http://${host}`);
+      const normalizedPath = targetUrl.pathname.replace(/\/+$/, '') || '/';
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === 'string') headers.set(k, v);
+        else if (Array.isArray(v)) headers.set(k, v.join(', '));
+      }
+      const method = req.method.toUpperCase();
+      const hasBody = method !== 'GET' && method !== 'HEAD';
+      const webReq = new Request(targetUrl.toString(), {
+        method,
+        headers,
+        body: hasBody ? JSON.stringify(req.body ?? {}) : undefined,
+      });
+      const adminUser = (req as any).adminUser;
+      const webRes = await handleWorkerAdminGovernanceRoute(webReq, targetUrl, normalizedPath, {
+        baseSupabaseUrl,
+        supabaseServiceKey,
+        supabaseAnonKey,
+        verifiedAdminUsername: String(adminUser?.username || 'Admin'),
+        isDevMode: process.env.NODE_ENV !== 'production',
+        env: process.env,
+        getSettings: () => getPlatformSettings() as any,
+        setSettings: (nextSettings) => {
+          updatePlatformSettings(nextSettings, String(adminUser?.username || 'Admin'));
+        },
+      });
+      if (!webRes) return next();
+      res.setHeader('Cache-Control', 'private, no-store');
+      webRes.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+      const text = await webRes.text();
+      res.status(webRes.status).send(text);
+    } catch {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.status(500).json({ success: false, error: 'Admin governance route failed.' });
+    }
+  };
+
+  app.all('/api/admin/overview', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/health', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/members', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/members/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/moderators', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/moderators/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/super-users', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/super-users/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/broadcasts', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/broadcasts/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/audit-logs*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
 
   // ---------------------------------------------------------------------------
   // PHASE 7: COMMUNITY FORUM ENDPOINTS

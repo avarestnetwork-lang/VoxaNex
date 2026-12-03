@@ -395,7 +395,7 @@ async function runPhase1AdminSecurityTests() {
       );
       check(validSettingsRes.status === 200, 'Same-origin admin POST /api/admin/settings succeeds (200)');
 
-      const phase2ModCreateRes = await worker.fetch(
+      const modInvalidUuidRes = await worker.fetch(
         req(
           '/api/admin/moderators',
           'POST',
@@ -405,7 +405,39 @@ async function runPhase1AdminSecurityTests() {
         baseEnv,
         {}
       );
-      check(phase2ModCreateRes.status === 501, 'Phase 2 moderator creation returns explicit 501 (not implemented in Phase 1)');
+      check(
+        modInvalidUuidRes.status === 400,
+        'Moderator creation requires valid registered member UUID (400 on non-UUID)'
+      );
+
+      // Verify super_user signed token cannot access /api/admin/overview or /api/admin/super-users
+      const superUserToken = await signAdminToken(
+        { sub: 'super1', role: 'super_user', iat: Date.now(), exp: Date.now() + 3600_000 },
+        TEST_SECRET
+      );
+      const superUserAdminRes = await worker.fetch(
+        req('/api/admin/super-users', 'GET', null, { Cookie: `admin_token=${superUserToken}` }),
+        baseEnv,
+        {}
+      );
+      check(
+        superUserAdminRes.status === 403,
+        'Super User role cannot enter Admin governance console (403)'
+      );
+
+      // Verify immutable audit logs reject DELETE/POST/PATCH (405 Method Not Allowed)
+      const auditDeleteRes = await worker.fetch(
+        req('/api/admin/audit-logs/log-1', 'DELETE', null, {
+          Cookie: `admin_token=${adminToken}`,
+          Origin: 'https://chatlustora.com',
+        }),
+        baseEnv,
+        {}
+      );
+      check(
+        auditDeleteRes.status === 405,
+        'Immutable audit logs reject DELETE mutation with 405 Method Not Allowed'
+      );
 
       // Express adminAuthMiddleware CSRF Origin: null test
       process.env.JWT_SECRET = TEST_SECRET;

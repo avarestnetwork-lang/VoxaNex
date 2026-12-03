@@ -24,6 +24,20 @@ export type AppRoute =
   | '/admin'
   | '/admin/login'
   | '/admin/dashboard'
+  | '/admin/overview'
+  | '/admin/members'
+  | '/admin/moderators'
+  | '/admin/super-users'
+  | '/admin/bans'
+  | '/admin/reports'
+  | '/admin/broadcasts'
+  | '/admin/dating'
+  | '/admin/shop'
+  | '/admin/blog-forum'
+  | '/admin/ads'
+  | '/admin/settings'
+  | '/admin/health'
+  | '/admin/audit-logs'
   | '/moderator'
   | '/moderator/login'
   | '/moderator/dashboard'
@@ -130,6 +144,20 @@ function parsePath(pathname: string): { route: AppRoute; params: Record<string, 
     '/admin',
     '/admin/login',
     '/admin/dashboard',
+    '/admin/overview',
+    '/admin/members',
+    '/admin/moderators',
+    '/admin/super-users',
+    '/admin/bans',
+    '/admin/reports',
+    '/admin/broadcasts',
+    '/admin/dating',
+    '/admin/shop',
+    '/admin/blog-forum',
+    '/admin/ads',
+    '/admin/settings',
+    '/admin/health',
+    '/admin/audit-logs',
     '/moderator',
     '/moderator/login',
     '/moderator/dashboard',

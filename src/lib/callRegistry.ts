@@ -623,6 +623,50 @@ async function checkBlocksAndRestrictions(
     // Non-fatal if restrictions table unavailable
   }
 
+  // Check account standing (soft-deactivated / banned) in public.profiles
+  try {
+    const profileStandingUrl =
+      `${db.url}/rest/v1/profiles` +
+      `?id=in.(${encodeURIComponent(initiatorId)},${encodeURIComponent(calleeId)})` +
+      `&select=id,deleted_at,account_status`;
+    let profileStandingRes = await fetch(profileStandingUrl, { headers: getDbHeaders(db.key) });
+    if (!profileStandingRes.ok) {
+      // Pre-migration fallback without account_status
+      const fallbackUrl =
+        `${db.url}/rest/v1/profiles` +
+        `?id=in.(${encodeURIComponent(initiatorId)},${encodeURIComponent(calleeId)})` +
+        `&select=id,deleted_at`;
+      profileStandingRes = await fetch(fallbackUrl, { headers: getDbHeaders(db.key) });
+    }
+    if (profileStandingRes.ok) {
+      const pRows: any = await profileStandingRes.json().catch(() => []);
+      if (Array.isArray(pRows)) {
+        for (const p of pRows) {
+          if (!p) continue;
+          const status = String(p.account_status || 'active').toLowerCase();
+          const isDeactivated = Boolean(p.deleted_at) || status === 'deactivated';
+          const isBanned = status === 'banned';
+          if (isDeactivated || isBanned) {
+            if (p.id === initiatorId) {
+              return {
+                allowed: false,
+                error: isBanned
+                  ? 'Account suspended: Cannot initiate calls.'
+                  : 'Account deactivated: Reactivation required before calling.',
+              };
+            }
+            return {
+              allowed: false,
+              error: 'Participant is unavailable to receive calls.',
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal if profiles table unavailable in stripped test env
+  }
+
   return { allowed: true };
 }
 
