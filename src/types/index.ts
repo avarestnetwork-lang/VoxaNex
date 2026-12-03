@@ -668,8 +668,53 @@ export interface AdminModeratorRecord {
   suspendReason?: string | null;
 }
 
+export interface VideoItem {
+  id: string;
+  uploaderId?: string;
+  uploaderGuestId?: string;
+  uploaderNickname: string;
+  uploaderAvatar?: string;
+  title: string;
+  description: string;
+  categorySlug: string;
+  categoryName?: { en: string; bn: string };
+  videoUrl: string;
+  thumbnailUrl: string;
+  durationSeconds?: number;
+  viewCount: number;
+  status: 'pending_review' | 'published' | 'rejected' | 'takedown';
+  isFeatured?: boolean;
+  isTrending?: boolean;
+  uploaderAttestationAccepted?: boolean;
+  createdAt: string;
+  publishedAt?: string;
+}
+
+export interface VideoCategory {
+  slug: string;
+  name: { en: string; bn: string };
+  description: { en: string; bn: string };
+  icon?: string;
+}
+
 export interface AdminBroadcastItem extends RoomBroadcast {
   endedReason?: string;
+  room_id?: string;
+  broadcaster_user_id?: string;
+  broadcaster_nickname?: string;
+  viewer_count?: number;
+  created_at?: string;
+}
+
+export interface VideoAdSettings {
+  enabled: boolean;
+  vastUrl: string;
+  preRollEnabled: boolean;
+  midRollEnabled: boolean;
+  midRollDelaySeconds: number;
+  postRollEnabled: boolean;
+  skipSeconds: number;
+  frequency: string;
 }
 
 

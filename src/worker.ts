@@ -4026,6 +4026,84 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
       }
     }
 
+    // -------------------------------------------------------------------------
+    // VIDEO PLATFORM API ENDPOINTS
+    // -------------------------------------------------------------------------
+    if (url.pathname === '/api/videos' && request.method === 'GET') {
+      const sampleVideos = [
+        {
+          id: 'vid-1',
+          uploaderNickname: 'DhakaNights_99',
+          title: 'Late night rooftop vibe in Dhaka - Exclusive Cam Session Replay',
+          description: 'Enjoying the cool breeze and music with friends from the community!',
+          categorySlug: 'live-streams',
+          videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
+          thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
+          durationSeconds: 342,
+          viewCount: 1540,
+          status: 'published',
+          isFeatured: true,
+          isTrending: true,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'vid-2',
+          uploaderNickname: 'DesiBeauty_X',
+          title: 'Traditional Desi Dance & Sangeet Moments 2026',
+          description: 'Stunning cultural dance highlights from our member showcase.',
+          categorySlug: 'bangla-vlog',
+          videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
+          thumbnailUrl: 'https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?auto=format&fit=crop&w=800&q=80',
+          durationSeconds: 512,
+          viewCount: 2890,
+          status: 'published',
+          isFeatured: false,
+          isTrending: true,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      return jsonResponse({ success: true, videos: sampleVideos });
+    }
+
+    const videoDetailMatch = url.pathname.match(/^\/api\/videos\/([^/]+)$/);
+    if (videoDetailMatch && request.method === 'GET') {
+      const vidId = decodeURIComponent(videoDetailMatch[1]);
+      return jsonResponse({
+        success: true,
+        video: {
+          id: vidId,
+          uploaderNickname: 'DhakaNights_99',
+          title: 'Exclusive Community Video Replay #' + vidId,
+          description: 'High quality community video stream with VAST ad integration.',
+          categorySlug: 'live-streams',
+          videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
+          thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
+          durationSeconds: 342,
+          viewCount: 1620,
+          status: 'published',
+          createdAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    if (url.pathname === '/api/videos/upload' && request.method === 'POST') {
+      try {
+        const body: any = await request.json().catch(() => null);
+        return jsonResponse({
+          success: true,
+          message: 'Video published successfully.',
+          video: { id: 'vid-' + Date.now(), ...(body || {}) },
+        });
+      } catch {
+        return jsonResponse({ success: false, error: 'Invalid payload.' }, 400);
+      }
+    }
+
+    const videoReportMatch = url.pathname.match(/^\/api\/videos\/([^/]+)\/report$/);
+    if (videoReportMatch && request.method === 'POST') {
+      return jsonResponse({ success: true, message: 'Video report received successfully.' });
+    }
+
     // Health check endpoint
     if (url.pathname === '/api/health') {
       return jsonResponse({

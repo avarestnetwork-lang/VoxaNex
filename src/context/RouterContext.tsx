@@ -52,7 +52,13 @@ export type AppRoute =
   | '/chat/bangla'
   | '/chat/video'
   | '/dating'
-  | '/shop';
+  | '/shop'
+  | '/videos'
+  | '/videos/watch'
+  | '/videos/category'
+  | '/videos/search'
+  | '/videos/upload'
+  | '/videos/creator';
 
 export type NavigationType = 'initial' | 'push' | 'pop';
 
@@ -67,12 +73,21 @@ interface RouterContextType {
 
 const RouterContext = createContext<RouterContextType | undefined>(undefined);
 
-function parsePath(pathname: string): { route: AppRoute; params: Record<string, string> } {
+function parsePath(pathname: string, searchStr?: string): { route: AppRoute; params: Record<string, string> } {
   let path = (pathname || '').split(/[?#]/)[0];
   if (!path || path === '' || path === '/') {
     path = '/';
   } else if (path.endsWith('/')) {
     path = path.replace(/\/+$/, '') || '/';
+  }
+
+  const queryParams: Record<string, string> = {};
+  const search = searchStr || (typeof window !== 'undefined' ? window.location.search : '');
+  if (search) {
+    const sp = new URLSearchParams(search);
+    sp.forEach((val, key) => {
+      queryParams[key] = val;
+    });
   }
 
   // Legacy & Alias Redirects
@@ -118,6 +133,23 @@ function parsePath(pathname: string): { route: AppRoute; params: Record<string, 
   if (path.startsWith('/blog/')) {
     const articleId = path.replace('/blog/', '');
     return { route: '/blog', params: { articleId } };
+  }
+
+  // Handle Video Platform routes
+  if (path === '/videos') return { route: '/videos', params: queryParams };
+  if (path === '/videos/upload') return { route: '/videos/upload', params: queryParams };
+  if (path === '/videos/search') return { route: '/videos/search', params: queryParams };
+  if (path.startsWith('/videos/watch/')) {
+    const videoId = path.replace('/videos/watch/', '');
+    return { route: '/videos/watch', params: { ...queryParams, videoId } };
+  }
+  if (path.startsWith('/videos/category/')) {
+    const categorySlug = path.replace('/videos/category/', '');
+    return { route: '/videos/category', params: { ...queryParams, categorySlug } };
+  }
+  if (path.startsWith('/videos/creator/')) {
+    const creatorSlug = path.replace('/videos/creator/', '');
+    return { route: '/videos/creator', params: { ...queryParams, creatorSlug } };
   }
 
   const validRoutes: AppRoute[] = [
@@ -173,11 +205,18 @@ function parsePath(pathname: string): { route: AppRoute; params: Record<string, 
     '/chat/video',
     '/dating',
     '/shop',
+    '/videos',
+    '/videos/watch',
+    '/videos/category',
+    '/videos/search',
+    '/videos/upload',
+    '/videos/creator',
   ];
 
   if (validRoutes.includes(path as AppRoute)) {
-    return { route: path as AppRoute, params: {} };
+    return { route: path as AppRoute, params: queryParams };
   }
+
 
   return { route: '/', params: {} };
 }

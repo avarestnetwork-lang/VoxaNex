@@ -23,9 +23,7 @@ export const Navbar: React.FC = () => {
   const navItems = [
     { label: language === 'bn' ? 'হোম' : 'Home', route: '/' },
     { label: language === 'bn' ? 'চ্যাট রুম' : 'Rooms', route: '/rooms' },
-    { label: language === 'bn' ? 'ডেটিং ও ফ্লার্টিং' : 'Dating', route: '/dating' },
-    { label: language === 'bn' ? 'ক্যাম' : 'Cam', route: '/chat/video' },
-    { label: language === 'bn' ? 'শপ' : 'Shop', route: '/shop' },
+    { label: language === 'bn' ? 'ভিডিও' : 'Video', route: '/videos' },
     { label: language === 'bn' ? 'ব্লগ' : 'Blog', route: '/blog' },
     { label: language === 'bn' ? 'ফোরাম' : 'Forum', route: '/forum' },
   ];
@@ -146,37 +144,15 @@ export const Navbar: React.FC = () => {
               Rooms
             </button>
             <button
-              onClick={() => handleNav('/dating')}
+              onClick={() => handleNav('/videos')}
               className={`px-3 py-2 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 font-bold ${
-                currentRoute === '/dating'
+                currentRoute === '/videos' || currentRoute.startsWith('/videos/')
                   ? 'text-rose-600 dark:text-rose-400 bg-slate-100 dark:bg-slate-800'
                   : 'text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40'
               }`}
             >
-              <Heart className="w-3.5 h-3.5 fill-rose-500" />
-              Dating
-            </button>
-            <button
-              onClick={() => handleNav('/chat/video')}
-              className={`px-3 py-2 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
-                currentRoute === '/chat/video' || currentRoute === '/av-chat'
-                  ? 'text-rose-600 dark:text-rose-400 bg-slate-100 dark:bg-slate-800'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-              }`}
-            >
               <Video className="w-3.5 h-3.5 text-rose-500" />
-              Cam
-            </button>
-            <button
-              onClick={() => handleNav('/shop')}
-              className={`px-3 py-2 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
-                currentRoute === '/shop'
-                  ? 'text-rose-600 dark:text-rose-400 bg-slate-100 dark:bg-slate-800'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-              }`}
-            >
-              <ShoppingBag className="w-3.5 h-3.5 text-amber-500" />
-              Shop
+              Video
             </button>
             <button
               onClick={() => handleNav('/blog')}

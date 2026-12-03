@@ -46,6 +46,12 @@ import { BanglaChatLandingPage } from './pages/BanglaChatLandingPage';
 import { RoomLandingPage } from './pages/RoomLandingPage';
 import { DatingLandingPage } from './pages/DatingLandingPage';
 import { ShopPage } from './pages/ShopPage';
+import { VideoGalleryPage } from './pages/VideoGalleryPage';
+import { VideoWatchPage } from './pages/VideoWatchPage';
+import { VideoCategoryPage } from './pages/VideoCategoryPage';
+import { VideoSearchPage } from './pages/VideoSearchPage';
+import { VideoUploadPage } from './pages/VideoUploadPage';
+import { CreatorProfilePage } from './pages/CreatorProfilePage';
 
 const AppRoutes: React.FC = () => {
   const { currentRoute, params } = useRouter();
@@ -156,6 +162,18 @@ const AppRoutes: React.FC = () => {
         return <DatingLandingPage />;
       case '/shop':
         return <ShopPage />;
+      case '/videos':
+        return <VideoGalleryPage />;
+      case '/videos/watch':
+        return <VideoWatchPage />;
+      case '/videos/category':
+        return <VideoCategoryPage />;
+      case '/videos/search':
+        return <VideoSearchPage />;
+      case '/videos/upload':
+        return <VideoUploadPage />;
+      case '/videos/creator':
+        return <CreatorProfilePage />;
       default:
         return <LandingPage />;
     }
