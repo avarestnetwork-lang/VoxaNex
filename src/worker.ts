@@ -39,8 +39,12 @@ import {
   AllowedSignalType,
 } from './lib/callRegistry';
 import {
+  buildAuditFailureResponse,
+  GOVERNANCE_MIGRATION_FILE,
   handleWorkerAdminGovernanceRoute,
+  isMissingRelationOrColumnError,
   recordAdminAuditLog,
+  type AdminAuditWriteResult,
 } from './lib/adminGovernance';
 
 /**
@@ -2408,9 +2412,10 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
 
         const logoutToken = extractAdminTokenFromRequest(request);
         const logoutVerify = await verifyAdminTokenDetailed(logoutToken, env.JWT_SECRET);
+        let auditRecorded: boolean | undefined = undefined;
         if (logoutVerify.valid && baseSupabaseUrl && supabaseServiceKey) {
           const actorName = String(logoutVerify.payload?.sub || 'Admin');
-          const auditPromise = recordAdminAuditLog(
+          const auditResult = await recordAdminAuditLog(
             baseSupabaseUrl,
             supabaseServiceKey,
             actorName,
@@ -2419,15 +2424,18 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             actorName,
             { method: 'manual_logout' }
           );
-          if (ctx?.waitUntil) {
-            ctx.waitUntil(auditPromise);
-          } else {
-            await auditPromise;
-          }
+          auditRecorded = auditResult.ok;
         }
 
         const cookie = `admin_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-        return jsonResponse({ success: true }, 200, adminNoStoreHeaders({ 'Set-Cookie': cookie }));
+        return jsonResponse(
+          {
+            success: true,
+            ...(auditRecorded !== undefined ? { auditRecorded } : {}),
+          },
+          200,
+          adminNoStoreHeaders({ 'Set-Cookie': cookie })
+        );
       }
 
       // 4. ALL OTHER /api/admin/* ENDPOINTS: Strict Fail-Closed Admin Gate + CSRF + Native Handlers
@@ -2473,25 +2481,16 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         targetType: string,
         targetId: string,
         details: Record<string, any>
-      ) => {
-        if (!hasSupabaseAdminDb) return;
-        try {
-          await supabaseAdminFetch('moderation_audit_logs', {
-            method: 'POST',
-            headers: { Prefer: 'return=minimal' },
-            body: JSON.stringify({
-              actor_id: verifiedAdminUsername,
-              actor_nickname: verifiedAdminUsername,
-              actor_role: 'admin',
-              action,
-              target_type: targetType,
-              target_id: targetId,
-              details,
-            }),
-          });
-        } catch {
-          // non-fatal best-effort audit write
-        }
+      ): Promise<AdminAuditWriteResult> => {
+        return recordAdminAuditLog(
+          baseSupabaseUrl,
+          supabaseServiceKey,
+          verifiedAdminUsername,
+          action,
+          targetType,
+          targetId,
+          details
+        );
       };
 
       // Delegate Control Center Governance Routes (Overview, Health, Members, Moderators, Super Users, Broadcasts, Immutable Audit Logs)
@@ -2562,16 +2561,34 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
               }
             }
           }
+          const previousSettings = workerPlatformSettings;
           workerPlatformSettings = {
             featureFlags: nextFeatureFlags,
             rateLimits: nextRateLimits,
             contentPolicy: nextContentPolicy,
             retention: nextRetention,
           };
-          await recordWorkerAdminAudit('update_platform_settings', 'settings', 'global', {
-            updatedKeys: Object.keys(body),
-          });
-          return jsonResponse({ success: true, settings: workerPlatformSettings }, 200, adminNoStoreHeaders());
+          let auditRecorded = false;
+          if (hasSupabaseAdminDb) {
+            const auditResult = await recordWorkerAdminAudit('update_platform_settings', 'settings', 'global', {
+              updatedKeys: Object.keys(body),
+            });
+            if (!auditResult.ok) {
+              workerPlatformSettings = previousSettings;
+              return buildAuditFailureResponse(auditResult, {
+                rolledBack: true,
+                mutationApplied: false,
+                partialAction:
+                  'Platform settings change was rolled back because mandatory audit logging failed.',
+              });
+            }
+            auditRecorded = true;
+          }
+          return jsonResponse(
+            { success: true, auditRecorded, settings: workerPlatformSettings },
+            200,
+            adminNoStoreHeaders()
+          );
         }
         return jsonResponse({ success: false, error: 'Method Not Allowed' }, 405, adminNoStoreHeaders({ Allow: 'GET, POST' }));
       }
@@ -2624,8 +2641,16 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         if (!revokeRes.ok) {
           return jsonResponse({ success: false, error: 'Failed to revoke age verification.' }, 502, adminNoStoreHeaders());
         }
-        await recordWorkerAdminAudit('revoke_age_verification', 'user', userId, { reason });
-        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+        const auditResult = await recordWorkerAdminAudit('revoke_age_verification', 'user', userId, { reason });
+        if (!auditResult.ok) {
+          return buildAuditFailureResponse(auditResult, {
+            rolledBack: false,
+            mutationApplied: true,
+            partialAction:
+              'Age verification status was revoked, but mandatory audit logging failed. Record this action manually.',
+          });
+        }
+        return jsonResponse({ success: true, auditRecorded: true }, 200, adminNoStoreHeaders());
       }
 
       // GET /api/admin/metrics
@@ -2730,13 +2755,21 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         if (!dbRes.ok) {
           return jsonResponse({ success: false, error: 'Failed to update report.' }, 502, adminNoStoreHeaders());
         }
-        await recordWorkerAdminAudit(
+        const auditResult = await recordWorkerAdminAudit(
           status === 'dismissed' ? 'dismiss_report' : 'resolve_report',
           'report',
           reportId,
           { status, actionTaken }
         );
-        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+        if (!auditResult.ok) {
+          return buildAuditFailureResponse(auditResult, {
+            rolledBack: false,
+            mutationApplied: true,
+            partialAction:
+              'Report status was updated, but mandatory audit logging failed. Record this review manually.',
+          });
+        }
+        return jsonResponse({ success: true, auditRecorded: true }, 200, adminNoStoreHeaders());
       }
 
       // GET /api/admin/restrictions & POST /api/admin/restrictions
@@ -2811,14 +2844,44 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             }),
           });
           if (!dbRes.ok) {
+            const errText = await dbRes.text().catch(() => '');
+            if (isMissingRelationOrColumnError(dbRes.status, errText, 'user_restrictions')) {
+              return jsonResponse(
+                {
+                  success: false,
+                  migrationRequired: true,
+                  migrationFile: GOVERNANCE_MIGRATION_FILE,
+                  error: 'Database migration required: public.user_restrictions table is not provisioned yet.',
+                },
+                503,
+                adminNoStoreHeaders()
+              );
+            }
             return jsonResponse({ success: false, error: 'Failed to impose restriction.' }, 502, adminNoStoreHeaders());
           }
           const inserted = (await dbRes.json().catch(() => [])) as any[];
           const row = Array.isArray(inserted) ? inserted[0] : inserted;
-          await recordWorkerAdminAudit('impose_restriction', 'user', userId, { type, scope, reason });
+          const auditResult = await recordWorkerAdminAudit('impose_restriction', 'user', userId, { type, scope, reason });
+          if (!auditResult.ok) {
+            let rolledBack = false;
+            if (row?.id) {
+              const rbDel = await supabaseAdminFetch(`user_restrictions?id=eq.${encodeURIComponent(row.id)}`, {
+                method: 'DELETE',
+              }).catch(() => null);
+              rolledBack = Boolean(rbDel?.ok);
+            }
+            return buildAuditFailureResponse(auditResult, {
+              rolledBack,
+              mutationApplied: !rolledBack,
+              partialAction: rolledBack
+                ? 'User restriction was rolled back because mandatory audit logging failed.'
+                : 'User restriction was imposed, but mandatory audit logging and automatic rollback failed.',
+            });
+          }
           return jsonResponse(
             {
               success: true,
+              auditRecorded: true,
               restriction: row
                 ? {
                     id: row.id,
@@ -2865,8 +2928,16 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         if (!dbRes.ok) {
           return jsonResponse({ success: false, error: 'Failed to lift restriction.' }, 502, adminNoStoreHeaders());
         }
-        await recordWorkerAdminAudit('lift_restriction', 'user', targetId, { reason });
-        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+        const auditResult = await recordWorkerAdminAudit('lift_restriction', 'user', targetId, { reason });
+        if (!auditResult.ok) {
+          return buildAuditFailureResponse(auditResult, {
+            rolledBack: false,
+            mutationApplied: true,
+            partialAction:
+              'User restriction was lifted, but mandatory audit logging failed. Record this action manually.',
+          });
+        }
+        return jsonResponse({ success: true, auditRecorded: true }, 200, adminNoStoreHeaders());
       }
 
       // GET /api/admin/appeals
@@ -2926,7 +2997,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         const rows = (await dbRes.json().catch(() => [])) as any[];
         const appealRow = Array.isArray(rows) ? rows[0] : rows;
         if (status === 'accepted' && appealRow?.restriction_id) {
-          await supabaseAdminFetch(`user_restrictions?id=eq.${encodeURIComponent(appealRow.restriction_id)}`, {
+          const liftRes = await supabaseAdminFetch(`user_restrictions?id=eq.${encodeURIComponent(appealRow.restriction_id)}`, {
             method: 'PATCH',
             body: JSON.stringify({
               active: false,
@@ -2935,9 +3006,30 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
               lift_reason: notes || 'Appeal accepted',
             }),
           });
+          if (!liftRes.ok) {
+            return jsonResponse(
+              {
+                success: false,
+                partialFailure: true,
+                mutationApplied: true,
+                reconciliationRequired: true,
+                error: 'Appeal was marked accepted, but lifting the linked user restriction failed.',
+              },
+              502,
+              adminNoStoreHeaders()
+            );
+          }
         }
-        await recordWorkerAdminAudit('review_appeal', 'appeal', appealId, { status, notes });
-        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+        const auditResult = await recordWorkerAdminAudit('review_appeal', 'appeal', appealId, { status, notes });
+        if (!auditResult.ok) {
+          return buildAuditFailureResponse(auditResult, {
+            rolledBack: false,
+            mutationApplied: true,
+            partialAction:
+              'Appeal review was recorded, but mandatory audit logging failed. Record this action manually.',
+          });
+        }
+        return jsonResponse({ success: true, auditRecorded: true }, 200, adminNoStoreHeaders());
       }
 
       // GET /api/admin/media & DELETE /api/admin/media/:id
@@ -2971,8 +3063,16 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         if (!dbRes.ok) {
           return jsonResponse({ success: false, error: 'Failed to delete media metadata.' }, 502, adminNoStoreHeaders());
         }
-        await recordWorkerAdminAudit('delete_media', 'media', mediaId, {});
-        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+        const auditResult = await recordWorkerAdminAudit('delete_media', 'media', mediaId, {});
+        if (!auditResult.ok) {
+          return buildAuditFailureResponse(auditResult, {
+            rolledBack: false,
+            mutationApplied: true,
+            partialAction:
+              'Media record was deleted, but mandatory audit logging failed. Record this action manually.',
+          });
+        }
+        return jsonResponse({ success: true, auditRecorded: true }, 200, adminNoStoreHeaders());
       }
 
       // /api/admin/rooms & /api/admin/rooms/:id

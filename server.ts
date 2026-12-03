@@ -1759,6 +1759,7 @@ export function createExpressApp(dbEnvOverride?: {
     res.setHeader('Cache-Control', 'private, no-store');
     const cookies = parseCookies(req.headers.cookie);
     const secret = process.env.JWT_SECRET;
+    let auditRecorded: boolean | undefined = undefined;
     if (cookies['admin_token'] && secret && baseSupabaseUrl && supabaseServiceKey) {
       try {
         const decoded: any = jwt.verify(cookies['admin_token'], secret, {
@@ -1767,7 +1768,7 @@ export function createExpressApp(dbEnvOverride?: {
           audience: 'chatlustora-admin',
         });
         if (decoded?.role === 'admin') {
-          await recordAdminAuditLog(
+          const auditResult = await recordAdminAuditLog(
             baseSupabaseUrl,
             supabaseServiceKey,
             String(decoded.username || 'Admin'),
@@ -1776,6 +1777,7 @@ export function createExpressApp(dbEnvOverride?: {
             String(decoded.username || 'Admin'),
             { method: 'manual_logout' }
           );
+          auditRecorded = auditResult.ok;
         }
       } catch {
         // Ignore expired/invalid cookie during logout clear
@@ -1787,7 +1789,10 @@ export function createExpressApp(dbEnvOverride?: {
       sameSite: 'strict',
       secure: process.env.NODE_ENV === 'production',
     });
-    res.json({ success: true });
+    res.json({
+      success: true,
+      ...(auditRecorded !== undefined ? { auditRecorded } : {}),
+    });
   });
 
   app.post('/api/moderator/login', (req, res) => {

@@ -642,6 +642,8 @@ export interface AdminHealthResponse {
     profilesAccountStatusColumn: boolean;
     moderatorAssignmentsTable: boolean;
     superUserRoleEnum: boolean;
+    userRestrictionsTable?: boolean;
+    moderationAuditLogsTable?: boolean;
     migrationRequired: boolean;
     migrationFile: string;
   };

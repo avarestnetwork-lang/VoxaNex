@@ -17,6 +17,9 @@ export interface AdminApiResult<T = any> {
   error?: string;
   migrationRequired?: boolean;
   migrationFile?: string;
+  auditRecorded?: boolean;
+  partialFailure?: boolean;
+  reconciliationRequired?: boolean;
 }
 
 async function adminFetch<T>(url: string, init: RequestInit = {}): Promise<AdminApiResult<T>> {
@@ -48,12 +51,16 @@ async function adminFetch<T>(url: string, init: RequestInit = {}): Promise<Admin
         error: payload?.error || `Request failed (${res.status})`,
         migrationRequired: Boolean(payload?.migrationRequired),
         migrationFile: payload?.migrationFile,
+        auditRecorded: typeof payload?.auditRecorded === 'boolean' ? payload.auditRecorded : undefined,
+        partialFailure: Boolean(payload?.partialFailure),
+        reconciliationRequired: Boolean(payload?.reconciliationRequired),
         data: payload,
       };
     }
     return {
       ok: true,
       status: res.status,
+      auditRecorded: typeof payload?.auditRecorded === 'boolean' ? payload.auditRecorded : undefined,
       data: payload as T,
     };
   } catch {
