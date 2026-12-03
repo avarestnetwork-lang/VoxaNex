@@ -73,9 +73,9 @@ async function adminFetch<T>(url: string, init: RequestInit = {}): Promise<Admin
 }
 
 export const adminControlService = {
-  async logout(): Promise<{ ok: boolean; error?: string }> {
+  async logout(): Promise<{ ok: boolean; error?: string; auditRecorded?: boolean }> {
     const res = await adminFetch<{ success: boolean }>('/api/admin/logout', { method: 'POST' });
-    return { ok: res.ok, error: res.error };
+    return { ok: res.ok, error: res.error, auditRecorded: res.auditRecorded };
   },
 
   async getOverview(): Promise<AdminApiResult<AdminOverviewResponse>> {

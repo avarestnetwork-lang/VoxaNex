@@ -800,6 +800,7 @@ DECLARE
     v_prof public.profiles%ROWTYPE;
     v_now TIMESTAMPTZ := pg_catalog.timezone('utc'::text, pg_catalog.now());
     v_active_left INTEGER := 0;
+    v_is_assignment_id BOOLEAN := false;
 BEGIN
     IF COALESCE(auth.role(), '') <> 'service_role'
        AND COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), '') <> 'service_role'
@@ -813,10 +814,12 @@ BEGIN
 
     SELECT user_id INTO v_target_uid
     FROM public.moderator_assignments
-    WHERE id = p_identifier OR user_id::text = p_identifier
+    WHERE id::text = p_identifier
     LIMIT 1;
 
-    IF v_target_uid IS NULL THEN
+    IF v_target_uid IS NOT NULL THEN
+        v_is_assignment_id := true;
+    ELSE
         BEGIN
             v_target_uid := pg_catalog.regexp_replace(p_identifier, '^prof_mod_', '')::uuid;
         EXCEPTION
@@ -833,13 +836,23 @@ BEGIN
         RETURN jsonb_build_object('ok', false, 'httpStatus', 403, 'error', 'Forbidden: Admin accounts cannot be modified here.');
     END IF;
 
-    UPDATE public.moderator_assignments
-    SET status = 'suspended',
-        suspended_by = p_actor_id,
-        suspend_reason = p_reason,
-        suspended_at = v_now,
-        updated_at = v_now
-    WHERE id = p_identifier OR user_id = v_target_uid;
+    IF v_is_assignment_id THEN
+        UPDATE public.moderator_assignments
+        SET status = 'suspended',
+            suspended_by = p_actor_id,
+            suspend_reason = p_reason,
+            suspended_at = v_now,
+            updated_at = v_now
+        WHERE id::text = p_identifier;
+    ELSE
+        UPDATE public.moderator_assignments
+        SET status = 'suspended',
+            suspended_by = p_actor_id,
+            suspend_reason = p_reason,
+            suspended_at = v_now,
+            updated_at = v_now
+        WHERE user_id = v_target_uid;
+    END IF;
 
     SELECT COUNT(*) INTO v_active_left
     FROM public.moderator_assignments
@@ -856,7 +869,7 @@ BEGIN
         actor_id, actor_nickname, actor_role, action, target_type, target_id, details, created_at
     ) VALUES (
         p_actor_id, p_actor_id, 'admin', 'suspend_moderator', 'moderator', v_target_uid::text,
-        jsonb_build_object('reason', p_reason, 'assignmentId', p_identifier, 'atomic', true),
+        jsonb_build_object('reason', p_reason, 'identifier', p_identifier, 'isAssignmentId', v_is_assignment_id, 'atomic', true),
         v_now
     );
 
@@ -881,6 +894,7 @@ DECLARE
     v_target_uid UUID;
     v_prof public.profiles%ROWTYPE;
     v_now TIMESTAMPTZ := pg_catalog.timezone('utc'::text, pg_catalog.now());
+    v_is_assignment_id BOOLEAN := false;
 BEGIN
     IF COALESCE(auth.role(), '') <> 'service_role'
        AND COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), '') <> 'service_role'
@@ -890,10 +904,12 @@ BEGIN
 
     SELECT user_id INTO v_target_uid
     FROM public.moderator_assignments
-    WHERE id = p_identifier OR user_id::text = p_identifier
+    WHERE id::text = p_identifier
     LIMIT 1;
 
-    IF v_target_uid IS NULL THEN
+    IF v_target_uid IS NOT NULL THEN
+        v_is_assignment_id := true;
+    ELSE
         BEGIN
             v_target_uid := pg_catalog.regexp_replace(p_identifier, '^prof_mod_', '')::uuid;
         EXCEPTION
@@ -913,13 +929,23 @@ BEGIN
         RETURN jsonb_build_object('ok', false, 'httpStatus', 409, 'error', 'Conflict: Underlying member account is deactivated or banned.');
     END IF;
 
-    UPDATE public.moderator_assignments
-    SET status = 'active',
-        suspended_by = NULL,
-        suspend_reason = NULL,
-        suspended_at = NULL,
-        updated_at = v_now
-    WHERE id = p_identifier OR user_id = v_target_uid;
+    IF v_is_assignment_id THEN
+        UPDATE public.moderator_assignments
+        SET status = 'active',
+            suspended_by = NULL,
+            suspend_reason = NULL,
+            suspended_at = NULL,
+            updated_at = v_now
+        WHERE id::text = p_identifier;
+    ELSE
+        UPDATE public.moderator_assignments
+        SET status = 'active',
+            suspended_by = NULL,
+            suspend_reason = NULL,
+            suspended_at = NULL,
+            updated_at = v_now
+        WHERE user_id = v_target_uid;
+    END IF;
 
     UPDATE public.profiles
     SET role = 'moderator'::public.user_role,
@@ -930,7 +956,7 @@ BEGIN
         actor_id, actor_nickname, actor_role, action, target_type, target_id, details, created_at
     ) VALUES (
         p_actor_id, p_actor_id, 'admin', 'restore_moderator', 'moderator', v_target_uid::text,
-        jsonb_build_object('assignmentId', p_identifier, 'atomic', true),
+        jsonb_build_object('identifier', p_identifier, 'isAssignmentId', v_is_assignment_id, 'atomic', true),
         v_now
     );
 
@@ -958,6 +984,7 @@ DECLARE
     v_now TIMESTAMPTZ := pg_catalog.timezone('utc'::text, pg_catalog.now());
     v_remaining INTEGER := 0;
     v_reason TEXT := COALESCE(NULLIF(pg_catalog.btrim(p_reason), ''), 'Moderator privileges revoked by Administrator');
+    v_is_assignment_id BOOLEAN := false;
 BEGIN
     IF COALESCE(auth.role(), '') <> 'service_role'
        AND COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), '') <> 'service_role'
@@ -967,10 +994,12 @@ BEGIN
 
     SELECT user_id INTO v_target_uid
     FROM public.moderator_assignments
-    WHERE id = p_identifier OR user_id::text = p_identifier
+    WHERE id::text = p_identifier
     LIMIT 1;
 
-    IF v_target_uid IS NULL THEN
+    IF v_target_uid IS NOT NULL THEN
+        v_is_assignment_id := true;
+    ELSE
         BEGIN
             v_target_uid := pg_catalog.regexp_replace(p_identifier, '^prof_mod_', '')::uuid;
         EXCEPTION
@@ -987,8 +1016,13 @@ BEGIN
         RETURN jsonb_build_object('ok', false, 'httpStatus', 403, 'error', 'Forbidden: Admin accounts cannot be modified here.');
     END IF;
 
-    DELETE FROM public.moderator_assignments
-    WHERE id = p_identifier OR user_id = v_target_uid;
+    IF v_is_assignment_id THEN
+        DELETE FROM public.moderator_assignments
+        WHERE id::text = p_identifier;
+    ELSE
+        DELETE FROM public.moderator_assignments
+        WHERE user_id = v_target_uid;
+    END IF;
 
     SELECT COUNT(*) INTO v_remaining
     FROM public.moderator_assignments
@@ -1005,7 +1039,7 @@ BEGIN
         actor_id, actor_nickname, actor_role, action, target_type, target_id, details, created_at
     ) VALUES (
         p_actor_id, p_actor_id, 'admin', 'revoke_moderator', 'moderator', v_target_uid::text,
-        jsonb_build_object('reason', v_reason, 'assignmentId', p_identifier, 'atomic', true),
+        jsonb_build_object('reason', v_reason, 'identifier', p_identifier, 'isAssignmentId', v_is_assignment_id, 'atomic', true),
         v_now
     );
 

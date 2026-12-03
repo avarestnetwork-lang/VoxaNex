@@ -313,7 +313,14 @@ async function tryInvokeAtomicGovernanceRpc(
       },
     };
   } catch {
-    return { handled: false };
+    return {
+      handled: true,
+      payload: {
+        ok: false,
+        httpStatus: 502,
+        error: 'Atomic governance RPC request encountered network or connection failure; failing closed with uncertain outcome.',
+      },
+    };
   }
 }
 
@@ -1099,7 +1106,7 @@ export async function handleWorkerAdminGovernanceRoute(
       }
 
       // Ensure profile record reflects nickname, bio, and global calling defaults
-      await supabaseRestFetch(ctx, 'profiles', {
+      const profInitRes = await supabaseRestFetch(ctx, 'profiles', {
         method: 'POST',
         headers: {
           Prefer: 'resolution=merge-duplicates,return=representation',
@@ -1113,7 +1120,18 @@ export async function handleWorkerAdminGovernanceRoute(
           audio_call_enabled: true,
           video_call_enabled: true,
         }),
-      }).catch(() => {});
+      }).catch(() => null);
+
+      if (!profInitRes || !profInitRes.ok) {
+        return adminJson(
+          {
+            success: false,
+            partialFailure: true,
+            error: 'Member invite was sent via Auth, but profile initialization failed. Reconciliation required.',
+          },
+          502
+        );
+      }
 
       const profLookup = await queryProfilesSafe(ctx, `id=eq.${encodeURIComponent(newUserId)}`);
       const profileRow = profLookup.rows[0] || {
