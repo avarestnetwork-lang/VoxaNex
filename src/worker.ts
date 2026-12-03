@@ -521,26 +521,33 @@ export async function signAdminToken(payload: any, secret: string): Promise<stri
   return `vx_adm_${base64Payload}.${sigHex}`;
 }
 
-export async function verifyAdminToken(
+export interface AdminTokenVerifyResult {
+  valid: boolean;
+  payload?: any;
+  reason?: string;
+  code?: 'MISSING_SECRET' | 'INVALID_TOKEN' | 'FORBIDDEN_ROLE';
+}
+
+export async function verifyAdminTokenDetailed(
   token: string | undefined,
   secret: string | undefined
-): Promise<{ valid: boolean; payload?: any; reason?: string }> {
-  if (!secret || secret.trim().length < 32) {
-    return { valid: false, reason: 'Server configuration error: Invalid JWT_SECRET.' };
+): Promise<AdminTokenVerifyResult> {
+  if (!secret || typeof secret !== 'string' || secret.trim().length < 32) {
+    return { valid: false, reason: 'Server configuration error: Invalid JWT_SECRET.', code: 'MISSING_SECRET' };
   }
-  if (!token || !token.startsWith('vx_adm_')) {
-    return { valid: false, reason: 'Missing or invalid token prefix.' };
+  if (!token || typeof token !== 'string' || !token.startsWith('vx_adm_')) {
+    return { valid: false, reason: 'Missing or invalid token prefix.', code: 'INVALID_TOKEN' };
   }
 
   const raw = token.slice('vx_adm_'.length);
   const dotIdx = raw.indexOf('.');
-  if (dotIdx === -1) return { valid: false, reason: 'Invalid token structure.' };
+  if (dotIdx === -1) return { valid: false, reason: 'Invalid token structure.', code: 'INVALID_TOKEN' };
 
   const base64Payload = raw.slice(0, dotIdx);
   const signatureHex = raw.slice(dotIdx + 1);
 
   if (!/^[0-9a-f]{64}$/i.test(signatureHex)) {
-    return { valid: false, reason: 'Malformed signature.' };
+    return { valid: false, reason: 'Malformed signature.', code: 'INVALID_TOKEN' };
   }
 
   const sigBytes = new Uint8Array(signatureHex.match(/.{1,2}/g)!.map((b) => parseInt(b, 16)));
@@ -556,48 +563,200 @@ export async function verifyAdminToken(
     );
 
     const valid = await crypto.subtle.verify('HMAC', key, sigBytes, encoder.encode(base64Payload));
-    if (!valid) return { valid: false, reason: 'Invalid signature.' };
+    if (!valid) return { valid: false, reason: 'Invalid signature.', code: 'INVALID_TOKEN' };
 
     const payload = JSON.parse(fromBase64Url(base64Payload));
     const now = Date.now();
-    
-    if (typeof payload.sub !== 'string' || payload.sub.trim().length === 0) {
-      return { valid: false, reason: 'Invalid subject.' };
-    }
 
-    if (payload.role !== 'admin') {
-      return { valid: false, reason: 'Incorrect role.' };
+    if (typeof payload?.sub !== 'string' || payload.sub.trim().length === 0) {
+      return { valid: false, reason: 'Invalid subject.', code: 'INVALID_TOKEN' };
     }
 
     if (payload.iss !== 'chatlustora-admin-auth') {
-      return { valid: false, reason: 'Invalid issuer.' };
+      return { valid: false, reason: 'Invalid issuer.', code: 'INVALID_TOKEN' };
     }
 
     if (payload.aud !== 'chatlustora-admin-console') {
-      return { valid: false, reason: 'Invalid audience.' };
+      return { valid: false, reason: 'Invalid audience.', code: 'INVALID_TOKEN' };
     }
 
     if (!Number.isFinite(payload.iat) || !Number.isFinite(payload.exp)) {
-      return { valid: false, reason: 'Invalid timestamps.' };
+      return { valid: false, reason: 'Invalid timestamps.', code: 'INVALID_TOKEN' };
     }
 
     if (payload.iat > now + 60000) {
-      return { valid: false, reason: 'Token issued in the future.' };
+      return { valid: false, reason: 'Token issued in the future.', code: 'INVALID_TOKEN' };
     }
 
     if (now >= payload.exp) {
-      return { valid: false, reason: 'Session expired.' };
+      return { valid: false, reason: 'Session expired.', code: 'INVALID_TOKEN' };
     }
-    
+
     const maxLife = 8 * 60 * 60 * 1000;
-    if (payload.exp - payload.iat > maxLife + 5000) { // 5s grace
-      return { valid: false, reason: 'Session lifetime exceeds limit.' };
+    if (payload.exp - payload.iat > maxLife + 5000) {
+      return { valid: false, reason: 'Session lifetime exceeds limit.', code: 'INVALID_TOKEN' };
+    }
+
+    if (payload.role !== 'admin') {
+      return { valid: false, reason: 'Incorrect role.', code: 'FORBIDDEN_ROLE' };
     }
 
     return { valid: true, payload };
-  } catch (err) {
-    return { valid: false, reason: 'Token verification failed.' };
+  } catch {
+    return { valid: false, reason: 'Token verification failed.', code: 'INVALID_TOKEN' };
   }
+}
+
+export async function verifyAdminToken(
+  token: string | undefined,
+  secret: string | undefined
+): Promise<{ valid: boolean; payload?: any; reason?: string }> {
+  const result = await verifyAdminTokenDetailed(token, secret);
+  return {
+    valid: result.valid,
+    ...(result.payload !== undefined ? { payload: result.payload } : {}),
+    ...(result.reason !== undefined ? { reason: result.reason } : {}),
+  };
+}
+
+function parseCookieHeader(cookieHeader: string): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const rawVal = trimmed.slice(eqIdx + 1).trim();
+    if (key) {
+      cookies[key] = safeDecodeURIComponent(rawVal);
+    }
+  }
+  return cookies;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    const aVal = i < aBytes.length ? aBytes[i] : 0;
+    const bVal = i < bBytes.length ? bBytes[i] : 0;
+    diff |= aVal ^ bVal;
+  }
+  return diff === 0;
+}
+
+function adminNoStoreHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    'Cache-Control': 'private, no-store',
+    'Pragma': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    ...extra,
+  };
+}
+
+function extractAdminTokenFromRequest(request: Request): string | undefined {
+  const cookies = parseCookieHeader(request.headers.get('Cookie') || '');
+  if (cookies['admin_token']) {
+    return cookies['admin_token'];
+  }
+  const authHeader = request.headers.get('Authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  return undefined;
+}
+
+function validateAdminCsrf(request: Request, url: URL, env: WorkerEnv): Response | null {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
+    return null;
+  }
+
+  const secFetchSite = request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return jsonResponse(
+      { success: false, error: 'Forbidden: Cross-site request denied.' },
+      403,
+      adminNoStoreHeaders()
+    );
+  }
+
+  const isDev = isRecognizedDevMode(env);
+  const allowedOrigins = buildAllowedCorsOrigins(env);
+  const isSameHttpsOrDevOrigin = (parsedOrigin: string): boolean => {
+    if (allowedOrigins.has(parsedOrigin)) return true;
+    if (parsedOrigin === url.origin) {
+      return url.protocol === 'https:' || (isDev && isLoopbackHost(url.hostname));
+    }
+    return false;
+  };
+
+  if (request.headers.has('Origin')) {
+    const rawOrigin = request.headers.get('Origin') || '';
+    const parsedOrigin = parseExactOrigin(rawOrigin.trim(), isDev);
+    if (!parsedOrigin || !isSameHttpsOrDevOrigin(parsedOrigin)) {
+      return jsonResponse(
+        { success: false, error: 'Forbidden: Untrusted Origin rejected.' },
+        403,
+        adminNoStoreHeaders()
+      );
+    }
+  } else if (request.headers.has('Referer')) {
+    const rawReferer = request.headers.get('Referer') || '';
+    let refererOrigin = '';
+    try {
+      refererOrigin = new URL(rawReferer.trim()).origin;
+    } catch {
+      refererOrigin = '';
+    }
+    const parsedRefererOrigin = parseExactOrigin(refererOrigin, isDev);
+    if (!parsedRefererOrigin || !isSameHttpsOrDevOrigin(parsedRefererOrigin)) {
+      return jsonResponse(
+        { success: false, error: 'Forbidden: Untrusted Referer rejected.' },
+        403,
+        adminNoStoreHeaders()
+      );
+    }
+  }
+
+  return null;
+}
+
+function createDefaultWorkerPlatformSettings() {
+  return {
+    featureFlags: {
+      randomMatchingEnabled: true,
+      webRtcCallingEnabled: true,
+      guestAccessEnabled: true,
+      banglaAdultLoungeEnabled: true,
+      publicRoomChatEnabled: true,
+      communityForumEnabled: true,
+    },
+    rateLimits: {
+      maxRoomMessagesPerMinute: 30,
+      maxDmsPerMinute: 20,
+      maxCallsPerFiveMinutes: 10,
+      maxGuestSessionsPerHour: 20,
+    },
+    contentPolicy: {
+      autoFilterOffensiveTerms: true,
+      requireApprovalForForumPosts: false,
+      quarantineAdultKeywords: true,
+      strictAgeGateMandatory: true,
+      requireThirdPartyAgeProof: false,
+    },
+    retention: {
+      guestSessionRetentionHours: 24,
+      roomMessageRetentionDays: 30,
+      callLogRetentionDays: 7,
+      auditLogRetentionDays: 90,
+    },
+  };
 }
 
 async function authenticateRequest(
@@ -749,6 +908,7 @@ const roomTyping = new Map<string, Map<string, { nickname: string; expiresAt: nu
 const guestSessions = new Map<string, GuestSession>();
 const activeAccountDeletions = new Set<string>();
 const adminLoginAttempts = new Map<string, { attempts: number; windowStart: number }>();
+let workerPlatformSettings = createDefaultWorkerPlatformSettings();
 // NOTE: Per-isolate upload rate limit tracking (25 uploads / 60s per user/guest).
 // Not synchronized across Cloudflare edge isolates; supplement with Cloudflare WAF /
 // Rate Limiting rules if global coordination across pops/isolates is required.
@@ -931,26 +1091,26 @@ function buildAllowedCorsOrigins(env?: WorkerEnv): Set<string> {
 }
 
 function isWorkerNativeEndpoint(pathname: string): boolean {
+  const normalized = pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
   if (
-    pathname === '/api/health' ||
-    pathname === '/api/admin/login' ||
-    pathname === '/api/admin/me' ||
-    pathname === '/api/admin/logout' ||
-    pathname === '/api/media/upload' ||
-    pathname === '/api/media/upload/validate' ||
-    pathname === '/api/media/schema-status' ||
-    pathname === '/api/chat/conversations'
+    normalized === '/api/health' ||
+    normalized === '/api/admin' ||
+    normalized.startsWith('/api/admin/') ||
+    normalized === '/api/media/upload' ||
+    normalized === '/api/media/upload/validate' ||
+    normalized === '/api/media/schema-status' ||
+    normalized === '/api/chat/conversations'
   ) {
     return true;
   }
-  if (/^\/api\/media\/[^/]+$/.test(pathname)) return true;
-  if (/^\/api\/guest\/(session|validate|revoke)$/.test(pathname)) return true;
-  if (/^\/api\/auth\/(delete-account|data-export|profile\/update)$/.test(pathname)) return true;
-  if (/^\/api\/chat\/user\/[^/]+\/events\/?$/.test(pathname)) return true;
-  if (/^\/api\/chat\/rooms\/[^/]+\/(events\/?|messages|presence|typing)$/.test(pathname)) return true;
-  if (/^\/api\/chat\/conversations\/[^/]+\/(events\/?|messages|typing|read)$/.test(pathname)) return true;
-  if (/^\/api\/broadcast\/.+/.test(pathname)) return true;
-  if (/^\/api\/webrtc\/.+/.test(pathname)) return true;
+  if (/^\/api\/media\/[^/]+$/.test(normalized)) return true;
+  if (/^\/api\/guest\/(session|validate|revoke)$/.test(normalized)) return true;
+  if (/^\/api\/auth\/(delete-account|data-export|profile\/update)$/.test(normalized)) return true;
+  if (/^\/api\/chat\/user\/[^/]+\/events$/.test(normalized)) return true;
+  if (/^\/api\/chat\/rooms\/[^/]+\/(events|messages|presence|typing)$/.test(normalized)) return true;
+  if (/^\/api\/chat\/conversations\/[^/]+\/(events|messages|typing|read)$/.test(normalized)) return true;
+  if (/^\/api\/broadcast\/.+/.test(normalized)) return true;
+  if (/^\/api\/webrtc\/.+/.test(normalized)) return true;
   return false;
 }
 
@@ -978,11 +1138,21 @@ function resolveCorsPolicy(
     }
   }
 
-  const isProxiedNonNative = Boolean(env?.BACKEND_URL) && pathname.startsWith('/api/') && !isWorkerNativeEndpoint(pathname);
+  const normalized = pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+  const isAdminCrudRoute =
+    (normalized === '/api/admin' || normalized.startsWith('/api/admin/')) &&
+    normalized !== '/api/admin/login' &&
+    normalized !== '/api/admin/me' &&
+    normalized !== '/api/admin/logout';
+  const isProxiedNonNative =
+    Boolean(env?.BACKEND_URL) &&
+    (normalized === '/api' || normalized.startsWith('/api/')) &&
+    !isWorkerNativeEndpoint(normalized);
+  const allowCrudMethods = isAdminCrudRoute || isProxiedNonNative;
   return {
     hasOriginHeader: rawOrigin !== null,
     allowedOrigin,
-    allowedMethods: isProxiedNonNative ? PROXIED_CORS_METHODS : NATIVE_CORS_METHODS,
+    allowedMethods: allowCrudMethods ? PROXIED_CORS_METHODS : NATIVE_CORS_METHODS,
     allowedHeaders: isProxiedNonNative ? PROXIED_CORS_HEADERS : NATIVE_CORS_HEADERS,
   };
 }
@@ -1612,12 +1782,14 @@ export default {
   async fetch(request: Request, env: WorkerEnv, ctx: any): Promise<Response> {
     const url = new URL(request.url);
 
+    const isApiRoute = url.pathname === '/api' || url.pathname.startsWith('/api/');
+
     // Handle CORS preflight strictly for /api/* routes (exact origin allowlist, method check, Vary: Origin)
-    if (request.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
+    if (request.method === 'OPTIONS' && isApiRoute) {
       return handleCorsPreflight(request, url.pathname, env);
     }
 
-    if (url.pathname.startsWith('/api/')) {
+    if (isApiRoute) {
       const apiResponse = await handleApiFetch(request, url, env, ctx);
       return applyCorsToApiResponse(apiResponse, request, env, url.pathname);
     }
@@ -1957,126 +2129,875 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
     }
 
     // -------------------------------------------------------------------------
-    // ADMIN AUTHENTICATION
+    // ADMIN AUTHENTICATION & FAIL-CLOSED WORKER-SIDE AUTHORIZATION GATE
     // -------------------------------------------------------------------------
-    
-    // POST /api/admin/login
-    if (url.pathname === '/api/admin/login' && request.method === 'POST') {
-      try {
-        const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-        const now = Date.now();
-        const windowMs = 15 * 60 * 1000;
-        
-        // NOTE: This rate limiting is per-isolate (local to the current edge instance).
-        // It provides protection against rapid-fire brute force but is not globally synchronized.
-        // For production-grade global rate limiting, Cloudflare WAF or Rate Limiting rules should be used.
-        
-        // Per-isolate stale entry cleanup
-        if (Math.random() < 0.1) {
-          for (const [entryIp, entry] of adminLoginAttempts.entries()) {
-            if (now - entry.windowStart > windowMs) adminLoginAttempts.delete(entryIp);
+    const normalizedAdminPath = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+
+    if (normalizedAdminPath === '/api/admin' || normalizedAdminPath.startsWith('/api/admin/')) {
+      // 1. POST /api/admin/login
+      if (normalizedAdminPath === '/api/admin/login') {
+        if (request.method !== 'POST') {
+          return jsonResponse(
+            { success: false, error: 'Method Not Allowed' },
+            405,
+            adminNoStoreHeaders({ Allow: 'POST' })
+          );
+        }
+
+        const csrfError = validateAdminCsrf(request, url, env);
+        if (csrfError) return csrfError;
+
+        try {
+          const ip =
+            request.headers.get('CF-Connecting-IP')?.trim() ||
+            request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+            'unknown';
+          const now = Date.now();
+          const windowMs = 15 * 60 * 1000;
+
+          // NOTE: This rate limiting is per-isolate (local to the current edge instance).
+          // It protects against rapid-fire brute force within an isolate, but is not globally
+          // synchronized across Cloudflare edge PoPs; use Cloudflare WAF Rate Limiting rules for global enforcement.
+          if (adminLoginAttempts.size > 500 || Math.random() < 0.1) {
+            for (const [entryIp, entry] of adminLoginAttempts.entries()) {
+              if (now - entry.windowStart > windowMs) adminLoginAttempts.delete(entryIp);
+            }
           }
-        }
+          if (adminLoginAttempts.size > 2000) {
+            const oldestKey = adminLoginAttempts.keys().next().value;
+            if (oldestKey) adminLoginAttempts.delete(oldestKey);
+          }
 
-        let record = adminLoginAttempts.get(ip);
-        if (record && now - record.windowStart > windowMs) {
-          adminLoginAttempts.delete(ip);
-          record = undefined;
-        }
-        
-        if (record && record.attempts >= 5) {
-          return jsonResponse({ success: false, error: 'Too many login attempts. Please try again later.' }, 429);
-        }
+          let record = adminLoginAttempts.get(ip);
+          if (record && now - record.windowStart > windowMs) {
+            adminLoginAttempts.delete(ip);
+            record = undefined;
+          }
 
-        const body: any = await request.json().catch(() => ({}));
-        const { username, password } = body;
+          if (record && record.attempts >= 5) {
+            const retryAfterSec = Math.max(1, Math.ceil((record.windowStart + windowMs - now) / 1000));
+            return jsonResponse(
+              { success: false, error: 'Too many login attempts. Please try again later.' },
+              429,
+              adminNoStoreHeaders({ 'Retry-After': String(retryAfterSec) })
+            );
+          }
 
-        if (typeof username !== 'string' || typeof password !== 'string') {
-          return jsonResponse({ success: false, error: 'Invalid input.' }, 400);
-        }
+          const body: any = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return jsonResponse({ success: false, error: 'Invalid input.' }, 400, adminNoStoreHeaders());
+          }
+          const { username, password } = body;
 
-        if (username.length > 100 || password.length > 256) {
-           return jsonResponse({ success: false, error: 'Input too long.' }, 400);
-        }
+          if (typeof username !== 'string' || typeof password !== 'string') {
+            return jsonResponse({ success: false, error: 'Invalid input.' }, 400, adminNoStoreHeaders());
+          }
 
-        const configUser = env.ADMIN_USER;
-        const configHash = env.ADMIN_PASS_HASH;
-        const jwtSecret = env.JWT_SECRET;
+          if (username.length > 100 || password.length > 256) {
+            return jsonResponse({ success: false, error: 'Input too long.' }, 400, adminNoStoreHeaders());
+          }
 
-        if (!configUser || !configHash || !jwtSecret || jwtSecret.length < 32) {
-          console.error('[Admin] Missing or weak server-side credentials configuration.');
-          return jsonResponse({ success: false, error: 'Authentication unavailable.' }, 503);
-        }
+          const configUser = typeof env.ADMIN_USER === 'string' ? env.ADMIN_USER.trim() : '';
+          const configHash = typeof env.ADMIN_PASS_HASH === 'string' ? env.ADMIN_PASS_HASH.trim() : '';
+          const jwtSecret = typeof env.JWT_SECRET === 'string' ? env.JWT_SECRET : '';
 
-        const isUserValid = username === configUser;
-        let isPassValid = false;
-        
-        if (isUserValid) {
+          if (!configUser || !configHash || !jwtSecret || jwtSecret.trim().length < 32) {
+            console.error('[Admin] Missing or weak server-side credentials configuration.');
+            return jsonResponse({ success: false, error: 'Authentication unavailable.' }, 503, adminNoStoreHeaders());
+          }
+
+          if (username.trim().length === 0 || password.length === 0) {
+            return jsonResponse(
+              { success: false, error: 'Username and password are required.' },
+              400,
+              adminNoStoreHeaders()
+            );
+          }
+
+          // Constant-time username comparison + unconditional bcrypt verification to prevent timing oracle
+          const isUserValid = constantTimeEqual(username.trim(), configUser);
+          let isPassValid = false;
           try {
             isPassValid = await bcrypt.compare(password, configHash);
           } catch (err) {
             console.error('[Admin] Password comparison error:', err);
           }
+
+          if (!isUserValid || !isPassValid) {
+            const current = adminLoginAttempts.get(ip) || { attempts: 0, windowStart: now };
+            adminLoginAttempts.set(ip, {
+              attempts: current.attempts + 1,
+              windowStart: current.windowStart,
+            });
+            return jsonResponse({ success: false, error: 'Invalid credentials.' }, 401, adminNoStoreHeaders());
+          }
+
+          // Success: reset attempts
+          adminLoginAttempts.delete(ip);
+
+          const sessionDuration = 8 * 60 * 60 * 1000; // 8 hours
+          const payload = {
+            sub: configUser,
+            role: 'admin',
+            iat: now,
+            exp: now + sessionDuration,
+          };
+
+          const token = await signAdminToken(payload, jwtSecret);
+          const cookie = `admin_token=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${8 * 3600}`;
+
+          return jsonResponse({ success: true }, 200, adminNoStoreHeaders({ 'Set-Cookie': cookie }));
+        } catch {
+          return jsonResponse({ success: false, error: 'Internal error.' }, 500, adminNoStoreHeaders());
+        }
+      }
+
+      // 2. GET /api/admin/me
+      if (normalizedAdminPath === '/api/admin/me') {
+        if (request.method !== 'GET') {
+          return jsonResponse(
+            { success: false, error: 'Method Not Allowed' },
+            405,
+            adminNoStoreHeaders({ Allow: 'GET' })
+          );
         }
 
-        if (!isUserValid || !isPassValid) {
-          const current = adminLoginAttempts.get(ip) || { attempts: 0, windowStart: now };
-          adminLoginAttempts.set(ip, {
-            attempts: current.attempts + 1,
-            windowStart: current.windowStart
+        const token = extractAdminTokenFromRequest(request);
+        const verify = await verifyAdminToken(token, env.JWT_SECRET);
+
+        if (!verify.valid) {
+          return jsonResponse({ success: false, error: 'Unauthorized' }, 401, adminNoStoreHeaders());
+        }
+
+        return jsonResponse(
+          {
+            success: true,
+            user: {
+              username: verify.payload.sub,
+              role: 'admin',
+            },
+          },
+          200,
+          adminNoStoreHeaders()
+        );
+      }
+
+      // 3. POST /api/admin/logout
+      if (normalizedAdminPath === '/api/admin/logout') {
+        if (request.method !== 'POST') {
+          return jsonResponse(
+            { success: false, error: 'Method Not Allowed' },
+            405,
+            adminNoStoreHeaders({ Allow: 'POST' })
+          );
+        }
+
+        const csrfError = validateAdminCsrf(request, url, env);
+        if (csrfError) return csrfError;
+
+        const cookie = `admin_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+        return jsonResponse({ success: true }, 200, adminNoStoreHeaders({ 'Set-Cookie': cookie }));
+      }
+
+      // 4. ALL OTHER /api/admin/* ENDPOINTS: Strict Fail-Closed Admin Gate + CSRF + Native Handlers
+      const adminMutationCsrfError = validateAdminCsrf(request, url, env);
+      if (adminMutationCsrfError) return adminMutationCsrfError;
+
+      const adminToken = extractAdminTokenFromRequest(request);
+      const adminAuth = await verifyAdminTokenDetailed(adminToken, env.JWT_SECRET);
+      if (!adminAuth.valid) {
+        if (adminAuth.code === 'FORBIDDEN_ROLE') {
+          return jsonResponse(
+            { success: false, error: 'Forbidden: Administrator privileges required.' },
+            403,
+            adminNoStoreHeaders()
+          );
+        }
+        return jsonResponse({ success: false, error: 'Unauthorized' }, 401, adminNoStoreHeaders());
+      }
+
+      const verifiedAdminUsername = String(adminAuth.payload?.sub || 'Admin');
+      const isDevMode = isRecognizedDevMode(env);
+      const hasSupabaseAdminDb = Boolean(baseSupabaseUrl && supabaseServiceKey);
+
+      const supabaseAdminFetch = async (
+        relativePath: string,
+        init: RequestInit = {}
+      ): Promise<Response> => {
+        const headers = new Headers(init.headers || {});
+        headers.set('Accept', 'application/json');
+        headers.set('apikey', supabaseServiceKey);
+        headers.set('Authorization', `Bearer ${supabaseServiceKey}`);
+        if (init.body && !headers.has('Content-Type')) {
+          headers.set('Content-Type', 'application/json');
+        }
+        return fetch(`${baseSupabaseUrl}/rest/v1/${relativePath}`, {
+          ...init,
+          headers,
+        });
+      };
+
+      const recordWorkerAdminAudit = async (
+        action: string,
+        targetType: string,
+        targetId: string,
+        details: Record<string, any>
+      ) => {
+        if (!hasSupabaseAdminDb) return;
+        try {
+          await supabaseAdminFetch('moderation_audit_logs', {
+            method: 'POST',
+            headers: { Prefer: 'return=minimal' },
+            body: JSON.stringify({
+              actor_id: verifiedAdminUsername,
+              actor_nickname: verifiedAdminUsername,
+              actor_role: 'admin',
+              action,
+              target_type: targetType,
+              target_id: targetId,
+              details,
+            }),
           });
-          return jsonResponse({ success: false, error: 'Invalid credentials.' }, 401);
+        } catch {
+          // non-fatal best-effort audit write
         }
+      };
 
-        // Success: reset attempts
-        adminLoginAttempts.delete(ip);
-
-        const sessionDuration = 8 * 60 * 60 * 1000; // 8 hours
-        const payload = {
-          sub: username,
-          role: 'admin',
-          iat: now,
-          exp: now + sessionDuration
-        };
-
-        const token = await signAdminToken(payload, jwtSecret);
-        const cookie = `admin_token=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${8 * 3600}`;
-        
-        return jsonResponse({ success: true }, 200, { 'Set-Cookie': cookie });
-      } catch (err: any) {
-        return jsonResponse({ success: false, error: 'Internal error.' }, 500);
-      }
-    }
-
-    // GET /api/admin/me
-    if (url.pathname === '/api/admin/me' && request.method === 'GET') {
-      const cookieHeader = request.headers.get('Cookie') || '';
-      const cookieObj: Record<string, string> = {};
-      cookieHeader.split(';').forEach(c => {
-        const [k, v] = c.trim().split('=');
-        if (k && v) cookieObj[k] = v;
-      });
-      const token = cookieObj['admin_token'];
-
-      const verify = await verifyAdminToken(token, env.JWT_SECRET);
-      
-      if (!verify.valid) {
-        return jsonResponse({ success: false, error: 'Unauthorized' }, 401);
-      }
-
-      return jsonResponse({
-        success: true,
-        user: {
-          username: verify.payload.sub,
-          role: 'admin'
+      // GET /api/admin/settings & POST /api/admin/settings
+      if (normalizedAdminPath === '/api/admin/settings') {
+        if (request.method === 'GET') {
+          return jsonResponse({ success: true, settings: workerPlatformSettings }, 200, adminNoStoreHeaders());
         }
-      });
-    }
+        if (request.method === 'POST') {
+          const body: any = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return jsonResponse({ success: false, error: 'Invalid settings payload.' }, 400, adminNoStoreHeaders());
+          }
+          const nextFeatureFlags = { ...workerPlatformSettings.featureFlags };
+          if (body.featureFlags && typeof body.featureFlags === 'object') {
+            for (const key of Object.keys(nextFeatureFlags) as Array<keyof typeof nextFeatureFlags>) {
+              if (typeof body.featureFlags[key] === 'boolean') {
+                nextFeatureFlags[key] = body.featureFlags[key];
+              }
+            }
+          }
+          const nextRateLimits = { ...workerPlatformSettings.rateLimits };
+          if (body.rateLimits && typeof body.rateLimits === 'object') {
+            for (const key of Object.keys(nextRateLimits) as Array<keyof typeof nextRateLimits>) {
+              const val = body.rateLimits[key];
+              if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+                nextRateLimits[key] = Math.floor(val);
+              }
+            }
+          }
+          const nextContentPolicy = { ...workerPlatformSettings.contentPolicy };
+          if (body.contentPolicy && typeof body.contentPolicy === 'object') {
+            for (const key of Object.keys(nextContentPolicy) as Array<keyof typeof nextContentPolicy>) {
+              if (typeof body.contentPolicy[key] === 'boolean') {
+                nextContentPolicy[key] = body.contentPolicy[key];
+              }
+            }
+          }
+          const nextRetention = { ...workerPlatformSettings.retention };
+          if (body.retention && typeof body.retention === 'object') {
+            for (const key of Object.keys(nextRetention) as Array<keyof typeof nextRetention>) {
+              const val = body.retention[key];
+              if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+                nextRetention[key] = Math.floor(val);
+              }
+            }
+          }
+          workerPlatformSettings = {
+            featureFlags: nextFeatureFlags,
+            rateLimits: nextRateLimits,
+            contentPolicy: nextContentPolicy,
+            retention: nextRetention,
+          };
+          await recordWorkerAdminAudit('update_platform_settings', 'settings', 'global', {
+            updatedKeys: Object.keys(body),
+          });
+          return jsonResponse({ success: true, settings: workerPlatformSettings }, 200, adminNoStoreHeaders());
+        }
+        return jsonResponse({ success: false, error: 'Method Not Allowed' }, 405, adminNoStoreHeaders({ Allow: 'GET, POST' }));
+      }
 
-    // POST /api/admin/logout
-    if (url.pathname === '/api/admin/logout' && request.method === 'POST') {
-      const cookie = `admin_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-      return jsonResponse({ success: true }, 200, { 'Set-Cookie': cookie });
+      // GET /api/admin/moderators, POST /api/admin/moderators, DELETE /api/admin/moderators/:id
+      // (Phase 2 scope boundary: return read-only empty list on GET, explicit 501 on mutations)
+      if (
+        normalizedAdminPath === '/api/admin/moderators' ||
+        /^\/api\/admin\/moderators\/[^/]+$/.test(normalizedAdminPath)
+      ) {
+        if (normalizedAdminPath === '/api/admin/moderators' && request.method === 'GET') {
+          return jsonResponse(
+            { success: true, moderators: [], phase2Pending: true },
+            200,
+            adminNoStoreHeaders()
+          );
+        }
+        return jsonResponse(
+          { success: false, error: 'Moderator account management is scheduled for Phase 2.' },
+          501,
+          adminNoStoreHeaders()
+        );
+      }
+
+      // GET /api/admin/age-assurance/config & POST /api/admin/age-assurance/revoke
+      if (normalizedAdminPath === '/api/admin/age-assurance/config' && request.method === 'GET') {
+        return jsonResponse(
+          {
+            success: true,
+            config: {
+              minimumAge: 18,
+              selfDeclarationAllowed: true,
+              thirdPartyProvider: 'local_declaration_only',
+              strictEnforcement: workerPlatformSettings.contentPolicy.strictAgeGateMandatory,
+              disclaimerVersion: 'v2.0-dhaka-int-2026',
+              bangladeshLawsAcknowledged: true,
+              internationalCompliance: {
+                ukOnlineSafetyAct: true,
+                avmsdCompliant: true,
+                coppaStrict: true,
+              },
+            },
+          },
+          200,
+          adminNoStoreHeaders()
+        );
+      }
+
+      if (normalizedAdminPath === '/api/admin/age-assurance/revoke' && request.method === 'POST') {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse(
+            { success: false, error: 'Database service unavailable.' },
+            503,
+            adminNoStoreHeaders()
+          );
+        }
+        const body: any = await request.json().catch(() => null);
+        const userId = typeof body?.userId === 'string' ? body.userId.trim() : '';
+        const reason = typeof body?.reason === 'string' ? body.reason.trim() : 'Compliance revocation';
+        if (!userId) {
+          return jsonResponse({ success: false, error: 'userId is required.' }, 400, adminNoStoreHeaders());
+        }
+        const revokeRes = await supabaseAdminFetch(
+          `age_assurance_records?user_id=eq.${encodeURIComponent(userId)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ status: 'revoked', notes: reason, updated_at: new Date().toISOString() }),
+          }
+        );
+        if (!revokeRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to revoke age verification.' }, 502, adminNoStoreHeaders());
+        }
+        await recordWorkerAdminAudit('revoke_age_verification', 'user', userId, { reason });
+        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+      }
+
+      // GET /api/admin/metrics
+      if (normalizedAdminPath === '/api/admin/metrics' && request.method === 'GET') {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse(
+            {
+              success: true,
+              metrics: {
+                openReports: 0,
+                activeRestrictions: 0,
+                pendingAppeals: 0,
+                auditLogsCount: 0,
+              },
+            },
+            200,
+            adminNoStoreHeaders()
+          );
+        }
+        try {
+          const [repRes, restRes, appRes] = await Promise.all([
+            supabaseAdminFetch('reports?status=in.(received,investigating)&select=id'),
+            supabaseAdminFetch('user_restrictions?active=eq.true&select=id'),
+            supabaseAdminFetch('moderation_appeals?status=eq.pending&select=id'),
+          ]);
+          const reps = repRes.ok ? ((await repRes.json().catch(() => [])) as any[]) : [];
+          const rests = restRes.ok ? ((await restRes.json().catch(() => [])) as any[]) : [];
+          const apps = appRes.ok ? ((await appRes.json().catch(() => [])) as any[]) : [];
+          return jsonResponse(
+            {
+              success: true,
+              metrics: {
+                openReports: Array.isArray(reps) ? reps.length : 0,
+                activeRestrictions: Array.isArray(rests) ? rests.length : 0,
+                pendingAppeals: Array.isArray(apps) ? apps.length : 0,
+              },
+            },
+            200,
+            adminNoStoreHeaders()
+          );
+        } catch {
+          return jsonResponse({ success: false, error: 'Failed to load metrics.' }, 502, adminNoStoreHeaders());
+        }
+      }
+
+      // GET /api/admin/reports
+      if (normalizedAdminPath === '/api/admin/reports' && request.method === 'GET') {
+        if (!hasSupabaseAdminDb) {
+          if (isDevMode) {
+            return jsonResponse({ success: true, reports: [] }, 200, adminNoStoreHeaders());
+          }
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const dbRes = await supabaseAdminFetch('reports?select=*&order=created_at.desc&limit=100');
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to load reports.' }, 502, adminNoStoreHeaders());
+        }
+        const rows = (await dbRes.json().catch(() => [])) as any[];
+        const reports = (Array.isArray(rows) ? rows : []).map((row) => ({
+          id: row.id,
+          targetType: row.target_type || 'user',
+          targetId: row.reported_user_id || row.reported_message_id || row.reported_room_id || row.id,
+          reportedTarget: row.reported_target_text || row.reported_user_id || 'Unknown',
+          reportedUserId: row.reported_user_id || undefined,
+          category: row.category || 'other',
+          reasonText: row.details || '',
+          evidenceSnapshot: row.evidence_snapshot || undefined,
+          timestamp: row.created_at || new Date().toISOString(),
+          status: row.status || 'received',
+          actionTaken: row.action_taken || 'none',
+          moderatorNotes: row.moderator_notes || undefined,
+          reviewedBy: row.reviewer || row.resolved_by || undefined,
+          reviewedAt: row.resolved_at || undefined,
+        }));
+        return jsonResponse({ success: true, reports }, 200, adminNoStoreHeaders());
+      }
+
+      // PATCH /api/admin/reports/:id or POST /api/admin/reports/:id/status
+      const reportUpdateMatch = normalizedAdminPath.match(/^\/api\/admin\/reports\/([^/]+?)(?:\/status)?$/);
+      if (reportUpdateMatch && (request.method === 'PATCH' || request.method === 'POST')) {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const reportId = safeDecodeURIComponent(reportUpdateMatch[1]);
+        const body: any = await request.json().catch(() => null);
+        const status = typeof body?.status === 'string' ? body.status.trim() : '';
+        if (!['received', 'investigating', 'action_taken', 'resolved', 'dismissed'].includes(status)) {
+          return jsonResponse({ success: false, error: 'Invalid report status.' }, 400, adminNoStoreHeaders());
+        }
+        const actionTaken = typeof body?.actionTaken === 'string' ? body.actionTaken.trim() : 'none';
+        const moderatorNotes = typeof body?.moderatorNotes === 'string' ? body.moderatorNotes.slice(0, 1000) : undefined;
+        const dbRes = await supabaseAdminFetch(`reports?id=eq.${encodeURIComponent(reportId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            status,
+            action_taken: actionTaken,
+            ...(moderatorNotes !== undefined ? { moderator_notes: moderatorNotes } : {}),
+            reviewer: verifiedAdminUsername,
+            resolved_at: new Date().toISOString(),
+          }),
+        });
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to update report.' }, 502, adminNoStoreHeaders());
+        }
+        await recordWorkerAdminAudit(
+          status === 'dismissed' ? 'dismiss_report' : 'resolve_report',
+          'report',
+          reportId,
+          { status, actionTaken }
+        );
+        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+      }
+
+      // GET /api/admin/restrictions & POST /api/admin/restrictions
+      if (normalizedAdminPath === '/api/admin/restrictions') {
+        if (request.method === 'GET') {
+          if (!hasSupabaseAdminDb) {
+            if (isDevMode) {
+              return jsonResponse({ success: true, restrictions: [] }, 200, adminNoStoreHeaders());
+            }
+            return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+          }
+          const dbRes = await supabaseAdminFetch('user_restrictions?select=*&order=imposed_at.desc&limit=100');
+          if (!dbRes.ok) {
+            return jsonResponse({ success: false, error: 'Failed to load restrictions.' }, 502, adminNoStoreHeaders());
+          }
+          const rows = (await dbRes.json().catch(() => [])) as any[];
+          const restrictions = (Array.isArray(rows) ? rows : []).map((row) => ({
+            id: row.id,
+            userId: row.user_id,
+            userNickname: row.user_id,
+            type: row.restriction_type,
+            scope: row.scope || 'all',
+            reason: row.reason,
+            imposedBy: row.imposed_by || 'Moderation Team',
+            imposedAt: row.imposed_at,
+            expiresAt: row.expires_at || undefined,
+            active: Boolean(row.active),
+            liftedAt: row.lifted_at || undefined,
+            liftedBy: row.lifted_by || undefined,
+            liftReason: row.lift_reason || undefined,
+          }));
+          return jsonResponse({ success: true, restrictions }, 200, adminNoStoreHeaders());
+        }
+        if (request.method === 'POST') {
+          if (!hasSupabaseAdminDb) {
+            return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+          }
+          const body: any = await request.json().catch(() => null);
+          const userId = typeof body?.userId === 'string' ? body.userId.trim() : '';
+          const type = typeof body?.type === 'string' ? body.type.trim() : '';
+          const scope = typeof body?.scope === 'string' ? body.scope.trim() : 'all';
+          const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+          if (
+            !userId ||
+            !reason ||
+            !['warning', 'muted', 'suspended_24h', 'suspended_7d', 'suspended_30d', 'banned_permanent'].includes(type)
+          ) {
+            return jsonResponse({ success: false, error: 'Valid userId, type, and reason are required.' }, 400, adminNoStoreHeaders());
+          }
+          const durationHours =
+            type === 'muted'
+              ? 1
+              : type === 'suspended_24h'
+                ? 24
+                : type === 'suspended_7d'
+                  ? 24 * 7
+                  : type === 'suspended_30d'
+                    ? 24 * 30
+                    : null;
+          const expiresAt = durationHours ? new Date(Date.now() + durationHours * 3600_000).toISOString() : null;
+          const dbRes = await supabaseAdminFetch('user_restrictions', {
+            method: 'POST',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify({
+              user_id: userId,
+              restriction_type: type,
+              scope,
+              reason,
+              imposed_by: verifiedAdminUsername,
+              expires_at: expiresAt,
+              active: true,
+            }),
+          });
+          if (!dbRes.ok) {
+            return jsonResponse({ success: false, error: 'Failed to impose restriction.' }, 502, adminNoStoreHeaders());
+          }
+          const inserted = (await dbRes.json().catch(() => [])) as any[];
+          const row = Array.isArray(inserted) ? inserted[0] : inserted;
+          await recordWorkerAdminAudit('impose_restriction', 'user', userId, { type, scope, reason });
+          return jsonResponse(
+            {
+              success: true,
+              restriction: row
+                ? {
+                    id: row.id,
+                    userId: row.user_id,
+                    userNickname: body?.userNickname || row.user_id,
+                    type: row.restriction_type,
+                    scope: row.scope,
+                    reason: row.reason,
+                    imposedBy: row.imposed_by,
+                    imposedAt: row.imposed_at,
+                    expiresAt: row.expires_at || undefined,
+                    active: Boolean(row.active),
+                  }
+                : undefined,
+            },
+            200,
+            adminNoStoreHeaders()
+          );
+        }
+        return jsonResponse({ success: false, error: 'Method Not Allowed' }, 405, adminNoStoreHeaders({ Allow: 'GET, POST' }));
+      }
+
+      // POST /api/admin/restrictions/:id/lift
+      const liftRestrictionMatch = normalizedAdminPath.match(/^\/api\/admin\/restrictions\/([^/]+)\/lift$/);
+      if (liftRestrictionMatch && request.method === 'POST') {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const targetId = safeDecodeURIComponent(liftRestrictionMatch[1]);
+        const body: any = await request.json().catch(() => ({}));
+        const reason = typeof body?.reason === 'string' ? body.reason.trim() : 'Lifted by administrator';
+        const filterField = UUID_REGEX.test(targetId)
+          ? `or=(id.eq.${encodeURIComponent(targetId)},user_id.eq.${encodeURIComponent(targetId)})`
+          : `user_id=eq.${encodeURIComponent(targetId)}`;
+        const dbRes = await supabaseAdminFetch(`user_restrictions?${filterField}&active=eq.true`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            active: false,
+            lifted_at: new Date().toISOString(),
+            lifted_by: verifiedAdminUsername,
+            lift_reason: reason,
+          }),
+        });
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to lift restriction.' }, 502, adminNoStoreHeaders());
+        }
+        await recordWorkerAdminAudit('lift_restriction', 'user', targetId, { reason });
+        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+      }
+
+      // GET /api/admin/appeals
+      if (normalizedAdminPath === '/api/admin/appeals' && request.method === 'GET') {
+        if (!hasSupabaseAdminDb) {
+          if (isDevMode) {
+            return jsonResponse({ success: true, appeals: [] }, 200, adminNoStoreHeaders());
+          }
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const dbRes = await supabaseAdminFetch('moderation_appeals?select=*&order=created_at.desc&limit=100');
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to load appeals.' }, 502, adminNoStoreHeaders());
+        }
+        const rows = (await dbRes.json().catch(() => [])) as any[];
+        const appeals = (Array.isArray(rows) ? rows : []).map((row) => ({
+          id: row.id,
+          restrictionId: row.restriction_id,
+          userId: row.user_id,
+          userNickname: row.user_id,
+          statement: row.statement,
+          createdAt: row.created_at,
+          status: row.status,
+          reviewedBy: row.reviewed_by || undefined,
+          reviewNotes: row.review_notes || undefined,
+          reviewedAt: row.reviewed_at || undefined,
+        }));
+        return jsonResponse({ success: true, appeals }, 200, adminNoStoreHeaders());
+      }
+
+      // POST /api/admin/appeals/:id/review
+      const appealReviewMatch = normalizedAdminPath.match(/^\/api\/admin\/appeals\/([^/]+)\/review$/);
+      if (appealReviewMatch && request.method === 'POST') {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const appealId = safeDecodeURIComponent(appealReviewMatch[1]);
+        const body: any = await request.json().catch(() => null);
+        const status = body?.status === 'accepted' || body?.status === 'rejected' ? body.status : null;
+        if (!status) {
+          return jsonResponse({ success: false, error: 'Valid appeal status (accepted/rejected) required.' }, 400, adminNoStoreHeaders());
+        }
+        const notes = typeof body?.notes === 'string' ? body.notes.slice(0, 1000) : '';
+        const dbRes = await supabaseAdminFetch(`moderation_appeals?id=eq.${encodeURIComponent(appealId)}`, {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: JSON.stringify({
+            status,
+            reviewed_by: verifiedAdminUsername,
+            review_notes: notes,
+            reviewed_at: new Date().toISOString(),
+          }),
+        });
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to review appeal.' }, 502, adminNoStoreHeaders());
+        }
+        const rows = (await dbRes.json().catch(() => [])) as any[];
+        const appealRow = Array.isArray(rows) ? rows[0] : rows;
+        if (status === 'accepted' && appealRow?.restriction_id) {
+          await supabaseAdminFetch(`user_restrictions?id=eq.${encodeURIComponent(appealRow.restriction_id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              active: false,
+              lifted_at: new Date().toISOString(),
+              lifted_by: verifiedAdminUsername,
+              lift_reason: notes || 'Appeal accepted',
+            }),
+          });
+        }
+        await recordWorkerAdminAudit('review_appeal', 'appeal', appealId, { status, notes });
+        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+      }
+
+      // GET /api/admin/audit-logs
+      if (normalizedAdminPath === '/api/admin/audit-logs' && request.method === 'GET') {
+        if (!hasSupabaseAdminDb) {
+          if (isDevMode) {
+            return jsonResponse({ success: true, auditLogs: [], logs: [] }, 200, adminNoStoreHeaders());
+          }
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const dbRes = await supabaseAdminFetch('moderation_audit_logs?select=*&order=created_at.desc&limit=100');
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to load audit logs.' }, 502, adminNoStoreHeaders());
+        }
+        const rows = (await dbRes.json().catch(() => [])) as any[];
+        const auditLogs = (Array.isArray(rows) ? rows : []).map((row) => ({
+          id: row.id,
+          actorId: row.actor_id,
+          actorNickname: row.actor_nickname,
+          actorRole: row.actor_role,
+          action: row.action,
+          targetType: row.target_type,
+          targetId: row.target_id,
+          details: row.details || {},
+          timestamp: row.created_at,
+        }));
+        return jsonResponse({ success: true, auditLogs, logs: auditLogs }, 200, adminNoStoreHeaders());
+      }
+
+      // GET /api/admin/media & DELETE /api/admin/media/:id
+      if (normalizedAdminPath === '/api/admin/media' && request.method === 'GET') {
+        if (!hasSupabaseAdminDb) {
+          if (isDevMode) {
+            return jsonResponse({ success: true, media: [] }, 200, adminNoStoreHeaders());
+          }
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const dbRes = await supabaseAdminFetch('media_uploads?select=*&order=created_at.desc&limit=100');
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to list media.' }, 502, adminNoStoreHeaders());
+        }
+        const rows = (await dbRes.json().catch(() => [])) as any[];
+        return jsonResponse({ success: true, media: Array.isArray(rows) ? rows : [] }, 200, adminNoStoreHeaders());
+      }
+
+      const adminMediaDeleteMatch = normalizedAdminPath.match(/^\/api\/admin\/media\/([^/]+)$/);
+      if (adminMediaDeleteMatch && request.method === 'DELETE') {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const mediaId = safeDecodeURIComponent(adminMediaDeleteMatch[1]);
+        if (env?.CHAT_MEDIA) {
+          await env.CHAT_MEDIA.delete(`media/objects/${mediaId}`).catch(() => {});
+        }
+        const dbRes = await supabaseAdminFetch(`media_uploads?id=eq.${encodeURIComponent(mediaId)}`, {
+          method: 'DELETE',
+        });
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to delete media metadata.' }, 502, adminNoStoreHeaders());
+        }
+        await recordWorkerAdminAudit('delete_media', 'media', mediaId, {});
+        return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+      }
+
+      // /api/admin/rooms & /api/admin/rooms/:id
+      if (normalizedAdminPath === '/api/admin/rooms') {
+        if (request.method === 'GET') {
+          if (!hasSupabaseAdminDb) {
+            return jsonResponse({ success: true, rooms: ROOMS_CONFIG }, 200, adminNoStoreHeaders());
+          }
+          const dbRes = await supabaseAdminFetch('rooms_dynamic?select=*&order=created_at.asc');
+          const rows = dbRes.ok ? ((await dbRes.json().catch(() => [])) as any[]) : [];
+          return jsonResponse(
+            { success: true, rooms: Array.isArray(rows) && rows.length > 0 ? rows : ROOMS_CONFIG },
+            200,
+            adminNoStoreHeaders()
+          );
+        }
+        if (request.method === 'POST') {
+          if (!hasSupabaseAdminDb) {
+            return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+          }
+          const body: any = await request.json().catch(() => null);
+          if (!body?.id || !body?.slug) {
+            return jsonResponse({ success: false, error: 'Room id and slug required.' }, 400, adminNoStoreHeaders());
+          }
+          const dbRes = await supabaseAdminFetch('rooms_dynamic', {
+            method: 'POST',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify({
+              id: String(body.id),
+              slug: String(body.slug),
+              name_en: String(body.name?.en || body.name_en || body.slug),
+              name_bn: String(body.name?.bn || body.name_bn || body.slug),
+              description_en: String(body.description?.en || body.description_en || ''),
+              description_bn: String(body.description?.bn || body.description_bn || ''),
+              category: String(body.category || 'social'),
+              language: String(body.language || 'en'),
+              modes: Array.isArray(body.modes) ? body.modes : ['text'],
+              is_18_plus: Boolean(body.is18Plus),
+              requires_account: Boolean(body.requiresAccount),
+              country: body.country || null,
+              region: body.region || null,
+            }),
+          });
+          if (!dbRes.ok) {
+            return jsonResponse({ success: false, error: 'Failed to create room.' }, 502, adminNoStoreHeaders());
+          }
+          const created = await dbRes.json().catch(() => null);
+          return jsonResponse({ success: true, room: Array.isArray(created) ? created[0] : created }, 200, adminNoStoreHeaders());
+        }
+      }
+
+      const adminRoomIdMatch = normalizedAdminPath.match(/^\/api\/admin\/rooms\/([^/]+)$/);
+      if (adminRoomIdMatch) {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const roomId = safeDecodeURIComponent(adminRoomIdMatch[1]);
+        if (request.method === 'PUT') {
+          const body: any = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object') {
+            return jsonResponse({ success: false, error: 'Invalid room update payload.' }, 400, adminNoStoreHeaders());
+          }
+          const dbRes = await supabaseAdminFetch(`rooms_dynamic?id=eq.${encodeURIComponent(roomId)}`, {
+            method: 'PATCH',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify({
+              ...(body.name?.en ? { name_en: String(body.name.en) } : {}),
+              ...(body.name?.bn ? { name_bn: String(body.name.bn) } : {}),
+              ...(body.description?.en ? { description_en: String(body.description.en) } : {}),
+              ...(body.description?.bn ? { description_bn: String(body.description.bn) } : {}),
+              ...(typeof body.is18Plus === 'boolean' ? { is_18_plus: body.is18Plus } : {}),
+              updated_at: new Date().toISOString(),
+            }),
+          });
+          if (!dbRes.ok) {
+            return jsonResponse({ success: false, error: 'Failed to update room.' }, 502, adminNoStoreHeaders());
+          }
+          const updated = await dbRes.json().catch(() => []);
+          if (!Array.isArray(updated) || updated.length === 0) {
+            return jsonResponse({ success: false, error: 'Room not found.' }, 404, adminNoStoreHeaders());
+          }
+          return jsonResponse({ success: true, room: updated[0] }, 200, adminNoStoreHeaders());
+        }
+        if (request.method === 'DELETE') {
+          const dbRes = await supabaseAdminFetch(`rooms_dynamic?id=eq.${encodeURIComponent(roomId)}`, {
+            method: 'DELETE',
+          });
+          if (!dbRes.ok) {
+            return jsonResponse({ success: false, error: 'Failed to delete room.' }, 502, adminNoStoreHeaders());
+          }
+          return jsonResponse({ success: true }, 200, adminNoStoreHeaders());
+        }
+      }
+
+      // PUT /api/admin/guides/:slug
+      const adminGuideMatch = normalizedAdminPath.match(/^\/api\/admin\/guides\/([^/]+)$/);
+      if (adminGuideMatch && request.method === 'PUT') {
+        if (!hasSupabaseAdminDb) {
+          return jsonResponse({ success: false, error: 'Database service unavailable.' }, 503, adminNoStoreHeaders());
+        }
+        const slug = safeDecodeURIComponent(adminGuideMatch[1]);
+        const body: any = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object') {
+          return jsonResponse({ success: false, error: 'Invalid guide payload.' }, 400, adminNoStoreHeaders());
+        }
+        const dbRes = await supabaseAdminFetch(`community_guides?slug=eq.${encodeURIComponent(slug)}`, {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: JSON.stringify({
+            ...(body.title?.en ? { title_en: String(body.title.en) } : {}),
+            ...(body.title?.bn ? { title_bn: String(body.title.bn) } : {}),
+            ...(body.summary?.en ? { summary_en: String(body.summary.en) } : {}),
+            ...(body.summary?.bn ? { summary_bn: String(body.summary.bn) } : {}),
+            ...(Array.isArray(body.sections) ? { sections: body.sections } : {}),
+            last_updated: new Date().toISOString(),
+          }),
+        });
+        if (!dbRes.ok) {
+          return jsonResponse({ success: false, error: 'Failed to update guide.' }, 502, adminNoStoreHeaders());
+        }
+        const rows = (await dbRes.json().catch(() => [])) as any[];
+        return jsonResponse({ success: true, guide: Array.isArray(rows) ? rows[0] : rows }, 200, adminNoStoreHeaders());
+      }
+
+      return jsonResponse(
+        {
+          success: false,
+          error: 'Not Found: Admin API endpoint is not implemented.',
+          path: normalizedAdminPath,
+        },
+        404,
+        adminNoStoreHeaders()
+      );
     }
 
     // -------------------------------------------------------------------------

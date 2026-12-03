@@ -1630,15 +1630,19 @@ export function createExpressApp(dbEnvOverride?: {
     const expectedHash = process.env.ADMIN_PASS_HASH;
     const secret = process.env.JWT_SECRET;
 
-    // Fail securely if environment variables are missing or default
+    // Fail securely if environment variables are missing, weak, or default
     if (
       !expectedUser ||
+      !expectedUser.trim() ||
       !expectedHash ||
+      !expectedHash.trim() ||
       !secret ||
+      secret.trim().length < 32 ||
       secret === 'fallback_secret' ||
       secret === 'change_me'
     ) {
       console.error('[Admin Auth] Missing or unsafe ADMIN_USER, ADMIN_PASS_HASH, or JWT_SECRET configuration.');
+      res.setHeader('Cache-Control', 'private, no-store');
       return res.status(500).json({
         success: false,
         error: 'Administrator authentication is not properly configured on this server.',
@@ -1646,15 +1650,23 @@ export function createExpressApp(dbEnvOverride?: {
     }
 
     if (!username || !password || typeof username !== 'string' || typeof password !== 'string') {
+      res.setHeader('Cache-Control', 'private, no-store');
       return res.status(400).json({
         success: false,
         error: 'Username and password are required.',
       });
     }
 
-    const isUserValid = username === expectedUser;
-    let isPassValid = false;
+    const userBufA = Buffer.from(username, 'utf8');
+    const userBufB = Buffer.from(expectedUser, 'utf8');
+    const maxLen = Math.max(userBufA.length, userBufB.length);
+    const paddedA = Buffer.alloc(maxLen);
+    const paddedB = Buffer.alloc(maxLen);
+    userBufA.copy(paddedA);
+    userBufB.copy(paddedB);
+    const isUserValid = userBufA.length === userBufB.length && crypto.timingSafeEqual(paddedA, paddedB);
 
+    let isPassValid = false;
     try {
       isPassValid = bcrypt.compareSync(password, expectedHash);
     } catch (err) {
@@ -1662,6 +1674,7 @@ export function createExpressApp(dbEnvOverride?: {
       isPassValid = false;
     }
 
+    res.setHeader('Cache-Control', 'private, no-store');
     if (isUserValid && isPassValid) {
       loginAttemptsMap.delete(ip);
       const token = jwt.sign({ role: 'admin', username: expectedUser }, secret, {
@@ -1700,6 +1713,7 @@ export function createExpressApp(dbEnvOverride?: {
   });
 
   app.post('/api/admin/logout', (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
     res.clearCookie('admin_token', {
       path: '/',
       httpOnly: true,
@@ -2149,7 +2163,8 @@ export function createExpressApp(dbEnvOverride?: {
   });
 
   app.get('/api/admin/audit-logs', adminAuthMiddleware('admin'), (req, res) => {
-    res.json({ success: true, logs: getModerationAuditLogs() });
+    const auditLogs = getModerationAuditLogs();
+    res.json({ success: true, auditLogs, logs: auditLogs });
   });
 
   app.get('/api/admin/settings', adminAuthMiddleware('moderator'), (req, res) => {

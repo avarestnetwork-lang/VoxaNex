@@ -21,6 +21,7 @@ export const AdminLoginPage: React.FC = () => {
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
         },
@@ -30,7 +31,8 @@ export const AdminLoginPage: React.FC = () => {
         }),
       });
 
-      const data = (await res.json()) as { success?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string };
+      setPassword('');
 
       if (!res.ok || !data.success) {
         setError(data.error || 'Authentication failed. Invalid administrator credentials.');
@@ -39,6 +41,7 @@ export const AdminLoginPage: React.FC = () => {
         navigate('/admin/dashboard');
       }
     } catch (err) {
+      setPassword('');
       setError('Connection error. Unable to reach authentication server.');
     } finally {
       setLoading(false);

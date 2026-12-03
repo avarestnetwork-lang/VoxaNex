@@ -16,11 +16,17 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) =>
     let isMounted = true;
     const verifyAdminSession = async () => {
       try {
-        const res = await fetch('/api/admin/me');
+        const res = await fetch('/api/admin/me', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
         if (!isMounted) return;
 
         if (res.ok) {
-          const data = (await res.json()) as { success?: boolean; user?: { role?: string } };
+          const data = (await res.json().catch(() => ({}))) as {
+            success?: boolean;
+            user?: { role?: string };
+          };
           if (data.success && data.user?.role === 'admin') {
             setAuthorized(true);
           } else {

@@ -326,12 +326,14 @@ class SafetyService {
   /**
    * Admin / Moderator Console Functions
    */
-  async fetchAdminReports(role = 'admin'): Promise<SafetyReport[]> {
+  async fetchAdminReports(_role = 'admin'): Promise<SafetyReport[]> {
     try {
       const res = await fetch('/api/admin/reports', {
-        headers: { 'x-user-role': role },
+        credentials: 'same-origin',
+        cache: 'no-store',
       });
-      const data = (await res.json()) as { reports?: SafetyReport[] };
+      if (!res.ok) return [];
+      const data = (await res.json().catch(() => ({}))) as { reports?: SafetyReport[] };
       return data.reports || [];
     } catch {
       return [];
@@ -346,24 +348,28 @@ class SafetyService {
     _role = 'admin'
   ): Promise<boolean> {
     try {
-      const res = await fetch(`/api/admin/reports/${reportId}`, {
+      const res = await fetch(`/api/admin/reports/${encodeURIComponent(reportId)}`, {
         method: 'PATCH',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status, actionTaken, moderatorNotes }),
       });
-      const data = (await res.json()) as { success?: boolean };
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean };
       return Boolean(data.success);
     } catch {
       return false;
     }
   }
 
-  async fetchAdminRestrictions(role = 'admin'): Promise<UserRestrictionRecord[]> {
+  async fetchAdminRestrictions(_role = 'admin'): Promise<UserRestrictionRecord[]> {
     try {
       const res = await fetch('/api/admin/restrictions', {
-        headers: { 'x-user-role': role },
+        credentials: 'same-origin',
+        cache: 'no-store',
       });
-      const data = (await res.json()) as { restrictions?: UserRestrictionRecord[] };
+      if (!res.ok) return [];
+      const data = (await res.json().catch(() => ({}))) as { restrictions?: UserRestrictionRecord[] };
       return data.restrictions || [];
     } catch {
       return [];
@@ -381,62 +387,78 @@ class SafetyService {
     try {
       const res = await fetch('/api/admin/restrictions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-role': params.role || 'admin' },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
       });
-      return (await res.json()) as { success: boolean; restriction?: UserRestrictionRecord; error?: string };
+      return (await res.json().catch(() => ({ success: false, error: 'Failed to impose restriction' }))) as {
+        success: boolean;
+        restriction?: UserRestrictionRecord;
+        error?: string;
+      };
     } catch (err: any) {
       return { success: false, error: err.message };
     }
   }
 
-  async liftRestriction(userId: string, reason: string, role = 'admin'): Promise<boolean> {
+  async liftRestriction(userId: string, reason: string, _role = 'admin'): Promise<boolean> {
     try {
-      const res = await fetch(`/api/admin/restrictions/${userId}/lift`, {
+      const res = await fetch(`/api/admin/restrictions/${encodeURIComponent(userId)}/lift`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-role': role },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason }),
       });
-      const data = (await res.json()) as { success?: boolean };
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean };
       return Boolean(data.success);
     } catch {
       return false;
     }
   }
 
-  async fetchAdminAppeals(role = 'admin'): Promise<ModerationAppeal[]> {
+  async fetchAdminAppeals(_role = 'admin'): Promise<ModerationAppeal[]> {
     try {
       const res = await fetch('/api/admin/appeals', {
-        headers: { 'x-user-role': role },
+        credentials: 'same-origin',
+        cache: 'no-store',
       });
-      const data = (await res.json()) as { appeals?: ModerationAppeal[] };
+      if (!res.ok) return [];
+      const data = (await res.json().catch(() => ({}))) as { appeals?: ModerationAppeal[] };
       return data.appeals || [];
     } catch {
       return [];
     }
   }
 
-  async reviewAppeal(appealId: string, status: 'accepted' | 'rejected', notes?: string, role = 'admin'): Promise<boolean> {
+  async reviewAppeal(appealId: string, status: 'accepted' | 'rejected', notes?: string, _role = 'admin'): Promise<boolean> {
     try {
-      const res = await fetch(`/api/admin/appeals/${appealId}/review`, {
+      const res = await fetch(`/api/admin/appeals/${encodeURIComponent(appealId)}/review`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-role': role },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status, notes }),
       });
-      const data = (await res.json()) as { success?: boolean };
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean };
       return Boolean(data.success);
     } catch {
       return false;
     }
   }
 
-  async fetchAuditLogs(role = 'admin'): Promise<ModerationAuditLog[]> {
+  async fetchAuditLogs(_role = 'admin'): Promise<ModerationAuditLog[]> {
     try {
       const res = await fetch('/api/admin/audit-logs', {
-        headers: { 'x-user-role': role },
+        credentials: 'same-origin',
+        cache: 'no-store',
       });
-      const data = (await res.json()) as { auditLogs?: ModerationAuditLog[] };
-      return data.auditLogs || [];
+      if (!res.ok) return [];
+      const data = (await res.json().catch(() => ({}))) as {
+        auditLogs?: ModerationAuditLog[];
+        logs?: ModerationAuditLog[];
+      };
+      return data.auditLogs || data.logs || [];
     } catch {
       return [];
     }

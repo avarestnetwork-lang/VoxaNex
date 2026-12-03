@@ -69,16 +69,39 @@ export const AdminDashboardPage: React.FC = () => {
   const [imposingModalOpen, setImposingModalOpen] = useState(false);
   const [moderatorNotes, setModeratorNotes] = useState<Record<string, string>>({});
 
+  const handleExpiredSession = () => {
+    navigate('/admin/login');
+  };
+
   const loadData = async () => {
     setLoading(true);
     try {
-      const [reps, restrs, apps, logs, settsRes, modsRes] = await Promise.all([
+      const [reps, restrs, apps, logs, settingsRaw, modsRaw] = await Promise.all([
         safetyService.fetchAdminReports('admin'),
         safetyService.fetchAdminRestrictions('admin'),
         safetyService.fetchAdminAppeals('admin'),
         safetyService.fetchAuditLogs('admin'),
-        fetch('/api/admin/settings').then((r) => r.json() as Promise<{ settings?: AdminPlatformSettings }>),
-        fetch('/api/admin/moderators').then((r) => r.json() as Promise<{ moderators?: ModeratorAssignment[] }>),
+        fetch('/api/admin/settings', { credentials: 'same-origin', cache: 'no-store' }),
+        fetch('/api/admin/moderators', { credentials: 'same-origin', cache: 'no-store' }),
+      ]);
+
+      if (
+        settingsRaw.status === 401 ||
+        settingsRaw.status === 403 ||
+        modsRaw.status === 401 ||
+        modsRaw.status === 403
+      ) {
+        handleExpiredSession();
+        return;
+      }
+
+      const [settsRes, modsRes] = await Promise.all([
+        settingsRaw.ok
+          ? (settingsRaw.json().catch(() => ({})) as Promise<{ settings?: AdminPlatformSettings }>)
+          : Promise.resolve({} as { settings?: AdminPlatformSettings }),
+        modsRaw.ok
+          ? (modsRaw.json().catch(() => ({})) as Promise<{ moderators?: ModeratorAssignment[] }>)
+          : Promise.resolve({} as { moderators?: ModeratorAssignment[] }),
       ]);
 
       setReports(reps);
@@ -92,7 +115,7 @@ export const AdminDashboardPage: React.FC = () => {
         setModerators(modsRes.moderators);
       }
     } catch {
-      // ignore
+      // ignore non-fatal network failures during background sync
     }
     setLoading(false);
   };
@@ -170,14 +193,22 @@ export const AdminDashboardPage: React.FC = () => {
 
     const res = await fetch('/api/admin/settings', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-role': 'admin' },
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ featureFlags: updatedFlags }),
     });
-    const data = (await res.json()) as { settings?: AdminPlatformSettings };
-    if (data.settings) {
+    if (res.status === 401 || res.status === 403) {
+      handleExpiredSession();
+      return;
+    }
+    const data = (await res.json().catch(() => ({}))) as { settings?: AdminPlatformSettings; error?: string };
+    if (res.ok && data.settings) {
       setSettings(data.settings);
       setActionFeedback(`Feature flag ${key} updated.`);
       setTimeout(() => setActionFeedback(null), 2000);
+    } else {
+      setActionFeedback(data.error || `Failed to update feature flag ${key}.`);
+      setTimeout(() => setActionFeedback(null), 2500);
     }
   };
 
@@ -188,6 +219,7 @@ export const AdminDashboardPage: React.FC = () => {
     try {
       const res = await fetch('/api/admin/moderators', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           roomId: modRoomId,
@@ -196,8 +228,12 @@ export const AdminDashboardPage: React.FC = () => {
           gender: modGender,
         }),
       });
+      if (res.status === 401 || res.status === 403) {
+        handleExpiredSession();
+        return;
+      }
 
-      const data = (await res.json()) as { success?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string };
       if (res.ok && data.success) {
         setActionFeedback(`Assigned ${modUsername} as ${modGender} moderator for ${modRoomId}.`);
         setModUserId('');
@@ -214,10 +250,15 @@ export const AdminDashboardPage: React.FC = () => {
 
   const handleRevokeModerator = async (assignmentId: string) => {
     try {
-      const res = await fetch(`/api/admin/moderators/${assignmentId}`, {
+      const res = await fetch(`/api/admin/moderators/${encodeURIComponent(assignmentId)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
       });
-      const data = (await res.json()) as { success?: boolean; error?: string };
+      if (res.status === 401 || res.status === 403) {
+        handleExpiredSession();
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string };
       if (res.ok && data.success) {
         setActionFeedback(`Revoked moderator assignment ${assignmentId}.`);
         loadData();
@@ -236,7 +277,10 @@ export const AdminDashboardPage: React.FC = () => {
     if (loggingOut) return;
     setLoggingOut(true);
     try {
-      const res = await fetch('/api/admin/logout', { method: 'POST' });
+      const res = await fetch('/api/admin/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
       if (res.ok) {
         navigate('/admin/login');
       } else {
