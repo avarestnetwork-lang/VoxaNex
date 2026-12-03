@@ -37,6 +37,7 @@ import {
   acceptDurableCall,
   rejectDurableCall,
   endDurableCall,
+  postDurableCallSignal,
   reapStaleCalls,
   getDurableCallById,
 } from '../src/lib/callRegistry';
@@ -97,6 +98,9 @@ const MOCK_KEY = 'mock_key_concurrency_secret';
 // In-memory tables for simulation
 let CALL_SESSIONS_TABLE: any[] = [];
 let RESERVATIONS_TABLE: any[] = [];
+let WEBRTC_SIGNALS_TABLE: any[] = [];
+let MANUAL_RESERVATION_POST_COUNT = 0;
+let MANUAL_RESERVATION_DELETE_COUNT = 0;
 const REALTIME_EVENTS: Array<{ topic: string; event: string; payload: any }> = [];
 
 function setupFetchMock() {
@@ -105,8 +109,21 @@ function setupFetchMock() {
     const method = (init?.method || 'GET').toUpperCase();
     const bodyData = init?.body ? JSON.parse(String(init.body)) : null;
 
-    // Realtime Broadcast endpoint
+    // Realtime Broadcast endpoint (supports v2.97 httpSend /:topic/events/:event and legacy /broadcast)
     if (urlStr.includes('/api/v1/broadcast') || urlStr.includes('/realtime/v1/api/broadcast')) {
+      const u = new URL(urlStr);
+      const httpSendMatch = u.pathname.match(/^\/realtime\/v1\/api\/broadcast\/([^/]+)\/events\/([^/]+)$/);
+      if (httpSendMatch) {
+        REALTIME_EVENTS.push({
+          topic: decodeURIComponent(httpSendMatch[1]),
+          event: decodeURIComponent(httpSendMatch[2]),
+          payload: bodyData,
+        });
+        return new Response(JSON.stringify({ status: 'ok' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       const messages = Array.isArray(bodyData?.messages) ? bodyData.messages : [bodyData];
       for (const m of messages) {
         REALTIME_EVENTS.push({
@@ -115,7 +132,10 @@ function setupFetchMock() {
           payload: m?.payload,
         });
       }
-      return new Response(JSON.stringify({ status: 'ok' }), { status: 202 });
+      return new Response(JSON.stringify({ status: 'ok' }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
 
     // Profiles table
@@ -191,6 +211,7 @@ function setupFetchMock() {
         return new Response(JSON.stringify(matched), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (method === 'POST') {
+        MANUAL_RESERVATION_POST_COUNT++;
         // Enforce primary key constraint on participant_id
         if (RESERVATIONS_TABLE.some((r) => r.participant_id === bodyData.participant_id)) {
           return new Response(
@@ -205,6 +226,7 @@ function setupFetchMock() {
         return new Response(JSON.stringify([bodyData]), { status: 201, headers: { 'Content-Type': 'application/json' } });
       }
       if (method === 'DELETE') {
+        MANUAL_RESERVATION_DELETE_COUNT++;
         const callIdFilter = u.searchParams.get('call_id');
         if (callIdFilter && callIdFilter.startsWith('eq.')) {
           const cid = callIdFilter.slice(3);
@@ -214,6 +236,20 @@ function setupFetchMock() {
           RESERVATIONS_TABLE = RESERVATIONS_TABLE.filter((r) => !cids.includes(r.call_id));
         }
         return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
+
+    // WebRTC signals table
+    if (urlStr.includes('/rest/v1/webrtc_signals')) {
+      if (method === 'POST') {
+        WEBRTC_SIGNALS_TABLE.push(bodyData);
+        return new Response(JSON.stringify([bodyData]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (method === 'GET') {
+        return new Response(JSON.stringify(WEBRTC_SIGNALS_TABLE), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
     }
 
@@ -246,7 +282,7 @@ function setupFetchMock() {
       }
 
       if (method === 'POST') {
-        // Enforce partial unique index: only 1 active call per callee
+        // Enforce partial unique indexes + atomic trigger reservation PK
         if (
           bodyData.status === 'active' &&
           CALL_SESSIONS_TABLE.some((c) => c.status === 'active' && c.callee_id === bodyData.callee_id)
@@ -259,13 +295,41 @@ function setupFetchMock() {
             { status: 409, headers: { 'Content-Type': 'application/json' } }
           );
         }
+        if (
+          bodyData.status === 'active' &&
+          CALL_SESSIONS_TABLE.some((c) => c.status === 'active' && c.initiator_id === bodyData.initiator_id)
+        ) {
+          return new Response(
+            JSON.stringify({
+              code: '23505',
+              message: 'duplicate key value violates unique constraint "uq_call_sessions_active_initiator"',
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (
+          bodyData.status === 'active' &&
+          RESERVATIONS_TABLE.some(
+            (r) => r.participant_id === bodyData.initiator_id || r.participant_id === bodyData.callee_id
+          )
+        ) {
+          return new Response(
+            JSON.stringify({
+              code: '23505',
+              message: 'duplicate key value violates unique constraint "call_active_reservations_pkey"',
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         const newRow = { ...bodyData, started_at: bodyData.started_at || new Date().toISOString() };
         CALL_SESSIONS_TABLE.push(newRow);
-        // Simulate trigger insert into reservations
-        RESERVATIONS_TABLE.push(
-          { participant_id: newRow.initiator_id, call_id: newRow.id, role: 'initiator' },
-          { participant_id: newRow.callee_id, call_id: newRow.id, role: 'callee' }
-        );
+        // Simulate atomic trigger fn_sync_call_active_reservation_insert
+        if (newRow.status === 'active') {
+          RESERVATIONS_TABLE.push(
+            { participant_id: newRow.initiator_id, call_id: newRow.id, role: 'initiator' },
+            { participant_id: newRow.callee_id, call_id: newRow.id, role: 'callee' }
+          );
+        }
         return new Response(JSON.stringify([newRow]), { status: 201, headers: { 'Content-Type': 'application/json' } });
       }
 
@@ -805,6 +869,369 @@ async function runTests() {
 
   // Clean up
   await endDurableCall(dbEnv, raceCall.data!.callId, USER_A, 'Test completed');
+
+  // ===========================================================================
+  // Part F.13 — Reservation Race Correction, Opposite-Direction & Migration Audit
+  // ===========================================================================
+  console.log('\n--- PART F.13: RESERVATION RACE & LIFECYCLE INTEGRITY TESTS ---');
+
+  // Test 11: Stale reject race after accept CANNOT delete accepted call's reservation
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  MANUAL_RESERVATION_POST_COUNT = 0;
+  MANUAL_RESERVATION_DELETE_COUNT = 0;
+
+  const raceAcceptRejectCall = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  assert(
+    raceAcceptRejectCall.ok &&
+      RESERVATIONS_TABLE.length === 2 &&
+      MANUAL_RESERVATION_POST_COUNT === 0,
+    '11a. Single authoritative DB trigger reserves both participants with 0 duplicate app-level INSERTs'
+  );
+
+  // Interleave acceptDurableCall right before rejectDurableCall's PATCH executes
+  const baseFetch11 = globalThis.fetch;
+  let injectedAccept = false;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    const method = (init?.method || 'GET').toUpperCase();
+    if (
+      !injectedAccept &&
+      method === 'PATCH' &&
+      urlStr.includes('/rest/v1/call_sessions') &&
+      urlStr.includes('signaling_state=in.(initiated,ringing)')
+    ) {
+      injectedAccept = true;
+      // Simulate concurrent accept winning right before reject's PATCH hits Postgres
+      const idx = CALL_SESSIONS_TABLE.findIndex((c) => c.id === raceAcceptRejectCall.data!.callId);
+      if (idx >= 0) {
+        CALL_SESSIONS_TABLE[idx] = {
+          ...CALL_SESSIONS_TABLE[idx],
+          signaling_state: 'connecting',
+          outcome: 'accepted',
+        };
+      }
+    }
+    return baseFetch11(input, init);
+  };
+
+  const staleRejectAfterAccept = await rejectDurableCall(
+    dbEnv,
+    raceAcceptRejectCall.data!.callId,
+    USER_B,
+    'Call declined'
+  );
+  setupFetchMock();
+
+  assert(
+    !staleRejectAfterAccept.ok &&
+      staleRejectAfterAccept.status === 409 &&
+      staleRejectAfterAccept.code === 'INVALID_CALL_STATE',
+    '11b. Stale reject after concurrent accept fails with 409 INVALID_CALL_STATE (not 200 alreadyTerminal)'
+  );
+  assert(
+    RESERVATIONS_TABLE.length === 2 &&
+      RESERVATIONS_TABLE.every((r) => r.call_id === raceAcceptRejectCall.data!.callId) &&
+      MANUAL_RESERVATION_DELETE_COUNT === 0,
+    '11c. Active reservations for accepted call remain 100% intact with 0 manual DELETEs'
+  );
+
+  const callerCBlockedAfterRace = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_C,
+    initiatorNickname: 'Charlie',
+    initiatorAvatar: '🧔',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_BC,
+  });
+  assert(
+    !callerCBlockedAfterRace.ok &&
+      callerCBlockedAfterRace.status === 409 &&
+      callerCBlockedAfterRace.code === 'CALLEE_CONNECTED_ELSEWHERE',
+    '11d. Third caller calling Bob after accept/reject race is blocked with 409 CALLEE_CONNECTED_ELSEWHERE'
+  );
+
+  // Test 12: Failed reject PATCH preserves active reservation
+  const baseFetch12 = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    const method = (init?.method || 'GET').toUpperCase();
+    if (method === 'PATCH' && urlStr.includes('/rest/v1/call_sessions')) {
+      return new Response(JSON.stringify({ message: 'Transient DB failure' }), { status: 500 });
+    }
+    return baseFetch12(input, init);
+  };
+  // Put a fresh ringing call to test failed reject PATCH
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'aaaaaaaa-9999-4999-8999-aaaaaaaaaaaa',
+      conversation_id: CONV_AB,
+      initiator_id: USER_A,
+      callee_id: USER_B,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'ringing',
+      started_at: new Date().toISOString(),
+    },
+  ];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_A, call_id: 'aaaaaaaa-9999-4999-8999-aaaaaaaaaaaa', role: 'initiator' },
+    { participant_id: USER_B, call_id: 'aaaaaaaa-9999-4999-8999-aaaaaaaaaaaa', role: 'callee' },
+  ];
+  const failedRejectPatch = await rejectDurableCall(
+    dbEnv,
+    'aaaaaaaa-9999-4999-8999-aaaaaaaaaaaa',
+    USER_B,
+    'Call declined'
+  );
+  setupFetchMock();
+  assert(
+    !failedRejectPatch.ok &&
+      RESERVATIONS_TABLE.length === 2 &&
+      MANUAL_RESERVATION_DELETE_COUNT === 0,
+    '12. Failed reject PATCH returns error and preserves both participant reservations'
+  );
+
+  // Test 13: Two participants simultaneously attempt calls in opposite directions (A->B and B->A)
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const baseFetch13 = globalThis.fetch;
+  let precheckBarrierCount = 0;
+  let releasePrechecks: (() => void) | null = null;
+  const bothPrechecksDone = new Promise<void>((resolve) => {
+    releasePrechecks = resolve;
+  });
+
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    const method = (init?.method || 'GET').toUpperCase();
+    if (method === 'GET' && urlStr.includes('/rest/v1/call_sessions?status=eq.active')) {
+      const res = await baseFetch13(input, init);
+      const cloneJson = await res.json();
+      if (Array.isArray(cloneJson) && cloneJson.length === 0) {
+        precheckBarrierCount++;
+        if (precheckBarrierCount >= 2 && releasePrechecks) {
+          releasePrechecks();
+        }
+        await Promise.race([bothPrechecksDone, new Promise((r) => setTimeout(r, 500))]);
+      }
+      return new Response(JSON.stringify(cloneJson), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return baseFetch13(input, init);
+  };
+
+  const [callAB, callBA] = await Promise.all([
+    createDurableCallSession(dbEnv, {
+      initiatorId: USER_A,
+      initiatorNickname: 'Alice',
+      initiatorAvatar: '👩',
+      calleeId: USER_B,
+      calleeNickname: 'Bob',
+      calleeAvatar: '👨',
+      mediaKind: 'audio',
+      conversationId: CONV_AB,
+    }),
+    createDurableCallSession(dbEnv, {
+      initiatorId: USER_B,
+      initiatorNickname: 'Bob',
+      initiatorAvatar: '👨',
+      calleeId: USER_A,
+      calleeNickname: 'Alice',
+      calleeAvatar: '👩',
+      mediaKind: 'audio',
+      conversationId: CONV_AB,
+    }),
+  ]);
+  setupFetchMock();
+
+  const oppositeWinners = [callAB, callBA].filter((r) => r.ok);
+  const oppositeLosers = [callAB, callBA].filter((r) => !r.ok);
+  assert(
+    oppositeWinners.length === 1 &&
+      oppositeLosers.length === 1 &&
+      oppositeLosers[0].status === 409 &&
+      CALL_SESSIONS_TABLE.filter((c) => c.status === 'active').length === 1 &&
+      RESERVATIONS_TABLE.length === 2,
+    '13. Opposite-direction simultaneous calls (A->B and B->A) yield exactly 1 active call and 409 on loser'
+  );
+
+  // Clean up winning opposite-direction call
+  await endDurableCall(
+    dbEnv,
+    oppositeWinners[0].data!.callId,
+    oppositeWinners[0].data!.initiator.id,
+    'Test cleanup'
+  );
+
+  // Test 14: Delayed event from Call 1 cannot release Call 2's reservation
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const prevCall = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  await rejectDurableCall(dbEnv, prevCall.data!.callId, USER_B, 'Call declined');
+
+  const newerCall = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_D,
+    initiatorNickname: 'Dana',
+    initiatorAvatar: '👧',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_DB,
+  });
+  const delayedOldReject = await rejectDurableCall(dbEnv, prevCall.data!.callId, USER_B, 'Delayed reject');
+  const delayedOldEnd = await endDurableCall(dbEnv, prevCall.data!.callId, USER_A, 'Delayed end');
+  assert(
+    delayedOldReject.ok &&
+      delayedOldReject.alreadyTerminal &&
+      delayedOldEnd.ok &&
+      delayedOldEnd.alreadyTerminal &&
+      RESERVATIONS_TABLE.length === 2 &&
+      RESERVATIONS_TABLE.every((r) => r.call_id === newerCall.data!.callId),
+    '14. Delayed reject/end events for Call 1 remain idempotent and cannot release Call 2 reservations'
+  );
+
+  // Test 15: Full accepted -> active -> end lifecycle releases both reservations
+  await acceptDurableCall(dbEnv, newerCall.data!.callId, USER_B);
+  await postDurableCallSignal(dbEnv, {
+    callId: newerCall.data!.callId,
+    senderId: USER_B,
+    type: 'answer',
+    payload: { sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' },
+  });
+  const endActiveRes = await endDurableCall(dbEnv, newerCall.data!.callId, USER_D, 'Call hung up');
+  assert(
+    endActiveRes.ok && endActiveRes.data?.status === 'ended' && RESERVATIONS_TABLE.length === 0,
+    '15. Full ringing -> connecting -> active -> ended lifecycle releases both participant reservations'
+  );
+
+  // Test 16: Missing reservation schema fails closed with 503 (never masquerades as CALLEE_BUSY)
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const baseFetch16 = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    const method = (init?.method || 'GET').toUpperCase();
+    if (method === 'POST' && urlStr.includes('/rest/v1/call_sessions')) {
+      return new Response(
+        JSON.stringify({
+          code: '42P01',
+          message: 'relation "public.call_active_reservations" does not exist',
+        }),
+        { status: 404, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return baseFetch16(input, init);
+  };
+  const missingSchemaRes = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  setupFetchMock();
+  assert(
+    !missingSchemaRes.ok &&
+      missingSchemaRes.status === 503 &&
+      missingSchemaRes.code === 'CALL_REGISTRY_SCHEMA_MISSING',
+    '16. Missing call_active_reservations schema fails closed with 503 CALL_REGISTRY_SCHEMA_MISSING (never false CALLEE_BUSY)'
+  );
+
+  // Test 17: Worker HTTP /api/webrtc/call/reject dispatches declined outcome & non-busy errors do not emit busy outcome
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  REALTIME_EVENTS.length = 0;
+  const workerEnv = {
+    SUPABASE_URL: MOCK_URL,
+    SUPABASE_ANON_KEY: 'mock_anon_key_phase2',
+    SUPABASE_SERVICE_ROLE_KEY: MOCK_KEY,
+    GUEST_SESSION_SECRET: GUEST_SECRET,
+  } as any;
+
+  const initReq = new Request('https://chatlustora.com/api/webrtc/call/initiate', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${createMockJwt(USER_A)}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      calleeId: USER_B,
+      mediaKind: 'video',
+      conversationId: CONV_AB,
+    }),
+  });
+  const initResp = await worker.fetch(initReq, workerEnv);
+  const initJson: any = await initResp.json();
+  assert(
+    initResp.status === 200 && initJson.success && initJson.call?.mediaKind === 'video',
+    '17a. Registered member-to-member video call succeeds via Worker /api/webrtc/call/initiate'
+  );
+
+  const rejectReq = new Request('https://chatlustora.com/api/webrtc/call/reject', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${createMockJwt(USER_B)}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ callId: initJson.call.callId, reason: 'Call declined' }),
+  });
+  const rejectResp = await worker.fetch(rejectReq, workerEnv);
+  const rejectJson: any = await rejectResp.json();
+  const rejectedEvent = REALTIME_EVENTS.find((e) => e.event === 'call_rejected');
+  assert(
+    rejectResp.status === 200 &&
+      rejectJson.call?.outcome === 'declined' &&
+      rejectedEvent?.payload?.outcome === 'declined' &&
+      RESERVATIONS_TABLE.length === 0,
+    '17b. Worker /api/webrtc/call/reject persists outcome=declined, dispatches call_rejected, and clears reservations'
+  );
+
+  // Test 18: Migration 20261202000003 safety, preflight audit, and deterministic backfill verification
+  const migrationSql = fs.readFileSync(
+    path.join(process.cwd(), 'supabase/migrations/20261202000003_active_call_reservation_and_busy_detection.sql'),
+    'utf8'
+  );
+  assert(
+    migrationSql.includes('Preflight Failure') &&
+      migrationSql.includes('HAVING COUNT(*) > 1') &&
+      migrationSql.includes('ALTER TABLE public.call_sessions') &&
+      migrationSql.includes('CREATE TABLE IF NOT EXISTS public.call_active_reservations') &&
+      migrationSql.includes('uq_call_sessions_active_callee') &&
+      migrationSql.includes('uq_call_sessions_active_initiator') &&
+      migrationSql.includes('trg_sync_call_active_reservation_insert') &&
+      migrationSql.includes('trg_sync_call_active_reservation_update') &&
+      migrationSql.includes('INSERT INTO public.call_active_reservations (participant_id, call_id, role, reserved_at)') &&
+      migrationSql.indexOf('Preflight Failure') < migrationSql.indexOf('CREATE TABLE IF NOT EXISTS public.call_active_reservations'),
+    '18. Migration 20261202000003 runs preflight duplicate audit before DDL, enforces unique constraints/triggers, and deterministically backfills active calls'
+  );
 
   console.log(`\n=== Phase 2 Calling & Concurrency Tests Complete: ${passed}/${total} Passed ===`);
 }

@@ -78,6 +78,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const [callDuration, setCallDuration] = useState(0);
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const modalCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -97,7 +98,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setActiveCall(call);
       setCallStatus(call.status);
 
-      if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed') {
+      if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
         setIncomingCall((prev) => (prev?.callId === call.callId ? null : prev));
         setLocalStream(null);
         setRemoteStream(null);
@@ -115,14 +116,23 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ? 'declined'
             : call.status === 'missed'
             ? 'no_answer'
+            : call.status === 'failed'
+            ? 'failed'
             : 'ended');
         const outcomeMsg = formatCallOutcomeMessage(outcome, partnerName, language);
         setDeviceError(outcomeMsg);
         setCallNotice({ message: outcomeMsg });
 
-        setTimeout(() => {
+        if (modalCloseTimerRef.current) {
+          clearTimeout(modalCloseTimerRef.current);
+        }
+        modalCloseTimerRef.current = setTimeout(() => {
           setIsCallModalOpen(false);
+          modalCloseTimerRef.current = null;
         }, 2200);
+      } else if (modalCloseTimerRef.current) {
+        clearTimeout(modalCloseTimerRef.current);
+        modalCloseTimerRef.current = null;
       }
     });
 
@@ -165,6 +175,10 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubError();
       if (durationTimerRef.current) {
         clearInterval(durationTimerRef.current);
+      }
+      if (modalCloseTimerRef.current) {
+        clearTimeout(modalCloseTimerRef.current);
+        modalCloseTimerRef.current = null;
       }
     };
   }, [user?.id, user?.isGuest, hasActiveSession]);

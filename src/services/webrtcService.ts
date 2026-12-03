@@ -129,13 +129,13 @@ export class WebRTCService {
             if (finalCall.status === 'rejected') {
               this.handleIncomingEvent(
                 'call_rejected',
-                { callId: finalCall.callId, reason: finalCall.endedReason },
+                { callId: finalCall.callId, reason: finalCall.endedReason, outcome: finalCall.outcome || 'declined' },
                 userId
               );
             } else if (finalCall.status === 'missed') {
               this.handleIncomingEvent(
                 'call_timeout',
-                { callId: finalCall.callId, reason: finalCall.endedReason },
+                { callId: finalCall.callId, reason: finalCall.endedReason, outcome: finalCall.outcome || 'no_answer' },
                 userId
               );
             } else if (finalCall.status === 'ended' || finalCall.status === 'failed') {
@@ -144,6 +144,7 @@ export class WebRTCService {
                 {
                   callId: finalCall.callId,
                   reason: finalCall.endedReason,
+                  outcome: finalCall.outcome || (finalCall.status === 'failed' ? 'failed' : undefined),
                   durationSeconds: finalCall.durationSeconds,
                 },
                 userId

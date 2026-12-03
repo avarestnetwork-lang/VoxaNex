@@ -6108,11 +6108,18 @@ async function authorizeConversationAccess(
         await emitTimedOutCallEvents(createRes.timedOutCalls);
 
         if (!createRes.ok || !createRes.data) {
+          const derivedOutcome =
+            createRes.outcome ||
+            (createRes.code === 'CALLEE_CONNECTED_ELSEWHERE'
+              ? 'connected_elsewhere'
+              : createRes.code === 'CALLEE_BUSY' || createRes.code === 'INITIATOR_BUSY'
+              ? 'busy'
+              : undefined);
           return jsonResponse(
             {
               success: false,
               code: createRes.code,
-              outcome: (createRes as any).outcome || (createRes.code === 'CALLEE_CONNECTED_ELSEWHERE' ? 'connected_elsewhere' : 'busy'),
+              ...(derivedOutcome ? { outcome: derivedOutcome } : {}),
               error: createRes.error || 'Failed to initiate call session.',
             },
             createRes.status
