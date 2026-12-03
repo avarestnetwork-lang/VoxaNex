@@ -263,13 +263,67 @@ CREATE POLICY "Moderators can review appeals"
   USING (public.is_moderator())
   WITH CHECK (public.is_moderator());
 
--- 4d. public.reports additive columns
-ALTER TABLE IF EXISTS public.reports
+-- 4d. public.reports table creation and additive columns
+CREATE TABLE IF NOT EXISTS public.reports (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    reporter_user_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+    reporter_guest_id UUID REFERENCES public.guest_sessions(id) ON DELETE SET NULL,
+    reported_user_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+    reported_room_id UUID REFERENCES public.chat_rooms(id) ON DELETE SET NULL,
+    reported_message_id UUID REFERENCES public.messages(id) ON DELETE SET NULL,
+    reported_target_text VARCHAR(100),
+    category VARCHAR(32) NOT NULL,
+    details TEXT NOT NULL,
+    evidence_snapshot JSONB,
+    status VARCHAR(20) NOT NULL DEFAULT 'received',
+    resolved_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+    resolved_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    target_type VARCHAR(32) NOT NULL DEFAULT 'user',
+    action_taken VARCHAR(64) NOT NULL DEFAULT 'none',
+    moderator_notes TEXT,
+    reviewer VARCHAR(64),
+    reporter_ip_hash VARCHAR(64)
+);
+
+ALTER TABLE public.reports
   ADD COLUMN IF NOT EXISTS target_type VARCHAR(32) NOT NULL DEFAULT 'user',
   ADD COLUMN IF NOT EXISTS action_taken VARCHAR(64) NOT NULL DEFAULT 'none',
   ADD COLUMN IF NOT EXISTS moderator_notes TEXT,
   ADD COLUMN IF NOT EXISTS reviewer VARCHAR(64),
   ADD COLUMN IF NOT EXISTS reporter_ip_hash VARCHAR(64);
+
+CREATE INDEX IF NOT EXISTS idx_reports_status ON public.reports(status);
+CREATE INDEX IF NOT EXISTS idx_reports_category ON public.reports(category);
+CREATE INDEX IF NOT EXISTS idx_reports_created_at ON public.reports(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reports_reported_user ON public.reports(reported_user_id);
+
+ALTER TABLE public.reports ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.reports FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT ON TABLE public.reports TO authenticated;
+GRANT ALL ON TABLE public.reports TO service_role;
+
+DROP POLICY IF EXISTS "Users can create reports and view their own reports" ON public.reports;
+CREATE POLICY "Users can create reports and view their own reports"
+  ON public.reports
+  FOR SELECT
+  TO authenticated
+  USING (auth.uid() = reporter_user_id OR public.is_moderator());
+
+DROP POLICY IF EXISTS "Authenticated users can submit reports" ON public.reports;
+CREATE POLICY "Authenticated users can submit reports"
+  ON public.reports
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (auth.uid() = reporter_user_id OR reporter_user_id IS NULL);
+
+DROP POLICY IF EXISTS "Moderators can update reports" ON public.reports;
+CREATE POLICY "Moderators can update reports"
+  ON public.reports
+  FOR UPDATE
+  TO authenticated
+  USING (public.is_moderator())
+  WITH CHECK (public.is_moderator());
 
 -- -----------------------------------------------------------------------------
 -- 5. IMMUTABLE MODERATION AUDIT LOGS (Table created BEFORE indexes)

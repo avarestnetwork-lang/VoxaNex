@@ -2376,8 +2376,23 @@ export async function handleWorkerAdminGovernanceRoute(
         return adminJson({ success: false, error: 'A suspension reason is required.' }, 400);
       }
 
+      const rpcAttempt = await tryInvokeAtomicGovernanceRpc(ctx, 'admin_suspend_moderator_atomic', {
+        p_identifier: identifier,
+        p_actor_id: ctx.verifiedAdminUsername,
+        p_reason: reason,
+      });
+      if (rpcAttempt.handled && rpcAttempt.payload) {
+        if (!rpcAttempt.payload.ok) {
+          return adminJson(
+            { success: false, error: rpcAttempt.payload.error || 'Failed to suspend moderator.' },
+            Number(rpcAttempt.payload.httpStatus) || 502
+          );
+        }
+        return adminJson({ success: true, status: 'suspended', auditRecorded: true });
+      }
+
       if (assignLookup.ok && foundAssignments.length > 0) {
-        await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
+        const suspendAssignRes = await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
           method: 'PATCH',
           body: JSON.stringify({
             status: 'suspended',
@@ -2387,15 +2402,20 @@ export async function handleWorkerAdminGovernanceRoute(
             updated_at: nowIso,
           }),
         });
+        if (!suspendAssignRes.ok) {
+          return adminJson({ success: false, error: 'Failed to suspend moderator assignment.' }, 502);
+        }
       }
 
-      // Suspend elevated role without harming member account
-      await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
+      const profilePatchRes = await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
         method: 'PATCH',
         body: JSON.stringify({ role: 'user', updated_at: nowIso }),
       });
+      if (!profilePatchRes.ok) {
+        return adminJson({ success: false, error: 'Failed to demote moderator profile role.' }, 502);
+      }
 
-      await recordAdminAuditLog(
+      const auditResult = await recordAdminAuditLog(
         ctx.baseSupabaseUrl,
         ctx.supabaseServiceKey,
         ctx.verifiedAdminUsername,
@@ -2405,7 +2425,32 @@ export async function handleWorkerAdminGovernanceRoute(
         { reason, assignmentId: identifier }
       );
 
-      return adminJson({ success: true, status: 'suspended' });
+      if (!auditResult.ok) {
+        if (assignLookup.ok && foundAssignments.length > 0) {
+          await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              status: foundAssignments[0]?.status || 'active',
+              suspended_by: foundAssignments[0]?.suspended_by ?? null,
+              suspend_reason: foundAssignments[0]?.suspend_reason ?? null,
+              suspended_at: foundAssignments[0]?.suspended_at ?? null,
+              updated_at: nowIso,
+            }),
+          }).catch(() => {});
+        }
+        await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ role: targetProfile?.role || 'moderator', updated_at: nowIso }),
+        }).catch(() => {});
+
+        return buildAuditFailureResponse(auditResult, {
+          rolledBack: true,
+          mutationApplied: false,
+          partialAction: 'Moderator suspension was rolled back because mandatory audit logging failed.',
+        });
+      }
+
+      return adminJson({ success: true, status: 'suspended', auditRecorded: true });
     }
 
     if (effectiveAction === 'restore') {
@@ -2421,8 +2466,22 @@ export async function handleWorkerAdminGovernanceRoute(
         );
       }
 
+      const rpcAttempt = await tryInvokeAtomicGovernanceRpc(ctx, 'admin_restore_moderator_atomic', {
+        p_identifier: identifier,
+        p_actor_id: ctx.verifiedAdminUsername,
+      });
+      if (rpcAttempt.handled && rpcAttempt.payload) {
+        if (!rpcAttempt.payload.ok) {
+          return adminJson(
+            { success: false, error: rpcAttempt.payload.error || 'Failed to restore moderator.' },
+            Number(rpcAttempt.payload.httpStatus) || 502
+          );
+        }
+        return adminJson({ success: true, status: 'active', auditRecorded: true });
+      }
+
       if (assignLookup.ok && foundAssignments.length > 0) {
-        await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
+        const restoreAssignRes = await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
           method: 'PATCH',
           body: JSON.stringify({
             status: 'active',
@@ -2432,14 +2491,20 @@ export async function handleWorkerAdminGovernanceRoute(
             updated_at: nowIso,
           }),
         });
+        if (!restoreAssignRes.ok) {
+          return adminJson({ success: false, error: 'Failed to restore moderator assignment.' }, 502);
+        }
       }
 
-      await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
+      const profilePatchRes = await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
         method: 'PATCH',
         body: JSON.stringify({ role: 'moderator', updated_at: nowIso }),
       });
+      if (!profilePatchRes.ok) {
+        return adminJson({ success: false, error: 'Failed to promote profile role to moderator.' }, 502);
+      }
 
-      await recordAdminAuditLog(
+      const auditResult = await recordAdminAuditLog(
         ctx.baseSupabaseUrl,
         ctx.supabaseServiceKey,
         ctx.verifiedAdminUsername,
@@ -2449,7 +2514,32 @@ export async function handleWorkerAdminGovernanceRoute(
         { assignmentId: identifier }
       );
 
-      return adminJson({ success: true, status: 'active' });
+      if (!auditResult.ok) {
+        if (assignLookup.ok && foundAssignments.length > 0) {
+          await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              status: foundAssignments[0]?.status || 'suspended',
+              suspended_by: foundAssignments[0]?.suspended_by ?? ctx.verifiedAdminUsername,
+              suspend_reason: foundAssignments[0]?.suspend_reason ?? 'Suspended',
+              suspended_at: foundAssignments[0]?.suspended_at ?? nowIso,
+              updated_at: nowIso,
+            }),
+          }).catch(() => {});
+        }
+        await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ role: 'user', updated_at: nowIso }),
+        }).catch(() => {});
+
+        return buildAuditFailureResponse(auditResult, {
+          rolledBack: true,
+          mutationApplied: false,
+          partialAction: 'Moderator restoration was rolled back because mandatory audit logging failed.',
+        });
+      }
+
+      return adminJson({ success: true, status: 'active', auditRecorded: true });
     }
 
     if (effectiveAction === 'revoke') {
@@ -2458,27 +2548,46 @@ export async function handleWorkerAdminGovernanceRoute(
           ? body.reason.trim().slice(0, 500)
           : 'Moderator privileges revoked by Administrator';
 
-      if (assignLookup.ok && foundAssignments.length > 0) {
-        await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
-          method: 'DELETE',
-        });
+      const rpcAttempt = await tryInvokeAtomicGovernanceRpc(ctx, 'admin_revoke_moderator_atomic', {
+        p_identifier: identifier,
+        p_actor_id: ctx.verifiedAdminUsername,
+        p_reason: reason,
+      });
+      if (rpcAttempt.handled && rpcAttempt.payload) {
+        if (!rpcAttempt.payload.ok) {
+          return adminJson(
+            { success: false, error: rpcAttempt.payload.error || 'Failed to revoke moderator role.' },
+            Number(rpcAttempt.payload.httpStatus) || 502
+          );
+        }
+        return adminJson({ success: true, message: 'Moderator role revoked; Member account preserved.', auditRecorded: true });
       }
 
-      // Check if user retains any other active moderator assignment
+      if (assignLookup.ok && foundAssignments.length > 0) {
+        const delAssignRes = await supabaseRestFetch(ctx, `moderator_assignments?${assignFilter}`, {
+          method: 'DELETE',
+        });
+        if (!delAssignRes.ok) {
+          return adminJson({ success: false, error: 'Failed to delete moderator assignment.' }, 502);
+        }
+      }
+
       const remainingRes = await supabaseRestFetch(
         ctx,
         `moderator_assignments?user_id=eq.${encodeURIComponent(targetUserId)}&status=eq.active&select=id&limit=1`
       ).catch(() => null);
       const remaining = remainingRes && remainingRes.ok ? ((await remainingRes.json().catch(() => [])) as any[]) : [];
 
+      let demotedProfile = false;
       if (!Array.isArray(remaining) || remaining.length === 0) {
-        await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
+        const demoteRes = await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
           method: 'PATCH',
           body: JSON.stringify({ role: 'user', updated_at: nowIso }),
         });
+        if (demoteRes.ok) demotedProfile = true;
       }
 
-      await recordAdminAuditLog(
+      const auditResult = await recordAdminAuditLog(
         ctx.baseSupabaseUrl,
         ctx.supabaseServiceKey,
         ctx.verifiedAdminUsername,
@@ -2488,7 +2597,30 @@ export async function handleWorkerAdminGovernanceRoute(
         { reason, assignmentId: identifier }
       );
 
-      return adminJson({ success: true, message: 'Moderator role revoked; Member account preserved.' });
+      if (!auditResult.ok) {
+        if (assignLookup.ok && foundAssignments.length > 0) {
+          for (const a of foundAssignments) {
+            await supabaseRestFetch(ctx, 'moderator_assignments', {
+              method: 'POST',
+              body: JSON.stringify(a),
+            }).catch(() => {});
+          }
+        }
+        if (demotedProfile) {
+          await supabaseRestFetch(ctx, `profiles?id=eq.${encodeURIComponent(targetUserId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ role: targetProfile?.role || 'moderator', updated_at: nowIso }),
+          }).catch(() => {});
+        }
+
+        return buildAuditFailureResponse(auditResult, {
+          rolledBack: true,
+          mutationApplied: false,
+          partialAction: 'Moderator privilege revocation was rolled back because mandatory audit logging failed.',
+        });
+      }
+
+      return adminJson({ success: true, message: 'Moderator role revoked; Member account preserved.', auditRecorded: true });
     }
   }
 
