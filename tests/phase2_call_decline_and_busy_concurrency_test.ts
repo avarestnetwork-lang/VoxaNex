@@ -1,0 +1,815 @@
+/**
+ * ChatLustora — Phase 2: WhatsApp-Style Call Decline, Busy Feedback & Active Call Detection Test Suite
+ *
+ * Covers:
+ * Part F.11 Call Outcome Tests:
+ *  1. User B declines; User A sees "User B is busy now" (outcome: declined).
+ *  2. User B is already connected elsewhere; User A sees "User B is connected to another call" (outcome: connected_elsewhere).
+ *  3. User B accepts; normal calling flow proceeds (status: connecting -> active, outcome: accepted).
+ *  4. No-answer timeout displays "No answer" (outcome: no_answer).
+ *  5. Caller cancellation displays "Call cancelled" (outcome: cancelled).
+ *  6. Genuine network failure displays "Connection failed" and does NOT report a false busy message.
+ *  7. Unauthorized user cannot decline another user's call (fails with 403 UNAUTHORIZED_PARTICIPANT).
+ *  8. Unauthorized user cannot cancel another user's call (fails with 403 UNAUTHORIZED_PARTICIPANT).
+ *  9. Duplicate decline events are safely ignored and idempotent.
+ * 10. Both participants receive consistent terminal status across isolates.
+ *
+ * Part F.12 Concurrency & Active Call Detection Tests:
+ *  1. User B connected to User C by audio; User A calls B -> rejected with CALLEE_CONNECTED_ELSEWHERE.
+ *  2. User B connected to User C by video; User A calls B -> rejected with CALLEE_CONNECTED_ELSEWHERE.
+ *  3. Two callers attempt to call User B simultaneously; second caller is rejected with 409.
+ *  4. Two callers attempt to reserve User B at nearly the same time; atomic constraint prevents dual reservation.
+ *  5. User B's existing active call with User C remains unaffected and uninterrupted.
+ *  6. Reservation is released after call termination.
+ *  7. Expired calls do not produce false busy responses (reaped by reapStaleCalls).
+ *  8. Disconnected participants do not remain permanently reserved.
+ *  9. Concurrent accept and decline events resolve safely (accepted call cannot be overwritten by late decline).
+ * 10. Guest and registered members follow the same active-call protection.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+import worker from '../src/worker';
+import { createGuestSession } from '../src/server/guestSessionManager';
+import { webrtcService } from '../src/services/webrtcService';
+import {
+  createDurableCallSession,
+  acceptDurableCall,
+  rejectDurableCall,
+  endDurableCall,
+  reapStaleCalls,
+  getDurableCallById,
+} from '../src/lib/callRegistry';
+import {
+  formatCallOutcomeMessage,
+  mapCallServerErrorMessage,
+} from '../src/lib/callingPreferences';
+
+let total = 0;
+let passed = 0;
+let failed = 0;
+
+function assert(condition: boolean, label: string, detail?: string) {
+  total++;
+  if (condition) {
+    passed++;
+    console.log(`✅ [PASSED] ${label}`);
+  } else {
+    failed++;
+    console.error(`❌ [FAILED] ${label}${detail ? ` — ${detail}` : ''}`);
+    process.exitCode = 1;
+  }
+}
+
+function toBase64Url(str: string): string {
+  return Buffer.from(str, 'utf8').toString('base64url');
+}
+
+function createMockJwt(userId: string): string {
+  const header = toBase64Url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = toBase64Url(
+    JSON.stringify({
+      sub: userId,
+      role: 'authenticated',
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    })
+  );
+  return `${header}.${payload}.sig_${userId}`;
+}
+
+// User IDs
+const USER_A = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+const USER_B = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+const USER_C = 'cccccccc-3333-4333-8333-cccccccccccc';
+const USER_D = 'dddddddd-4444-4444-8444-dddddddddddd';
+const USER_EVE = 'eeeeeeee-5555-4555-8555-eeeeeeeeeeee';
+
+const CONV_AB = '11111111-aaaa-4aaa-8aaa-111111111111';
+const CONV_BC = '22222222-bbbb-4bbb-8bbb-222222222222';
+const CONV_DB = '33333333-cccc-4ccc-8ccc-333333333333';
+
+const GUEST_SECRET = 'test_secret_32bytes_hex_1234567890ab';
+process.env.GUEST_SESSION_SECRET = GUEST_SECRET;
+
+const MOCK_URL = 'https://mock-concurrency.supabase.co';
+const MOCK_KEY = 'mock_key_concurrency_secret';
+
+// In-memory tables for simulation
+let CALL_SESSIONS_TABLE: any[] = [];
+let RESERVATIONS_TABLE: any[] = [];
+const REALTIME_EVENTS: Array<{ topic: string; event: string; payload: any }> = [];
+
+function setupFetchMock() {
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    const method = (init?.method || 'GET').toUpperCase();
+    const bodyData = init?.body ? JSON.parse(String(init.body)) : null;
+
+    // Realtime Broadcast endpoint
+    if (urlStr.includes('/api/v1/broadcast') || urlStr.includes('/realtime/v1/api/broadcast')) {
+      const messages = Array.isArray(bodyData?.messages) ? bodyData.messages : [bodyData];
+      for (const m of messages) {
+        REALTIME_EVENTS.push({
+          topic: String(m?.topic || ''),
+          event: String(m?.event || ''),
+          payload: m?.payload,
+        });
+      }
+      return new Response(JSON.stringify({ status: 'ok' }), { status: 202 });
+    }
+
+    // Profiles table
+    if (urlStr.includes('/rest/v1/profiles')) {
+      const u = new URL(urlStr);
+      const idFilter = u.searchParams.get('id');
+      const profiles = [
+        { id: USER_A, nickname: 'Alice', avatar_url: '👩', audio_call_enabled: true, video_call_enabled: true },
+        { id: USER_B, nickname: 'Bob', avatar_url: '👨', audio_call_enabled: true, video_call_enabled: true },
+        { id: USER_C, nickname: 'Charlie', avatar_url: '🧔', audio_call_enabled: true, video_call_enabled: true },
+        { id: USER_D, nickname: 'Dana', avatar_url: '👧', audio_call_enabled: true, video_call_enabled: true },
+        { id: USER_EVE, nickname: 'Eve', avatar_url: '🦹', audio_call_enabled: true, video_call_enabled: true },
+      ];
+      let res = profiles;
+      if (idFilter && idFilter.startsWith('eq.')) {
+        res = profiles.filter((p) => p.id === idFilter.slice(3));
+      } else if (idFilter && idFilter.startsWith('in.(')) {
+        const inIds = idFilter.slice(4, -1).split(',');
+        res = profiles.filter((p) => inIds.includes(p.id));
+      }
+      return new Response(JSON.stringify(res), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+
+    // Guest sessions table
+    if (urlStr.includes('/rest/v1/guest_sessions')) {
+      const u = new URL(urlStr);
+      const idFilter = u.searchParams.get('id');
+      const guestId = idFilter?.startsWith('eq.')
+        ? idFilter.slice(3)
+        : idFilter?.startsWith('in.(')
+        ? idFilter.slice(4, -1).split(',')[0]
+        : 'guest-session';
+      return new Response(
+        JSON.stringify([
+          {
+            id: guestId,
+            nickname: 'GuestCaller',
+            avatar: '⚡',
+            is_revoked: false,
+            expires_at: new Date(Date.now() + 3600000).toISOString(),
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Conversation participants
+    if (urlStr.includes('/rest/v1/conversation_participants')) {
+      const u = new URL(urlStr);
+      const convId = u.searchParams.get('conversation_id')?.replace('eq.', '');
+      const parts = [
+        { conversation_id: CONV_AB, user_id: USER_A, guest_id: null },
+        { conversation_id: CONV_AB, user_id: USER_B, guest_id: null },
+        { conversation_id: CONV_BC, user_id: USER_B, guest_id: null },
+        { conversation_id: CONV_BC, user_id: USER_C, guest_id: null },
+        { conversation_id: CONV_DB, user_id: USER_D, guest_id: null },
+        { conversation_id: CONV_DB, user_id: USER_B, guest_id: null },
+      ];
+      const matched = convId ? parts.filter((p) => p.conversation_id === convId) : parts;
+      return new Response(JSON.stringify(matched), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+
+    // Call active reservations table
+    if (urlStr.includes('/rest/v1/call_active_reservations')) {
+      const u = new URL(urlStr);
+      if (method === 'GET') {
+        const partFilter = u.searchParams.get('participant_id');
+        let matched = RESERVATIONS_TABLE;
+        if (partFilter && partFilter.startsWith('in.(')) {
+          const ids = partFilter.slice(4, -1).split(',');
+          matched = matched.filter((r) => ids.includes(r.participant_id));
+        }
+        return new Response(JSON.stringify(matched), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (method === 'POST') {
+        // Enforce primary key constraint on participant_id
+        if (RESERVATIONS_TABLE.some((r) => r.participant_id === bodyData.participant_id)) {
+          return new Response(
+            JSON.stringify({
+              code: '23505',
+              message: 'duplicate key value violates unique constraint "call_active_reservations_pkey"',
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        RESERVATIONS_TABLE.push(bodyData);
+        return new Response(JSON.stringify([bodyData]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (method === 'DELETE') {
+        const callIdFilter = u.searchParams.get('call_id');
+        if (callIdFilter && callIdFilter.startsWith('eq.')) {
+          const cid = callIdFilter.slice(3);
+          RESERVATIONS_TABLE = RESERVATIONS_TABLE.filter((r) => r.call_id !== cid);
+        } else if (callIdFilter && callIdFilter.startsWith('in.(')) {
+          const cids = callIdFilter.slice(4, -1).split(',');
+          RESERVATIONS_TABLE = RESERVATIONS_TABLE.filter((r) => !cids.includes(r.call_id));
+        }
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
+
+    // Call sessions table
+    if (urlStr.includes('/rest/v1/call_sessions')) {
+      const u = new URL(urlStr);
+      const idFilter = u.searchParams.get('id');
+      const statusFilter = u.searchParams.get('status');
+      const orFilter = u.searchParams.get('or');
+
+      if (method === 'GET') {
+        let rows = [...CALL_SESSIONS_TABLE];
+        if (idFilter && idFilter.startsWith('eq.')) {
+          rows = rows.filter((r) => r.id === idFilter.slice(3));
+        }
+        if (statusFilter && statusFilter.startsWith('eq.')) {
+          rows = rows.filter((r) => r.status === statusFilter.slice(3));
+        }
+        if (orFilter) {
+          // crude check for initiator/callee
+          const cleanOr = decodeURIComponent(orFilter);
+          rows = rows.filter((r) => {
+            return (
+              cleanOr.includes(r.initiator_id) ||
+              cleanOr.includes(r.callee_id)
+            );
+          });
+        }
+        return new Response(JSON.stringify(rows), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (method === 'POST') {
+        // Enforce partial unique index: only 1 active call per callee
+        if (
+          bodyData.status === 'active' &&
+          CALL_SESSIONS_TABLE.some((c) => c.status === 'active' && c.callee_id === bodyData.callee_id)
+        ) {
+          return new Response(
+            JSON.stringify({
+              code: '23505',
+              message: 'duplicate key value violates unique constraint "uq_call_sessions_active_callee"',
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const newRow = { ...bodyData, started_at: bodyData.started_at || new Date().toISOString() };
+        CALL_SESSIONS_TABLE.push(newRow);
+        // Simulate trigger insert into reservations
+        RESERVATIONS_TABLE.push(
+          { participant_id: newRow.initiator_id, call_id: newRow.id, role: 'initiator' },
+          { participant_id: newRow.callee_id, call_id: newRow.id, role: 'callee' }
+        );
+        return new Response(JSON.stringify([newRow]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (method === 'PATCH') {
+        const cid = idFilter ? idFilter.slice(3) : null;
+        const sigStateFilter = u.searchParams.get('signaling_state');
+        const startedAtParam = u.searchParams.get('started_at');
+        const cutoffMs =
+          startedAtParam && startedAtParam.startsWith('lte.')
+            ? new Date(startedAtParam.slice(4)).getTime()
+            : null;
+        const orFilterStr = u.searchParams.get('or') ? decodeURIComponent(u.searchParams.get('or')!) : null;
+
+        const updated: any[] = [];
+        for (let i = 0; i < CALL_SESSIONS_TABLE.length; i++) {
+          const row = CALL_SESSIONS_TABLE[i];
+          if (cid && row.id !== cid) continue;
+          if (statusFilter && statusFilter.startsWith('eq.') && row.status !== statusFilter.slice(3)) continue;
+          if (sigStateFilter && sigStateFilter.startsWith('in.(')) {
+            const allowedStates = sigStateFilter.slice(4, -1).split(',');
+            if (!allowedStates.includes(row.signaling_state)) continue;
+          }
+          if (cutoffMs !== null && new Date(row.started_at).getTime() > cutoffMs) continue;
+          if (orFilterStr && !orFilterStr.includes(row.initiator_id) && !orFilterStr.includes(row.callee_id)) continue;
+
+          CALL_SESSIONS_TABLE[i] = { ...row, ...bodyData };
+          updated.push(CALL_SESSIONS_TABLE[i]);
+
+          // Simulate trigger cleanup if transitioned to ended/rejected/missed
+          if (bodyData.status && bodyData.status !== 'active') {
+            RESERVATIONS_TABLE = RESERVATIONS_TABLE.filter((r) => r.call_id !== row.id);
+          }
+        }
+        return new Response(JSON.stringify(updated), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
+
+    // Auth user lookup
+    if (urlStr.includes('/auth/v1/user')) {
+      const authH = init?.headers ? (init.headers as any)['Authorization'] || (init.headers as any)['authorization'] : null;
+      let matchedUserId = USER_A;
+      if (authH?.includes(USER_B)) matchedUserId = USER_B;
+      else if (authH?.includes(USER_C)) matchedUserId = USER_C;
+      else if (authH?.includes(USER_D)) matchedUserId = USER_D;
+      else if (authH?.includes(USER_EVE)) matchedUserId = USER_EVE;
+      return new Response(JSON.stringify({ id: matchedUserId }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+
+    return new Response('Not found', { status: 404 });
+  };
+}
+
+async function runTests() {
+  console.log('=== Starting Phase 2: Call Decline, Busy Feedback & Concurrency Test Suite ===\n');
+
+  setupFetchMock();
+  const dbEnv = { supabaseUrl: MOCK_URL, supabaseServiceKey: MOCK_KEY };
+
+  // ===========================================================================
+  // Part F.11 — Call Outcome Tests
+  // ===========================================================================
+  console.log('--- PART F.11: CALL OUTCOME TESTS ---');
+
+  // Test 1: User B declines; User A sees busy now (outcome: declined)
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const call1Res = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  assert(call1Res.ok && call1Res.data?.status === 'ringing', '1a. Call 1 initiated with status ringing');
+
+  const declineRes = await rejectDurableCall(dbEnv, call1Res.data!.callId, USER_B, 'Call declined');
+  assert(
+    declineRes.ok && declineRes.data?.status === 'rejected' && declineRes.data?.outcome === 'declined',
+    '1b. Recipient User B declines call -> status is rejected and outcome is declined'
+  );
+  const callerDeclineMsg = formatCallOutcomeMessage(declineRes.data!.outcome!, 'Bob', 'en');
+  assert(
+    callerDeclineMsg === 'Bob is busy now',
+    '1c. Caller-facing message for declined call is "Bob is busy now"'
+  );
+  const callerDeclineMsgBn = formatCallOutcomeMessage(declineRes.data!.outcome!, 'Bob', 'bn');
+  assert(
+    callerDeclineMsgBn.includes('ব্যস্ত আছেন'),
+    '1d. Caller-facing Bengali message shows "Bob এখন ব্যস্ত আছেন"'
+  );
+
+  // Test 2: User B is already connected elsewhere; User A sees connected to another call
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'active_call_bc_001',
+      conversation_id: CONV_BC,
+      initiator_id: USER_B,
+      callee_id: USER_C,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'active',
+      started_at: new Date().toISOString(),
+    },
+  ];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_B, call_id: 'active_call_bc_001', role: 'initiator' },
+    { participant_id: USER_C, call_id: 'active_call_bc_001', role: 'callee' },
+  ];
+
+  const callToConnectedB = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  assert(
+    !callToConnectedB.ok &&
+      callToConnectedB.status === 409 &&
+      callToConnectedB.code === 'CALLEE_CONNECTED_ELSEWHERE',
+    '2a. Calling user connected to another call returns 409 with code CALLEE_CONNECTED_ELSEWHERE'
+  );
+  assert(
+    callToConnectedB.error === 'Bob is connected to another call',
+    '2b. Caller sees "Bob is connected to another call"'
+  );
+  const connectedMsgBn = mapCallServerErrorMessage('CALLEE_CONNECTED_ELSEWHERE', undefined, 'bn', 'Bob');
+  assert(
+    connectedMsgBn.includes('অন্য একটি কলে সংযুক্ত আছেন'),
+    '2c. Bengali translation shows "Bob অন্য একটি কলে সংযুক্ত আছেন"'
+  );
+
+  // Test 3: User B accepts; normal calling flow proceeds (connecting -> accepted)
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const call3Res = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'video',
+    conversationId: CONV_AB,
+  });
+  const acceptRes = await acceptDurableCall(dbEnv, call3Res.data!.callId, USER_B);
+  assert(
+    acceptRes.ok && acceptRes.data?.status === 'connecting' && acceptRes.data?.outcome === 'accepted',
+    '3. User B accepts call -> transitions to connecting with outcome accepted'
+  );
+
+  // Test 4: No-answer timeout displays "No answer"
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'expired_ring_call_001',
+      conversation_id: CONV_AB,
+      initiator_id: USER_A,
+      callee_id: USER_B,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'ringing',
+      started_at: new Date(Date.now() - 50_000).toISOString(), // 50s ago (>45s)
+    },
+  ];
+  const timedOutList = await reapStaleCalls(dbEnv, [USER_A, USER_B], Date.now());
+  assert(
+    timedOutList.length === 1 && timedOutList[0].status === 'missed' && timedOutList[0].outcome === 'no_answer',
+    '4a. Expired ringing call reaped to status missed with outcome no_answer'
+  );
+  assert(
+    formatCallOutcomeMessage('no_answer', 'Bob', 'en') === 'No answer',
+    '4b. Formatted outcome for no_answer is "No answer"'
+  );
+
+  // Test 5: Caller cancellation displays "Call cancelled"
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const call5Res = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  const cancelRes = await endDurableCall(dbEnv, call5Res.data!.callId, USER_A, 'Call cancelled');
+  assert(
+    cancelRes.ok && cancelRes.data?.outcome === 'cancelled' && cancelRes.data?.status === 'ended',
+    '5a. Initiator cancelling ringing call sets outcome cancelled and status ended'
+  );
+  assert(
+    formatCallOutcomeMessage(cancelRes.data!.outcome!, 'Bob', 'en') === 'Call cancelled',
+    '5b. Caller cancellation formatted message is "Call cancelled"'
+  );
+
+  // Test 6: Genuine network failure does NOT display a false busy message
+  const netErrMsg = mapCallServerErrorMessage('NETWORK_ERROR', 'Network connection failed', 'en', 'Bob');
+  assert(
+    !netErrMsg.includes('busy now') && !netErrMsg.includes('connected to another call'),
+    '6. Genuine network failure does NOT report a false busy or connected-elsewhere message'
+  );
+
+  // Test 7: Unauthorized user cannot decline another user's call
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const call7Res = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  const unauthDecline = await rejectDurableCall(dbEnv, call7Res.data!.callId, USER_EVE, 'Malicious decline');
+  assert(
+    !unauthDecline.ok && unauthDecline.status === 403 && unauthDecline.code === 'UNAUTHORIZED_PARTICIPANT',
+    '7. Third-party Eve attempting to decline call is blocked with HTTP 403 UNAUTHORIZED_PARTICIPANT'
+  );
+
+  // Test 8: Unauthorized user cannot cancel another user's call
+  const unauthCancel = await endDurableCall(dbEnv, call7Res.data!.callId, USER_EVE, 'Malicious cancel');
+  assert(
+    !unauthCancel.ok && unauthCancel.status === 403 && unauthCancel.code === 'UNAUTHORIZED_PARTICIPANT',
+    '8. Third-party Eve attempting to cancel call is blocked with HTTP 403 UNAUTHORIZED_PARTICIPANT'
+  );
+
+  // Test 9: Duplicate decline events are safely ignored and idempotent
+  const firstDecline = await rejectDurableCall(dbEnv, call7Res.data!.callId, USER_B, 'Call declined');
+  const secondDecline = await rejectDurableCall(dbEnv, call7Res.data!.callId, USER_B, 'Call declined again');
+  assert(
+    firstDecline.ok && secondDecline.ok && secondDecline.alreadyTerminal === true,
+    '9. Duplicate decline call is idempotent, returns 200 with alreadyTerminal: true'
+  );
+
+  // Test 10: Both participants receive consistent terminal status
+  const finalCallRecord = await getDurableCallById(dbEnv, call7Res.data!.callId);
+  assert(
+    finalCallRecord.ok &&
+      finalCallRecord.data?.status === 'rejected' &&
+      finalCallRecord.data?.outcome === 'declined',
+    '10. Both participants query identical durable terminal state (rejected / declined)'
+  );
+
+  // ===========================================================================
+  // Part F.12 — Concurrency & Active Call Detection Tests
+  // ===========================================================================
+  console.log('\n--- PART F.12: CONCURRENCY & ACTIVE CALL DETECTION TESTS ---');
+
+  // Test 1: User B connected to User C by audio; User A calls B
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'active_audio_bc',
+      conversation_id: CONV_BC,
+      initiator_id: USER_B,
+      callee_id: USER_C,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'active',
+      started_at: new Date().toISOString(),
+    },
+  ];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_B, call_id: 'active_audio_bc', role: 'initiator' },
+    { participant_id: USER_C, call_id: 'active_audio_bc', role: 'callee' },
+  ];
+
+  const callToAudioB = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  assert(
+    !callToAudioB.ok && callToAudioB.code === 'CALLEE_CONNECTED_ELSEWHERE',
+    '1. User B connected to C by audio -> User A calling B is rejected with CALLEE_CONNECTED_ELSEWHERE'
+  );
+
+  // Test 2: User B connected to User C by video; User A calls B
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'active_video_bc',
+      conversation_id: CONV_BC,
+      initiator_id: USER_C,
+      callee_id: USER_B,
+      mode: 'video',
+      media_kind: 'video',
+      status: 'active',
+      signaling_state: 'active',
+      started_at: new Date().toISOString(),
+    },
+  ];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_C, call_id: 'active_video_bc', role: 'initiator' },
+    { participant_id: USER_B, call_id: 'active_video_bc', role: 'callee' },
+  ];
+
+  const callToVideoB = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'video',
+    conversationId: CONV_AB,
+  });
+  assert(
+    !callToVideoB.ok && callToVideoB.code === 'CALLEE_CONNECTED_ELSEWHERE',
+    '2. User B connected to C by video -> User A calling B is rejected with CALLEE_CONNECTED_ELSEWHERE'
+  );
+
+  // Test 3: Two callers attempt to call User B simultaneously
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const callerA = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  const callerD = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_D,
+    initiatorNickname: 'Dana',
+    initiatorAvatar: '👧',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_DB,
+  });
+  assert(
+    callerA.ok && !callerD.ok && callerD.status === 409 && callerD.code === 'CALLEE_BUSY',
+    '3. Two callers calling User B -> first succeeds (200), second is rejected with 409 CALLEE_BUSY'
+  );
+
+  // Test 4: Two callers attempt to reserve User B at nearly the same time (DB primary key collision simulation)
+  // Simulate Caller 2 hitting constraint violation on POST call_sessions
+  const originalFetch = globalThis.fetch;
+  let simulatedRace = true;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    if (simulatedRace && urlStr.includes('/rest/v1/call_sessions') && init?.method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          code: '23505',
+          message: 'duplicate key value violates unique constraint "uq_call_sessions_active_callee"',
+        }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return originalFetch(input, init);
+  };
+
+  const racedCall = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_C,
+    initiatorNickname: 'Charlie',
+    initiatorAvatar: '🧔',
+    calleeId: USER_D,
+    calleeNickname: 'Dana',
+    calleeAvatar: '👧',
+    mediaKind: 'audio',
+    conversationId: CONV_DB,
+  });
+  simulatedRace = false;
+  setupFetchMock(); // restore clean mock
+
+  assert(
+    !racedCall.ok && racedCall.status === 409 && racedCall.code === 'CALLEE_BUSY',
+    '4. Microsecond race condition constraint collision (23505) safely catches and returns 409 CALLEE_BUSY'
+  );
+
+  // Test 5: User B's existing active call with User C remains unaffected and uninterrupted
+  const callCRecord = await getDurableCallById(dbEnv, callerA.data!.callId);
+  assert(
+    callCRecord.ok && callCRecord.data?.status === 'ringing',
+    '5. User B existing call was not modified or terminated by conflicting caller attempts'
+  );
+
+  // Test 6: Reservation is released after call termination
+  await endDurableCall(dbEnv, callerA.data!.callId, USER_A, 'Call ended');
+  assert(
+    RESERVATIONS_TABLE.length === 0,
+    '6a. Active reservations released from table after call termination'
+  );
+  // Now User D can call User B successfully!
+  const callerDSuccess = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_D,
+    initiatorNickname: 'Dana',
+    initiatorAvatar: '👧',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_DB,
+  });
+  assert(
+    callerDSuccess.ok && callerDSuccess.data?.status === 'ringing',
+    '6b. User B is now free and successfully receives new call from Dana'
+  );
+  await endDurableCall(dbEnv, callerDSuccess.data!.callId, USER_D, 'Test cleanup');
+
+  // Test 7: Expired calls do not produce false busy responses
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'expired_call_002',
+      conversation_id: CONV_AB,
+      initiator_id: USER_B,
+      callee_id: USER_A,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'ringing',
+      started_at: new Date(Date.now() - 60_000).toISOString(), // 60s ago
+    },
+  ];
+  // Calling B will trigger reapStaleCalls internally, clearing the expired call and allowing the new call
+  const callClearingStale = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_C,
+    initiatorNickname: 'Charlie',
+    initiatorAvatar: '🧔',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_BC,
+  });
+  assert(
+    callClearingStale.ok && callClearingStale.timedOutCalls?.length === 1,
+    '7. Expired ringing call is automatically reaped during initiation and does not produce a false busy response'
+  );
+  await endDurableCall(dbEnv, callClearingStale.data!.callId, USER_C, 'Test cleanup');
+
+  // Test 8: Disconnected participants do not remain permanently reserved
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'stale_zombie_call',
+      conversation_id: CONV_AB,
+      initiator_id: USER_A,
+      callee_id: USER_B,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'active',
+      started_at: new Date(Date.now() - 3 * 3600 * 1000).toISOString(), // 3 hours ago (>2h TTL)
+    },
+  ];
+  await reapStaleCalls(dbEnv, [USER_B], Date.now());
+  const freshCallForB = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_C,
+    initiatorNickname: 'Charlie',
+    initiatorAvatar: '🧔',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_BC,
+  });
+  assert(
+    freshCallForB.ok && freshCallForB.data?.status === 'ringing',
+    '8. Stale zombie call older than active TTL is reaped, releasing participant from permanent reservation'
+  );
+  await endDurableCall(dbEnv, freshCallForB.data!.callId, USER_C, 'Test cleanup');
+
+  // Test 9: Concurrent accept and decline events resolve safely
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const raceCall = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  // Accept succeeds:
+  const acceptResult = await acceptDurableCall(dbEnv, raceCall.data!.callId, USER_B);
+  assert(acceptResult.ok && acceptResult.data?.status === 'connecting', '9a. Call accepted successfully');
+
+  // Late decline arrives after call is already connecting:
+  const lateDecline = await rejectDurableCall(dbEnv, raceCall.data!.callId, USER_B, 'Late decline');
+  assert(
+    !lateDecline.ok && lateDecline.status === 409 && lateDecline.code === 'INVALID_CALL_STATE',
+    '9b. Late decline attempting to overwrite accepted/connecting call is rejected with 409 INVALID_CALL_STATE'
+  );
+
+  // Test 10: Guest and registered members follow the same active-call protection
+  const guestResData = createGuestSession({
+    nickname: 'GuestCaller',
+    avatar: '⚡',
+    languagePref: 'en',
+    gender: 'prefer_not_to_say',
+    is18Verified: true,
+    ageDeclarationAccepted: true,
+    ipAddress: '127.0.0.1',
+  });
+  const guestUser = guestResData.session!;
+
+  // Guest attempts to call User B while User B is in the accepted call with User A
+  const guestCallToBusyB = await createDurableCallSession(dbEnv, {
+    initiatorId: guestUser.id,
+    initiatorNickname: guestUser.nickname,
+    initiatorAvatar: guestUser.avatar,
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+    initiatorIsGuest: true,
+  });
+  assert(
+    !guestCallToBusyB.ok && guestCallToBusyB.code === 'CALLEE_CONNECTED_ELSEWHERE',
+    '10. Guest caller calling connected User B receives identical CALLEE_CONNECTED_ELSEWHERE protection'
+  );
+
+  // Clean up
+  await endDurableCall(dbEnv, raceCall.data!.callId, USER_A, 'Test completed');
+
+  console.log(`\n=== Phase 2 Calling & Concurrency Tests Complete: ${passed}/${total} Passed ===`);
+}
+
+runTests().catch((err) => {
+  console.error('Test execution failure:', err);
+  process.exit(1);
+});

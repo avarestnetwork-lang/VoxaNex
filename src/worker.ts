@@ -6109,7 +6109,12 @@ async function authorizeConversationAccess(
 
         if (!createRes.ok || !createRes.data) {
           return jsonResponse(
-            { success: false, code: createRes.code, error: createRes.error || 'Failed to initiate call session.' },
+            {
+              success: false,
+              code: createRes.code,
+              outcome: (createRes as any).outcome || (createRes.code === 'CALLEE_CONNECTED_ELSEWHERE' ? 'connected_elsewhere' : 'busy'),
+              error: createRes.error || 'Failed to initiate call session.',
+            },
             createRes.status
           );
         }
@@ -6213,6 +6218,8 @@ async function authorizeConversationAccess(
           await dispatchWebRTCEvent(notifyTarget, 'call_rejected', {
             callId: call.callId,
             reason: call.endedReason || 'Call declined',
+            outcome: call.outcome || 'declined',
+            calleeNickname: call.callee.nickname,
             timestamp: new Date().toISOString(),
           });
         }
@@ -6265,6 +6272,7 @@ async function authorizeConversationAccess(
             callId: call.callId,
             endedBy: authResult.verifiedUserId,
             reason: call.endedReason || 'Call ended',
+            outcome: call.outcome || (call.status === 'rejected' ? 'declined' : 'ended'),
             durationSeconds: call.durationSeconds,
             timestamp: new Date().toISOString(),
           });

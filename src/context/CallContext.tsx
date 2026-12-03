@@ -6,6 +6,7 @@ import { webrtcService } from '../services/webrtcService';
 import {
   evaluateIncomingCallAcceptGate,
   evaluateOutgoingCallGate,
+  formatCallOutcomeMessage,
   mapCallServerErrorMessage,
 } from '../lib/callingPreferences';
 import { CallSessionData, CallMediaKind, CallSessionStatus } from '../types';
@@ -105,6 +106,23 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           clearInterval(durationTimerRef.current);
           durationTimerRef.current = null;
         }
+
+        const partnerName =
+          call.initiator.id === user?.id ? call.callee.nickname : call.initiator.nickname;
+        const outcome =
+          call.outcome ||
+          (call.status === 'rejected'
+            ? 'declined'
+            : call.status === 'missed'
+            ? 'no_answer'
+            : 'ended');
+        const outcomeMsg = formatCallOutcomeMessage(outcome, partnerName, language);
+        setDeviceError(outcomeMsg);
+        setCallNotice({ message: outcomeMsg });
+
+        setTimeout(() => {
+          setIsCallModalOpen(false);
+        }, 2200);
       }
     });
 
@@ -276,7 +294,12 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } else {
         webrtcService.cleanupPeerConnection();
         setLocalStream(null);
-        const mappedError = mapCallServerErrorMessage(res.code, res.error, language);
+        const mappedError = mapCallServerErrorMessage(
+          res.code,
+          res.error,
+          language,
+          params.calleeNickname
+        );
         const needsReg = res.code === 'GUEST_VIDEO_CALL_FORBIDDEN';
         setDeviceError(mappedError);
         setCallNotice({ message: mappedError, requiresRegistration: needsReg });
@@ -365,7 +388,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
    */
   const handleRejectIncomingCall = useCallback(async () => {
     if (!incomingCall) return;
-    await webrtcService.rejectCall(incomingCall.callId, user.id, 'User declined');
+    await webrtcService.rejectCall(incomingCall.callId, user.id, 'Call declined');
     setIncomingCall(null);
   }, [incomingCall, user.id]);
 
@@ -376,7 +399,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (reason = 'Call hung up') => {
       const call = activeCall || incomingCall;
       if (call) {
-        await webrtcService.endCall(call.callId, user.id, reason);
+        const finalReason =
+          call.status === 'ringing' && call.initiator.id === user.id ? 'Call cancelled' : reason;
+        await webrtcService.endCall(call.callId, user.id, finalReason);
       }
       webrtcService.cleanupPeerConnection();
       setActiveCall(null);
@@ -580,11 +605,41 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     />
                     <span>
                       {callStatus === 'ringing'
-                        ? 'Ringing partner...'
+                        ? language === 'bn'
+                          ? 'কল বাজছে...'
+                          : 'Ringing partner...'
                         : callStatus === 'connecting' || connectionState === 'connecting'
-                        ? 'Negotiating WebRTC ICE & DTLS...'
+                        ? language === 'bn'
+                          ? 'সংযুক্ত হচ্ছে...'
+                          : 'Negotiating WebRTC ICE & DTLS...'
                         : connectionState === 'connected'
-                        ? `Connected (${formatTimer(callDuration)})`
+                        ? language === 'bn'
+                          ? `সংযুক্ত (${formatTimer(callDuration)})`
+                          : `Connected (${formatTimer(callDuration)})`
+                        : callStatus === 'rejected'
+                        ? formatCallOutcomeMessage(
+                            activeCall.outcome || 'declined',
+                            activeCall.initiator.id === user.id
+                              ? activeCall.callee.nickname
+                              : activeCall.initiator.nickname,
+                            language
+                          )
+                        : callStatus === 'missed'
+                        ? formatCallOutcomeMessage(
+                            'no_answer',
+                            activeCall.initiator.id === user.id
+                              ? activeCall.callee.nickname
+                              : activeCall.initiator.nickname,
+                            language
+                          )
+                        : callStatus === 'ended'
+                        ? formatCallOutcomeMessage(
+                            activeCall.outcome || 'ended',
+                            activeCall.initiator.id === user.id
+                              ? activeCall.callee.nickname
+                              : activeCall.initiator.nickname,
+                            language
+                          )
                         : callStatus}
                     </span>
                     <span className="text-slate-600">·</span>

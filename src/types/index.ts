@@ -458,6 +458,15 @@ export type CallSessionStatus =
   | 'ended'
   | 'failed';
 
+export type CallOutcome =
+  | 'declined'
+  | 'busy'
+  | 'connected_elsewhere'
+  | 'accepted'
+  | 'no_answer'
+  | 'cancelled'
+  | 'failed';
+
 export interface CallParticipant {
   id: string;
   nickname: string;
@@ -476,6 +485,7 @@ export interface CallSessionData {
   endedAt?: number;
   durationSeconds?: number;
   endedReason?: string;
+  outcome?: CallOutcome;
 }
 
 export interface WebRTCSignal {

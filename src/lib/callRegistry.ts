@@ -1,4 +1,4 @@
-import { CallMediaKind, CallSessionData, CallSessionStatus, WebRTCSignal } from '../types';
+import { CallMediaKind, CallOutcome, CallSessionData, CallSessionStatus, WebRTCSignal } from '../types';
 
 export const CALL_RING_TIMEOUT_MS = 45_000;
 export const CALL_ACTIVE_STALE_TTL_MS = 2 * 60 * 60 * 1000;
@@ -121,6 +121,32 @@ export function rowToCallSessionData(
   const mediaKind: CallMediaKind =
     row?.media_kind === 'audio' || row?.mode === 'voice' ? 'audio' : 'video';
 
+  let outcome: CallOutcome | undefined = undefined;
+  if (row?.outcome && typeof row.outcome === 'string') {
+    outcome = row.outcome as CallOutcome;
+  } else if (
+    row?.signaling_state === 'rejected' ||
+    (typeof row?.ended_reason === 'string' && row.ended_reason.toLowerCase().includes('decline'))
+  ) {
+    outcome = 'declined';
+  } else if (
+    row?.signaling_state === 'missed' ||
+    (typeof row?.ended_reason === 'string' &&
+      (row.ended_reason.toLowerCase().includes('timed out') ||
+        row.ended_reason.toLowerCase().includes('no answer')))
+  ) {
+    outcome = 'no_answer';
+  } else if (typeof row?.ended_reason === 'string' && row.ended_reason.toLowerCase().includes('cancel')) {
+    outcome = 'cancelled';
+  } else if (row?.status === 'failed') {
+    outcome = 'failed';
+  } else if (
+    row?.status === 'active' &&
+    (row?.signaling_state === 'active' || row?.signaling_state === 'connecting' || row?.signaling_state === 'accepted')
+  ) {
+    outcome = 'accepted';
+  }
+
   return {
     callId: String(row.id),
     conversationId: typeof row.conversation_id === 'string' ? row.conversation_id : undefined,
@@ -142,6 +168,7 @@ export function rowToCallSessionData(
     ...(endedAtMs && Number.isFinite(endedAtMs) ? { endedAt: endedAtMs } : {}),
     ...(typeof row.duration_seconds === 'number' ? { durationSeconds: row.duration_seconds } : {}),
     ...(typeof row.ended_reason === 'string' && row.ended_reason ? { endedReason: row.ended_reason } : {}),
+    ...(outcome ? { outcome } : {}),
   };
 }
 
@@ -499,6 +526,7 @@ export async function reapStaleCalls(
         signaling_state: 'missed',
         ended_at: nowIso,
         ended_reason: 'No answer (timed out)',
+        outcome: 'no_answer',
         duration_seconds: 0,
       }),
     });
@@ -506,6 +534,13 @@ export async function reapStaleCalls(
     if (ringRes.ok) {
       const updatedRows: any = await ringRes.json().catch(() => []);
       if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+        const timedOutIds = updatedRows.map((r: any) => r.id).filter(Boolean);
+        if (timedOutIds.length > 0) {
+          await fetch(
+            `${db.url}/rest/v1/call_active_reservations?call_id=in.(${timedOutIds.map((id: string) => encodeURIComponent(id)).join(',')})`,
+            { method: 'DELETE', headers: getDbHeaders(db.key) }
+          ).catch(() => {});
+        }
         const allIds = updatedRows.flatMap((r: any) => [r.initiator_id, r.callee_id]).filter(Boolean);
         const profilesMap = await fetchProfilesMap(db, allIds);
         for (const r of updatedRows) {
@@ -657,7 +692,7 @@ export async function createDurableCallSession(
       `${db.url}/rest/v1/call_sessions` +
       `?status=eq.active` +
       `&or=(initiator_id.eq.${encodeURIComponent(params.initiatorId)},callee_id.eq.${encodeURIComponent(params.initiatorId)},initiator_id.eq.${encodeURIComponent(params.calleeId)},callee_id.eq.${encodeURIComponent(params.calleeId)})` +
-      `&select=id,initiator_id,callee_id,signaling_state,started_at`;
+      `&select=id,initiator_id,callee_id,signaling_state,media_kind,started_at,status`;
 
     const busyRes = await fetch(busyUrl, { headers: getDbHeaders(db.key) });
     if (!busyRes.ok) {
@@ -679,13 +714,35 @@ export async function createDurableCallSession(
           timedOutCalls,
         };
       }
-      return {
-        ok: false,
-        status: 409,
-        code: 'CALLEE_BUSY',
-        error: 'Participant is currently busy on another call.',
-        timedOutCalls,
-      };
+
+      const calleeRow = activeRows.find(
+        (r: any) => r.initiator_id === params.calleeId || r.callee_id === params.calleeId
+      );
+      if (calleeRow) {
+        const calleeName = resolvedCallee.nickname || params.calleeNickname || 'User';
+        const isConnected =
+          calleeRow.signaling_state === 'connecting' ||
+          calleeRow.signaling_state === 'accepted' ||
+          calleeRow.signaling_state === 'active';
+
+        if (isConnected) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'CALLEE_CONNECTED_ELSEWHERE',
+            error: `${calleeName} is connected to another call`,
+            timedOutCalls,
+          };
+        }
+
+        return {
+          ok: false,
+          status: 409,
+          code: 'CALLEE_BUSY',
+          error: `${calleeName} is busy now`,
+          timedOutCalls,
+        };
+      }
     }
 
     const callId = crypto.randomUUID();
@@ -709,8 +766,48 @@ export async function createDurableCallSession(
 
     if (!insertRes.ok) {
       const errText = await insertRes.text().catch(() => '');
+      if (
+        insertRes.status === 409 ||
+        errText.includes('23505') ||
+        errText.includes('uq_call_sessions_active_callee') ||
+        errText.includes('call_active_reservations') ||
+        errText.includes('unique constraint')
+      ) {
+        const calleeName = resolvedCallee.nickname || params.calleeNickname || 'User';
+        return {
+          ok: false,
+          status: 409,
+          code: 'CALLEE_BUSY',
+          error: `${calleeName} is busy now`,
+          timedOutCalls,
+        };
+      }
       return { ok: false, ...classifyCallDbError(insertRes.status, errText), timedOutCalls };
     }
+
+    // Synchronize reservation record in call_active_reservations (defense-in-depth)
+    await Promise.all([
+      fetch(`${db.url}/rest/v1/call_active_reservations`, {
+        method: 'POST',
+        headers: getDbHeaders(db.key),
+        body: JSON.stringify({
+          participant_id: params.initiatorId,
+          call_id: callId,
+          role: 'initiator',
+          reserved_at: nowIso,
+        }),
+      }).catch(() => {}),
+      fetch(`${db.url}/rest/v1/call_active_reservations`, {
+        method: 'POST',
+        headers: getDbHeaders(db.key),
+        body: JSON.stringify({
+          participant_id: params.calleeId,
+          call_id: callId,
+          role: 'callee',
+          reserved_at: nowIso,
+        }),
+      }).catch(() => {}),
+    ]);
 
     const rows: any = await insertRes.json().catch(() => []);
     if (!Array.isArray(rows) || rows.length === 0) {
@@ -907,6 +1004,7 @@ export async function acceptDurableCall(
         body: JSON.stringify({
           signaling_state: 'connecting',
           started_at: nowIso,
+          outcome: 'accepted',
         }),
       }
     );
@@ -967,6 +1065,7 @@ export async function rejectDurableCall(
     };
   }
 
+  // Idempotent terminal check
   if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
     return {
       ok: true,
@@ -977,28 +1076,49 @@ export async function rejectDurableCall(
     };
   }
 
+  // Prevent accepted calls from being overwritten by late decline or cancellation
+  if (call.status === 'connecting' || call.status === 'active') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'INVALID_CALL_STATE',
+      error: `Cannot decline call in '${call.status}' state. Use end call instead.`,
+      timedOutCalls: existing.timedOutCalls,
+    };
+  }
+
+  const isCallee = call.callee.id === userId;
+  const outcome: CallOutcome = isCallee ? 'declined' : 'cancelled';
+  const cleanReason = isCallee ? 'Call declined' : 'Call cancelled';
+
   const envCheck = validateDbEnv(dbEnv);
   if (!envCheck.ok) return envCheck.res;
   const db = { url: envCheck.url, key: envCheck.key };
 
-  const cleanReason = (typeof reason === 'string' && reason.trim() ? reason.trim() : 'Call declined').slice(0, 64);
   const nowIso = new Date(nowMs).toISOString();
 
   try {
     const res = await fetch(
-      `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&status=eq.active`,
+      `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&status=eq.active&signaling_state=in.(initiated,ringing)`,
       {
         method: 'PATCH',
         headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
         body: JSON.stringify({
           status: 'ended',
-          signaling_state: 'rejected',
+          signaling_state: isCallee ? 'rejected' : 'ended',
           ended_at: nowIso,
           ended_reason: cleanReason,
+          outcome,
           duration_seconds: 0,
         }),
       }
     );
+
+    // Release active-call reservation
+    await fetch(
+      `${db.url}/rest/v1/call_active_reservations?call_id=eq.${encodeURIComponent(callId)}`,
+      { method: 'DELETE', headers: getDbHeaders(db.key) }
+    ).catch(() => {});
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -1011,7 +1131,7 @@ export async function rejectDurableCall(
       return {
         ok: true,
         status: 200,
-        data: latest.data || { ...call, status: 'rejected', endedReason: cleanReason },
+        data: latest.data || { ...call, status: 'rejected', endedReason: cleanReason, outcome },
         alreadyTerminal: true,
         timedOutCalls: existing.timedOutCalls,
       };
@@ -1070,7 +1190,22 @@ export async function endDurableCall(
   if (!envCheck.ok) return envCheck.res;
   const db = { url: envCheck.url, key: envCheck.key };
 
-  const cleanReason = (typeof reason === 'string' && reason.trim() ? reason.trim() : 'Call ended').slice(0, 64);
+  let outcome: CallOutcome = 'accepted';
+  let cleanReason = (typeof reason === 'string' && reason.trim() ? reason.trim() : 'Call ended').slice(0, 64);
+  let signalingState = 'ended';
+
+  if (call.status === 'ringing') {
+    if (call.initiator.id === userId) {
+      outcome = 'cancelled';
+      cleanReason = 'Call cancelled';
+      signalingState = 'ended';
+    } else {
+      outcome = 'declined';
+      cleanReason = 'Call declined';
+      signalingState = 'rejected';
+    }
+  }
+
   const nowIso = new Date(nowMs).toISOString();
   const durationSeconds =
     call.status === 'ringing' || !call.startedAt
@@ -1085,13 +1220,20 @@ export async function endDurableCall(
         headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
         body: JSON.stringify({
           status: 'ended',
-          signaling_state: 'ended',
+          signaling_state: signalingState,
           ended_at: nowIso,
           ended_reason: cleanReason,
+          outcome,
           duration_seconds: durationSeconds,
         }),
       }
     );
+
+    // Release active-call reservation
+    await fetch(
+      `${db.url}/rest/v1/call_active_reservations?call_id=eq.${encodeURIComponent(callId)}`,
+      { method: 'DELETE', headers: getDbHeaders(db.key) }
+    ).catch(() => {});
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');

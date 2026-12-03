@@ -241,7 +241,8 @@ export class WebRTCService {
         if (!this.markLifecycleEventOnce('call_rejected', dataObj.callId)) return;
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
           this.currentCall.status = 'rejected';
-          this.currentCall.endedReason = dataObj.reason || 'Call rejected';
+          this.currentCall.endedReason = dataObj.reason || 'Call declined';
+          this.currentCall.outcome = dataObj.outcome || 'declined';
           this.stopRecoveryLoop();
           this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
           this.cleanupPeerConnection();
@@ -251,6 +252,8 @@ export class WebRTCService {
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
           this.currentCall.status = 'ended';
           this.currentCall.endedReason = dataObj.reason || 'Call ended';
+          this.currentCall.outcome =
+            dataObj.outcome || (dataObj.reason?.toLowerCase().includes('cancel') ? 'cancelled' : 'ended');
           this.currentCall.durationSeconds = dataObj.durationSeconds;
           this.stopRecoveryLoop();
           this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
@@ -261,6 +264,7 @@ export class WebRTCService {
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
           this.currentCall.status = 'missed';
           this.currentCall.endedReason = dataObj.reason || 'No answer (timed out)';
+          this.currentCall.outcome = 'no_answer';
           this.stopRecoveryLoop();
           this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
           this.cleanupPeerConnection();
@@ -608,7 +612,7 @@ export class WebRTCService {
     calleeAvatar: string;
     mediaKind: CallMediaKind;
     conversationId?: string;
-  }): Promise<{ success: boolean; call?: CallSessionData; code?: string; error?: string }> {
+  }): Promise<{ success: boolean; call?: CallSessionData; code?: string; outcome?: string; error?: string }> {
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetch('/api/webrtc/call/initiate', {
@@ -620,6 +624,7 @@ export class WebRTCService {
         success?: boolean;
         call?: CallSessionData;
         code?: string;
+        outcome?: string;
         error?: string;
       };
       if (data.success && data.call) {
@@ -627,7 +632,12 @@ export class WebRTCService {
         this.ensureRecoveryLoop(params.initiatorId);
         return { success: true, call: data.call };
       }
-      return { success: false, code: data.code, error: data.error || 'Failed to initiate call.' };
+      return {
+        success: false,
+        code: data.code,
+        outcome: data.outcome,
+        error: data.error || 'Failed to initiate call.',
+      };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error initiating call.' };
     }

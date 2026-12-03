@@ -1,4 +1,4 @@
-import { AppLanguage, CallMediaKind, UserProfile } from '../types';
+import { AppLanguage, CallMediaKind, CallOutcome, UserProfile } from '../types';
 
 export interface CallingPreferencesState {
   audioCallEnabled: boolean;
@@ -54,12 +54,54 @@ export function getGuestPartnerVideoMessage(language: AppLanguage = 'en'): strin
   return 'Guest participants only support audio calls. Please place an audio call instead.';
 }
 
+export function formatCallOutcomeMessage(
+  outcome: CallOutcome | string,
+  displayName: string = 'User',
+  language: AppLanguage = 'en'
+): string {
+  const cleanName = displayName?.trim() || (language === 'bn' ? 'ব্যবহারকারী' : 'User');
+  switch (outcome) {
+    case 'declined':
+    case 'busy':
+      return language === 'bn' ? `${cleanName} এখন ব্যস্ত আছেন` : `${cleanName} is busy now`;
+    case 'connected_elsewhere':
+      return language === 'bn' ? `${cleanName} অন্য একটি কলে সংযুক্ত আছেন` : `${cleanName} is connected to another call`;
+    case 'no_answer':
+      return language === 'bn' ? 'কোনো উত্তর নেই' : 'No answer';
+    case 'cancelled':
+      return language === 'bn' ? 'কল বাতিল করা হয়েছে' : 'Call cancelled';
+    case 'failed':
+      return language === 'bn' ? 'সংযোগ ব্যর্থ হয়েছে' : 'Connection failed';
+    case 'accepted':
+      return language === 'bn' ? 'কল গৃহীত হয়েছে' : 'Call accepted';
+    default:
+      return language === 'bn' ? 'কল সমাপ্ত হয়েছে' : 'Call ended';
+  }
+}
+
 export function mapCallServerErrorMessage(
   code?: string,
   fallbackError?: string,
-  language: AppLanguage = 'en'
+  language: AppLanguage = 'en',
+  partnerDisplayName: string = 'User'
 ): string {
+  const cleanName = partnerDisplayName?.trim() || (language === 'bn' ? 'ব্যবহারকারী' : 'User');
   switch (code) {
+    case 'connected_elsewhere':
+    case 'CALLEE_CONNECTED_ELSEWHERE':
+      return language === 'bn' ? `${cleanName} অন্য একটি কলে সংযুক্ত আছেন` : `${cleanName} is connected to another call`;
+    case 'declined':
+    case 'busy':
+    case 'CALLEE_BUSY':
+      return language === 'bn' ? `${cleanName} এখন ব্যস্ত আছেন` : `${cleanName} is busy now`;
+    case 'INITIATOR_BUSY':
+      return language === 'bn' ? 'আপনি ইতিমধ্যে একটি সক্রিয় কলে রয়েছেন।' : 'You are already in an active or pending call.';
+    case 'cancelled':
+      return language === 'bn' ? 'কল বাতিল করা হয়েছে' : 'Call cancelled';
+    case 'no_answer':
+      return language === 'bn' ? 'কোনো উত্তর নেই' : 'No answer';
+    case 'failed':
+      return language === 'bn' ? 'সংযোগ ব্যর্থ হয়েছে' : 'Connection failed';
     case 'GUEST_VIDEO_CALL_FORBIDDEN':
       return getGuestVideoRegistrationMessage(language);
     case 'GUEST_PARTNER_VIDEO_FORBIDDEN':
