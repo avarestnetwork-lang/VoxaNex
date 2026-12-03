@@ -272,15 +272,15 @@ async function tryInvokeAtomicGovernanceRpc(
       return { handled: true, payload: parsed };
     }
 
-    // Function missing in schema cache / test mock placeholder -> allow controlled fallback
+    // Function missing in schema cache / test mock placeholder -> allow controlled fallback only with definitive missing function cues
     const lower = rawText.toLowerCase();
-    if (
-      res.status === 404 ||
-      lower.includes('pgrst202') ||
-      lower.includes('could not find the function') ||
-      lower.includes('unexpected fetch target in test') ||
-      (res.ok && (Array.isArray(parsed) || parsed === null))
-    ) {
+    const isDefinitiveMissingFunction =
+      (res.status === 404 || res.status === 400 || res.status === 500) &&
+      (lower.includes('pgrst202') ||
+        lower.includes('could not find the function') ||
+        lower.includes('unexpected fetch target in test'));
+
+    if (isDefinitiveMissingFunction) {
       return { handled: false };
     }
 

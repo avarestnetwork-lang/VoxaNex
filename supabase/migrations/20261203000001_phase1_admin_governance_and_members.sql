@@ -238,7 +238,7 @@ CREATE INDEX IF NOT EXISTS idx_moderation_appeals_user ON public.moderation_appe
 
 ALTER TABLE public.moderation_appeals ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.moderation_appeals FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT ON TABLE public.moderation_appeals TO authenticated;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.moderation_appeals TO authenticated;
 GRANT ALL ON TABLE public.moderation_appeals TO service_role;
 
 DROP POLICY IF EXISTS "Users can create and view their own appeals" ON public.moderation_appeals;
@@ -300,7 +300,7 @@ CREATE INDEX IF NOT EXISTS idx_reports_reported_user ON public.reports(reported_
 
 ALTER TABLE public.reports ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.reports FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT ON TABLE public.reports TO authenticated;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.reports TO authenticated;
 GRANT ALL ON TABLE public.reports TO service_role;
 
 DROP POLICY IF EXISTS "Users can create reports and view their own reports" ON public.reports;
