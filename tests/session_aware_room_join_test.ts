@@ -220,7 +220,7 @@ async function runTests() {
     if (urlObj.pathname.includes('/auth/v1/user')) {
       const auth = (init?.headers as any)?.['Authorization'] || (init?.headers as any)?.['authorization'] || '';
       if (auth.includes('mock_sig')) {
-        return new Response(JSON.stringify({ id: 'member_uuid_101', email: 'member@chatlustora.test' }), {
+        return new Response(JSON.stringify({ id: 'member_uuid_101', email: 'member@chatlustora.test', user_metadata: { ageDeclarationAccepted: true } }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });

@@ -175,13 +175,13 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
     const authHeader = (init?.headers as any)?.Authorization || (init?.headers as any)?.authorization || '';
     const token = authHeader.replace(/^Bearer\s+/i, '');
     if (token === jwtBroadcaster) {
-      return new Response(JSON.stringify({ id: BROADCASTER_ID, email: 'alice@test.local' }), { status: 200 });
+      return new Response(JSON.stringify({ id: BROADCASTER_ID, email: 'alice@test.local', user_metadata: { ageDeclarationAccepted: true } }), { status: 200 });
     }
     if (token === jwtViewerMember) {
-      return new Response(JSON.stringify({ id: VIEWER_MEMBER_ID, email: 'bob@test.local' }), { status: 200 });
+      return new Response(JSON.stringify({ id: VIEWER_MEMBER_ID, email: 'bob@test.local', user_metadata: { ageDeclarationAccepted: true } }), { status: 200 });
     }
     if (token === jwtAttacker) {
-      return new Response(JSON.stringify({ id: ATTACKER_ID, email: 'attacker@test.local' }), { status: 200 });
+      return new Response(JSON.stringify({ id: ATTACKER_ID, email: 'attacker@test.local', user_metadata: { ageDeclarationAccepted: true } }), { status: 200 });
     }
     return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
   }

@@ -263,10 +263,13 @@ function isAuthorizedForAdultRoom(authResult: {
   verifiedUserId: string;
   isGuestCaller: boolean;
   guestSession?: { is18Verified?: boolean; ageDeclarationAccepted?: boolean };
+  memberAgeDeclarationAccepted?: boolean;
+  memberIs18Verified?: boolean;
 }): boolean {
   if (!authResult.isGuestCaller) {
-    // Registered member is authenticated
-    return true;
+    // Registered member authorization rule:
+    // Trusted server/database verification (is_18_verified === true) OR user_metadata.ageDeclarationAccepted === true.
+    return Boolean(authResult.memberIs18Verified || authResult.memberAgeDeclarationAccepted);
   }
   // Guest caller must have signed dec18 claim (ageDeclarationAccepted) or v18 claim (is18Verified)
   return Boolean(authResult.guestSession?.ageDeclarationAccepted || authResult.guestSession?.is18Verified);
@@ -784,7 +787,7 @@ async function authenticateRequest(
   supabaseClient?: any,
   env?: any,
   bodyToken?: string
-): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession; memberGender?: string } | { errorResponse: Response }> {
+): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession; memberGender?: string; memberAgeDeclarationAccepted?: boolean; memberIs18Verified?: boolean } | { errorResponse: Response }> {
   const authHeader = request.headers.get('Authorization');
   const bearerToken = authHeader && authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
@@ -807,6 +810,9 @@ async function authenticateRequest(
 
     let verifiedUserId: string | null = null;
     let verifiedMemberGender: string | undefined;
+    let memberAgeDeclarationAccepted = false;
+    let memberIs18Verified = false;
+
     if (dbEnv.supabaseUrl) {
       try {
         const userRes = await fetch(`${dbEnv.supabaseUrl}/auth/v1/user`, {
@@ -820,6 +826,36 @@ async function authenticateRequest(
           if (userData && userData.id) {
             verifiedUserId = userData.id;
             verifiedMemberGender = normalizeVerifiedGender(userData?.user_metadata?.gender);
+            memberAgeDeclarationAccepted = Boolean(
+              userData?.user_metadata?.ageDeclarationAccepted === true ||
+              userData?.user_metadata?.age_declaration_accepted === true
+            );
+            memberIs18Verified = Boolean(
+              userData?.user_metadata?.is18Verified === true ||
+              userData?.user_metadata?.is_18_verified === true
+            );
+          }
+        }
+
+        if (verifiedUserId && !memberIs18Verified) {
+          try {
+            const profRes = await fetch(
+              `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=is_18_verified`,
+              {
+                headers: {
+                  'apikey': dbEnv.supabaseServiceKey || dbEnv.supabaseAnonKey || '',
+                  'Authorization': `Bearer ${dbEnv.supabaseServiceKey || dbEnv.supabaseAnonKey || ''}`,
+                },
+              }
+            );
+            if (profRes.ok) {
+              const rows: any = await profRes.json().catch(() => []);
+              if (Array.isArray(rows) && rows.length > 0) {
+                memberIs18Verified = Boolean(rows[0].is_18_verified === true);
+              }
+            }
+          } catch {
+            // ignore
           }
         }
       } catch (err) {
@@ -833,6 +869,20 @@ async function authenticateRequest(
         if (!userErr && userData?.user?.id) {
           verifiedUserId = userData.user.id;
           verifiedMemberGender = normalizeVerifiedGender(userData.user?.user_metadata?.gender);
+          memberAgeDeclarationAccepted = Boolean(
+            userData.user?.user_metadata?.ageDeclarationAccepted === true ||
+            userData.user?.user_metadata?.age_declaration_accepted === true
+          );
+          memberIs18Verified = Boolean(
+            userData.user?.user_metadata?.is18Verified === true ||
+            userData.user?.user_metadata?.is_18_verified === true
+          );
+        }
+        if (verifiedUserId && !memberIs18Verified && typeof supabaseClient.from === 'function') {
+          const { data: profData } = await supabaseClient.from('profiles').select('is_18_verified').eq('id', verifiedUserId).single();
+          if (profData) {
+            memberIs18Verified = Boolean(profData.is_18_verified === true);
+          }
         }
       } catch {
         // ignore
@@ -840,7 +890,13 @@ async function authenticateRequest(
     }
 
     if (verifiedUserId) {
-      return { verifiedUserId, isGuestCaller: false, memberGender: verifiedMemberGender };
+      return {
+        verifiedUserId,
+        isGuestCaller: false,
+        memberGender: verifiedMemberGender,
+        memberAgeDeclarationAccepted,
+        memberIs18Verified,
+      };
     }
     
     // If a member JWT was provided but could not be verified, reject immediately.

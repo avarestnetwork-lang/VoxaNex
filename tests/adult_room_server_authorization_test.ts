@@ -131,7 +131,11 @@ async function runAdultRoomAuthorizationTests() {
     if (urlObj.pathname.includes('/auth/v1/user')) {
       const auth = (init?.headers as any)?.['Authorization'] || (init?.headers as any)?.['authorization'] || '';
       if (auth.includes('mock_sig')) {
-        return new Response(JSON.stringify({ id: 'member_uuid_999', email: 'member@test.com' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        const token = auth.replace(/^Bearer\s+/i, '');
+        if (token.includes('undeclared')) {
+          return new Response(JSON.stringify({ id: 'member_uuid_undeclared', email: 'undeclared@test.com', user_metadata: { ageDeclarationAccepted: false } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ id: 'member_uuid_999', email: 'member@test.com', user_metadata: { ageDeclarationAccepted: true } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       return new Response(JSON.stringify({ error: 'invalid token' }), { status: 401 });
     }
@@ -345,7 +349,7 @@ async function runAdultRoomAuthorizationTests() {
     // =========================================================================
     // SECTION 4: REGISTERED MEMBER ACCESSIBLE (HTTP 200)
     // =========================================================================
-    console.log('\n--- 4. Registered member can access adult rooms (200) ---');
+    console.log('\n--- 4. Registered member access & undeclared member rejection ---');
     {
       const adultRoom = 'adult';
 
@@ -361,7 +365,22 @@ async function runAdultRoomAuthorizationTests() {
           senderType: 'registered',
         }),
       }), env, {} as any);
-      assert(postMsgRes.status === 200, '4.1 Registered member can send adult room message (HTTP 200)');
+      assert(postMsgRes.status === 200, '4.1 Registered member with ageDeclarationAccepted can send adult room message (HTTP 200)');
+
+      const undeclaredMemberToken = createMockMemberJwt('member_uuid_undeclared');
+      const undeclaredMemberRes = await worker.fetch(new Request(`https://voxanex.test/api/chat/rooms/${adultRoom}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${undeclaredMemberToken}`,
+        },
+        body: JSON.stringify({
+          content: 'Hello from undeclared member',
+          senderId: 'member_uuid_undeclared',
+          senderType: 'registered',
+        }),
+      }), env, {} as any);
+      assert(undeclaredMemberRes.status === 403, '4.2 Undeclared registered member is rejected from adult rooms (HTTP 403)');
     }
 
     // =========================================================================

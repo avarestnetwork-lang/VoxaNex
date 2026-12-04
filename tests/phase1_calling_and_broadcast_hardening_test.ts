@@ -213,7 +213,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
       try {
         const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
         if (payload?.sub) {
-          return new Response(JSON.stringify({ id: payload.sub, email: `${payload.sub}@test.local` }), {
+          return new Response(JSON.stringify({ id: payload.sub, email: `${payload.sub}@test.local`, user_metadata: { ageDeclarationAccepted: true } }), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
