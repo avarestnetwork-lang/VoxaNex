@@ -299,4 +299,61 @@ export const adminControlService = {
       body: JSON.stringify(settings),
     });
   },
+
+  async listVideos(status: string = 'all'): Promise<
+    AdminApiResult<{ videos: Array<any>; r2Configured: boolean }>
+  > {
+    const qs = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+    return adminFetch(`/api/admin/videos${qs}`);
+  },
+
+  async approveVideo(videoId: string, payload?: { reason?: string; isFeatured?: boolean; isTrending?: boolean }): Promise<AdminApiResult<{ video: any }>> {
+    return adminFetch(`/api/admin/videos/${encodeURIComponent(videoId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
+  async rejectVideo(videoId: string, reason: string): Promise<AdminApiResult<{ video: any }>> {
+    return adminFetch(`/api/admin/videos/${encodeURIComponent(videoId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
+
+  async takedownVideo(videoId: string, reason: string, deleteObject: boolean = false): Promise<AdminApiResult<{ video: any; r2Deleted?: boolean }>> {
+    return adminFetch(`/api/admin/videos/${encodeURIComponent(videoId)}/takedown`, {
+      method: 'POST',
+      body: JSON.stringify({ reason, deleteObject }),
+    });
+  },
+
+  async updateVideo(videoId: string, payload: { isFeatured?: boolean; isTrending?: boolean; visibility?: string; categorySlug?: string; title?: string; description?: string }): Promise<AdminApiResult<{ video: any }>> {
+    return adminFetch(`/api/admin/videos/${encodeURIComponent(videoId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listVideoReports(): Promise<AdminApiResult<{ reports: Array<any> }>> {
+    return adminFetch('/api/admin/videos/reports');
+  },
+
+  async resolveVideoReport(reportId: string, status: 'resolved' | 'dismissed', notes?: string): Promise<AdminApiResult> {
+    return adminFetch(`/api/admin/videos/reports/${encodeURIComponent(reportId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ status, notes: notes || '' }),
+    });
+  },
+
+  async getVideoAdSettings(): Promise<AdminApiResult<{ settings: any }>> {
+    return adminFetch('/api/admin/videos/ad-settings');
+  },
+
+  async updateVideoAdSettings(settings: any): Promise<AdminApiResult<{ settings: any }>> {
+    return adminFetch('/api/admin/videos/ad-settings', {
+      method: 'POST',
+      body: JSON.stringify(settings),
+    });
+  },
 };

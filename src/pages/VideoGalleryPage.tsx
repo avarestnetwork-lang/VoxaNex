@@ -1,313 +1,435 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Crown,
+  Flame,
+  FolderOpen,
+  Play,
+  ShieldCheck,
+  Upload,
+  Users,
+  Video as VideoIcon,
+} from 'lucide-react';
 import { useRouter } from '../context/RouterContext';
 import { useLanguage } from '../context/LanguageContext';
-import { VideoItem, VideoCategory } from '../types';
-import { Video, Flame, Sparkles, Upload, Search, Play, ShieldAlert, Filter } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import type { VideoCategory, VideoItem } from '../types';
+import {
+  videoPlatformService,
+  type VideoCreatorSummary,
+} from '../services/videoPlatformService';
+import { VideoDashboardShell } from '../components/video/VideoDashboardShell';
+import { VideoCard } from '../components/video/VideoCard';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
 
-const FALLBACK_CATEGORIES: VideoCategory[] = [
-  { slug: 'all', name: { en: 'All Videos', bn: 'সব ভিডিও' }, description: { en: 'All public community videos', bn: 'সকল পাবলিক কমিউনিটি ভিডিও' } },
-  { slug: 'trending', name: { en: 'Trending', bn: 'ট্রেন্ডিং' }, description: { en: 'Most popular community clips', bn: 'সবচেয়ে জনপ্রিয় ক্লিপসমূহ' } },
-  { slug: 'live-streams', name: { en: 'Live & Cam Replays', bn: 'লাইভ ও ক্যাম রিপ্লে' }, description: { en: 'Replays from public cam rooms', bn: 'পাবলিক ক্যাম রুমের রিপ্লে' } },
-  { slug: 'bangla-vlog', name: { en: 'Bangla Vlogs', bn: 'বাংলা ভ্লগ' }, description: { en: 'Desi and Bangla vlogs', bn: 'দেশি ও বাংলা ভ্লগ' } },
-  { slug: 'entertainment', name: { en: 'Entertainment', bn: 'বিনোদন' }, description: { en: 'Fun clips and comedy', bn: 'মজার ক্লিপ ও কমেডি' } },
-];
+import heroBannerImg from '../assets/images/video_hero_banner_1796394819639.jpg';
+import catLiveCamImg from '../assets/images/category_live_cam_1796394819477.jpg';
+import catDeshiCultureImg from '../assets/images/category_deshi_culture_1796394819279.jpg';
+import catEntertainmentImg from '../assets/images/category_entertainment_1796394819912.jpg';
+import catLifestyleImg from '../assets/images/category_vlog_lifestyle_1796394820709.jpg';
 
-const FALLBACK_VIDEOS: VideoItem[] = [
-  {
-    id: 'vid-1',
-    uploaderNickname: 'DhakaNights_99',
-    title: 'Late night rooftop vibe in Dhaka - Exclusive Cam Session Replay',
-    description: 'Enjoying the cool breeze and music with friends from the community!',
-    categorySlug: 'live-streams',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 342,
-    viewCount: 1540,
-    status: 'published',
-    isFeatured: true,
-    isTrending: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'vid-2',
-    uploaderNickname: 'DesiBeauty_X',
-    title: 'Traditional Desi Dance & Sangeet Moments 2026',
-    description: 'Stunning cultural dance highlights from our member showcase.',
-    categorySlug: 'bangla-vlog',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 512,
-    viewCount: 2890,
-    status: 'published',
-    isFeatured: false,
-    isTrending: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'vid-3',
-    uploaderNickname: 'KolkataVibes',
-    title: 'Street Food & Nightlife Tour in Park Street',
-    description: 'Exploring the vibrant night scene and culinary delights.',
-    categorySlug: 'entertainment',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 420,
-    viewCount: 920,
-    status: 'published',
-    isFeatured: false,
-    isTrending: false,
-    createdAt: new Date().toISOString(),
-  },
-];
+const CATEGORY_ARTWORK: Record<string, string> = {
+  'live-streams': catLiveCamImg,
+  'deshi-culture': catDeshiCultureImg,
+  entertainment: catEntertainmentImg,
+  lifestyle: catLifestyleImg,
+  'bangla-vlog': catDeshiCultureImg,
+  trending: heroBannerImg,
+  gaming: catEntertainmentImg,
+};
 
 export const VideoGalleryPage: React.FC = () => {
-  const { navigate, params } = useRouter();
+  const { navigate } = useRouter();
   const { language } = useLanguage();
-  const [selectedCategory, setSelectedCategory] = useState<string>(params?.categorySlug || 'all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [videos, setVideos] = useState<VideoItem[]>(FALLBACK_VIDEOS);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const { hasActiveSession, is18Verified, confirmAgeDeclaration } = useAuth();
+
+  const [trendingVideos, setTrendingVideos] = useState<VideoItem[]>([]);
+  const [latestVideos, setLatestVideos] = useState<VideoItem[]>([]);
+  const [categories, setCategories] = useState<VideoCategory[]>([]);
+  const [creators, setCreators] = useState<VideoCreatorSummary[]>([]);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [ageNoticeMessage, setAgeNoticeMessage] = useState<string | null>(null);
+
+  const feedSectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    // Fetch videos from worker api if available, otherwise fallback
-    let isMounted = true;
-    setIsLoading(true);
-    fetch('/api/videos')
-      .then((res) => res.json())
-      .then((data: any) => {
-        if (isMounted && data?.success && Array.isArray(data?.videos) && data.videos.length > 0) {
-          setVideos(data.videos);
-        }
-      })
-      .catch(() => {
-        // Keep fallback
-      })
-      .finally(() => {
-        if (isMounted) setIsLoading(false);
-      });
+    let active = true;
+    const loadDashboard = async () => {
+      setIsLoading(true);
+      setLoadError(null);
+      const [trendRes, latestRes, catRes, creatorRes] = await Promise.all([
+        videoPlatformService.listPublishedVideos({ sort: 'trending', limit: 6 }),
+        videoPlatformService.listPublishedVideos({ sort: 'latest', limit: 12 }),
+        videoPlatformService.listCategories(),
+        videoPlatformService.listCreators(),
+      ]);
+      if (!active) return;
+
+      if (!latestRes.ok && !trendRes.ok) {
+        setLoadError(latestRes.error || trendRes.error || 'Unable to load community videos.');
+      } else {
+        setTrendingVideos(trendRes.data?.videos || []);
+        setLatestVideos(latestRes.data?.videos || []);
+      }
+
+      if (catRes.ok && catRes.data?.categories) {
+        setCategories(catRes.data.categories);
+      }
+      if (creatorRes.ok && creatorRes.data?.creators) {
+        setCreators(creatorRes.data.creators);
+      }
+      setIsLoading(false);
+    };
+
+    loadDashboard();
     return () => {
-      isMounted = false;
+      active = false;
     };
   }, []);
 
-  const filteredVideos = videos.filter((v) => {
-    const matchesCat =
-      selectedCategory === 'all' ||
-      (selectedCategory === 'trending' && v.isTrending) ||
-      v.categorySlug === selectedCategory;
-    const matchesSearch =
-      !searchQuery ||
-      v.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      v.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      v.uploaderNickname.toLowerCase().includes(searchQuery.toLowerCase());
-    return matchesCat && matchesSearch;
-  });
+  const handleAgeAssuranceClick = async () => {
+    if (!hasActiveSession) {
+      navigate('/user/guest-entry');
+      return;
+    }
+    if (confirmAgeDeclaration && !is18Verified) {
+      const res = await confirmAgeDeclaration(true);
+      setAgeNoticeMessage(
+        res.success
+          ? '18+ age verification confirmed for this session.'
+          : res.error || 'Unable to confirm 18+ status right now.'
+      );
+      return;
+    }
+    setAgeNoticeMessage('Your account already holds 18+ verified access.');
+  };
 
-  const featuredVideo = videos.find((v) => v.isFeatured) || videos[0];
-
-  return (
-    <div className="min-h-screen bg-[#080D18] text-slate-100 pb-16">
-      {/* Hero Banner Header */}
-      <div className="relative overflow-hidden bg-gradient-to-b from-[#121c33] via-[#0b1222] to-[#080D18] border-b border-slate-800 py-12 px-4 sm:px-6 lg:px-8">
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(236,72,153,0.15),transparent_50%)]" />
-        <div className="max-w-7xl mx-auto relative z-10 flex flex-col md:flex-row items-center justify-between gap-6">
-          <div>
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-rose-950/60 border border-rose-800/60 text-rose-400 text-xs font-semibold mb-3">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>ChatLustora 18+ Video & Cam Replays</span>
-            </div>
-            <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
-              Community <span className="text-rose-500">Video Platform</span>
-            </h1>
-            <p className="mt-2 text-sm sm:text-base text-slate-300 max-w-2xl">
-              Watch exclusive member vlogs, live stream replays, and adult cam moments. VAST verified ad-supported platform with strict 18+ age verification.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => navigate('/videos/upload')}
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 text-white font-bold text-sm shadow-lg shadow-rose-900/30 flex items-center gap-2 transition-all cursor-pointer"
-            >
-              <Upload className="w-4 h-4" />
-              <span>Upload Video</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Main Container */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8">
-        {/* VAST Ad Banner Integration */}
-        <HorizontalVastVideoAd className="mb-8" />
-
-        {/* Search & Category Filter Bar */}
-        <div className="flex flex-col md:flex-row items-center justify-between gap-4 mb-8">
-          {/* Categories */}
-          <div className="flex items-center gap-2 overflow-x-auto w-full md:w-auto pb-2 md:pb-0 scrollbar-none">
-            {FALLBACK_CATEGORIES.map((cat) => (
-              <button
-                key={cat.slug}
-                onClick={() => setSelectedCategory(cat.slug)}
-                className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap transition-all cursor-pointer ${
-                  selectedCategory === cat.slug
-                    ? 'bg-rose-600 text-white shadow-md shadow-rose-900/40'
-                    : 'bg-[#121c2e] text-slate-300 hover:bg-[#1a2742] border border-slate-800'
-                }`}
-              >
-                {cat.name[language] || cat.name.en}
-              </button>
-            ))}
-          </div>
-
-          {/* Search Bar */}
-          <div className="relative w-full md:w-72">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search videos or creators..."
-              className="w-full pl-9 pr-4 py-2 bg-[#101828] border border-slate-800 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-rose-500 transition-colors"
-            />
-          </div>
-        </div>
-
-        {/* Featured Video Hero Card (if on 'all' or 'trending') */}
-        {selectedCategory === 'all' && featuredVideo && !searchQuery && (
-          <div className="mb-12 bg-[#101828] border border-slate-800 rounded-2xl overflow-hidden shadow-2xl grid grid-cols-1 lg:grid-cols-12">
-            <div className="lg:col-span-7 relative aspect-video bg-black flex items-center justify-center group">
-              <img
-                src={featuredVideo.thumbnailUrl}
-                alt={featuredVideo.title}
-                className="w-full h-full object-cover opacity-90 group-hover:scale-105 transition-transform duration-500"
-              />
-              <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
-                <button
-                  onClick={() => navigate(`/videos/watch/${featuredVideo.id}`)}
-                  className="w-16 h-16 rounded-full bg-rose-600/90 hover:bg-rose-600 text-white flex items-center justify-center shadow-xl shadow-rose-900/50 transition-transform group-hover:scale-110 cursor-pointer"
-                >
-                  <Play className="w-7 h-7 ml-1 fill-white" />
-                </button>
-              </div>
-              <div className="absolute top-3 left-3 px-3 py-1 rounded-lg bg-rose-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-1.5">
-                <Flame className="w-3.5 h-3.5" />
-                <span>Featured</span>
-              </div>
-            </div>
-            <div className="lg:col-span-5 p-6 sm:p-8 flex flex-col justify-between">
-              <div>
-                <div className="flex items-center gap-2 text-xs text-rose-400 font-semibold mb-2">
-                  <span>{featuredVideo.categorySlug.toUpperCase()}</span>
-                  <span>•</span>
-                  <span>{featuredVideo.viewCount} views</span>
-                </div>
-                <h2 className="text-xl sm:text-2xl font-bold text-white mb-3 line-clamp-2">
-                  {featuredVideo.title}
-                </h2>
-                <p className="text-sm text-slate-300 line-clamp-3 mb-6">
-                  {featuredVideo.description}
-                </p>
-              </div>
-              <div className="flex items-center justify-between pt-4 border-t border-slate-800">
-                <button
-                  onClick={() => navigate(`/videos/creator/${featuredVideo.uploaderNickname}`)}
-                  className="text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-2 cursor-pointer"
-                >
-                  <div className="w-7 h-7 rounded-full bg-rose-950 border border-rose-800 flex items-center justify-center text-rose-300 font-bold">
-                    {featuredVideo.uploaderNickname.charAt(0).toUpperCase()}
-                  </div>
-                  <span>{featuredVideo.uploaderNickname}</span>
-                </button>
-                <button
-                  onClick={() => navigate(`/videos/watch/${featuredVideo.id}`)}
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-colors cursor-pointer"
-                >
-                  Watch Now
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Video Grid */}
-        <div className="mb-6 flex items-center justify-between">
-          <h3 className="text-lg font-bold text-white flex items-center gap-2">
-            <Video className="w-5 h-5 text-rose-500" />
-            <span>{selectedCategory === 'all' ? 'All Community Videos' : `${selectedCategory} Videos`}</span>
-            <span className="text-xs font-normal text-slate-400">({filteredVideos.length})</span>
+  const rightSidebar = (
+    <>
+      {/* Top Creators Panel */}
+      <section className="bg-[#111319] border border-[#1F222C] rounded-2xl p-4">
+        <div className="flex items-center justify-between mb-3.5">
+          <h3 className="text-sm font-bold text-white flex items-center gap-2">
+            <Users className="w-4 h-4 text-[#ED1670]" />
+            <span>{language === 'bn' ? 'শীর্ষ ক্রিয়েটর' : 'Top Creators'}</span>
           </h3>
+          <button
+            type="button"
+            onClick={() => navigate('/videos/creator')}
+            className="text-[11px] font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
+          >
+            View all
+          </button>
         </div>
 
-        {filteredVideos.length === 0 ? (
-          <div className="text-center py-20 bg-[#101828] border border-slate-800 rounded-2xl">
-            <ShieldAlert className="w-12 h-12 text-slate-500 mx-auto mb-3" />
-            <p className="text-slate-300 font-medium">No videos found matching your criteria.</p>
-            <button
-              onClick={() => {
-                setSelectedCategory('all');
-                setSearchQuery('');
-              }}
-              className="mt-4 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition-colors cursor-pointer"
-            >
-              Reset Filters
-            </button>
+        {creators.length === 0 ? (
+          <div className="py-5 text-center text-xs text-[#8E93A4]">
+            No published creator profiles yet.
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {filteredVideos.map((video) => (
+          <div className="space-y-3">
+            {creators.slice(0, 5).map((creator) => (
               <div
-                key={video.id}
-                onClick={() => navigate(`/videos/watch/${video.id}`)}
-                className="bg-[#101828] border border-slate-800 hover:border-slate-700 rounded-2xl overflow-hidden shadow-lg hover:shadow-2xl transition-all group cursor-pointer flex flex-col"
+                key={creator.nickname}
+                onClick={() => navigate(`/videos/creator/${encodeURIComponent(creator.nickname)}`)}
+                className="flex items-center justify-between gap-2.5 p-2 rounded-xl hover:bg-[#171A23] transition-colors cursor-pointer"
               >
-                <div className="relative aspect-video bg-black overflow-hidden">
-                  <img
-                    src={video.thumbnailUrl}
-                    alt={video.title}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                  />
-                  <div className="absolute inset-0 bg-black/30 group-hover:bg-black/10 transition-colors flex items-center justify-center opacity-0 group-hover:opacity-100">
-                    <div className="w-12 h-12 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-lg">
-                      <Play className="w-5 h-5 ml-0.5 fill-white" />
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-full bg-[#241626] border border-[#ED1670]/40 text-[#FF5FA2] text-xs font-bold flex items-center justify-center shrink-0">
+                    {creator.nickname.charAt(0).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-white truncate">
+                      {creator.nickname}
+                    </div>
+                    <div className="text-[10px] text-[#8E93A4] tabular-nums">
+                      {creator.videoCount} video{creator.videoCount === 1 ? '' : 's'} · {creator.totalViews} views
                     </div>
                   </div>
-                  {video.durationSeconds && (
-                    <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-black/70 text-[10px] font-mono text-white">
-                      {Math.floor(video.durationSeconds / 60)}:
-                      {String(video.durationSeconds % 60).padStart(2, '0')}
-                    </div>
-                  )}
-                  {video.isTrending && (
-                    <div className="absolute top-2 left-2 px-2 py-0.5 rounded bg-amber-600 text-[10px] font-bold text-white uppercase tracking-wider">
-                      Trending
-                    </div>
+                </div>
+                <span className="px-2 py-1 rounded-lg bg-[#1A1D27] text-[10px] font-semibold text-[#D1D5DB] shrink-0">
+                  Channel
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Creator & Supporter Card */}
+      <section className="rounded-2xl p-5 bg-gradient-to-br from-[#281122] via-[#17131E] to-[#111319] border border-[#ED1670]/35 shadow-lg">
+        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#ED1670]/20 text-[#FF5FA2] text-[10px] font-bold uppercase tracking-wider mb-3">
+          <Crown className="w-3.5 h-3.5" />
+          <span>Creator Access</span>
+        </div>
+        <h3 className="text-base font-bold text-white mb-1.5">Share with ChatLustora</h3>
+        <p className="text-xs text-[#B3B8C8] leading-relaxed mb-4">
+          Registered members and verified 18+ guests can upload original MP4 or WebM videos for Admin review and community streaming.
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate('/videos/upload')}
+          className="w-full py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+        >
+          <Upload className="w-3.5 h-3.5" />
+          <span>Upload Video</span>
+        </button>
+      </section>
+
+      {/* Latest Videos Compact List */}
+      <section className="bg-[#111319] border border-[#1F222C] rounded-2xl p-4">
+        <div className="flex items-center justify-between mb-3.5">
+          <h3 className="text-sm font-bold text-white flex items-center gap-2">
+            <VideoIcon className="w-4 h-4 text-[#ED1670]" />
+            <span>{language === 'bn' ? 'সর্বশেষ ভিডিও' : 'Latest Videos'}</span>
+          </h3>
+          <button
+            type="button"
+            onClick={() => navigate('/videos/category/all')}
+            className="text-[11px] font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
+          >
+            Browse
+          </button>
+        </div>
+
+        {latestVideos.length === 0 ? (
+          <div className="py-5 text-center text-xs text-[#8E93A4]">
+            No published videos yet.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {latestVideos.slice(0, 5).map((item) => (
+              <div
+                key={item.id}
+                onClick={() => navigate(`/videos/watch/${item.id}`)}
+                className="flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-[#171A23] transition-colors cursor-pointer group"
+              >
+                <div className="w-20 aspect-video rounded-lg bg-[#08090C] overflow-hidden shrink-0 flex items-center justify-center">
+                  {item.thumbnailUrl ? (
+                    <img
+                      src={item.thumbnailUrl}
+                      alt={item.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Play className="w-4 h-4 text-[#6B7280]" />
                   )}
                 </div>
-
-                <div className="p-4 flex flex-col flex-1 justify-between">
-                  <div>
-                    <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1.5">
-                      <span className="text-rose-400 font-semibold">{video.categorySlug}</span>
-                      <span>{video.viewCount} views</span>
-                    </div>
-                    <h4 className="font-bold text-white text-sm line-clamp-2 group-hover:text-rose-400 transition-colors">
-                      {video.title}
-                    </h4>
-                  </div>
-                  <div className="mt-4 pt-3 border-t border-slate-800/80 flex items-center justify-between">
-                    <span className="text-xs text-slate-300 truncate max-w-[180px]">
-                      {video.uploaderNickname}
-                    </span>
-                    <span className="text-[10px] text-slate-500">18+ Verified</span>
+                <div className="min-w-0 flex-1">
+                  <h4 className="text-xs font-semibold text-white line-clamp-2 group-hover:text-[#FF5FA2] transition-colors">
+                    {item.title}
+                  </h4>
+                  <div className="text-[10px] text-[#8E93A4] mt-0.5 truncate">
+                    {item.uploaderNickname} · {item.viewCount} views
                   </div>
                 </div>
               </div>
             ))}
           </div>
         )}
+      </section>
+    </>
+  );
+
+  return (
+    <VideoDashboardShell activeNavId="home" rightSidebar={rightSidebar}>
+      <div className="space-y-8">
+        {/* Reference Hero Banner */}
+        <section className="relative rounded-2xl overflow-hidden border border-[#1F222C] bg-[#111319] min-h-[240px] sm:min-h-[280px] flex items-center shadow-2xl">
+          <img
+            src={heroBannerImg}
+            alt="ChatLustora Video Showcase"
+            className="absolute inset-0 w-full h-full object-cover opacity-55"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#090A0D] via-[#090A0D]/85 to-transparent" />
+          <div className="relative z-10 p-6 sm:p-10 max-w-xl space-y-4">
+            <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white">
+              Watch <span className="text-[#ED1670]">•</span> Share{' '}
+              <span className="text-[#ED1670]">•</span> Enjoy
+            </h1>
+            <p className="text-sm text-[#C5C9D6] leading-relaxed">
+              Explore curated 18+ community vlogs, Bangla & Desi clips, and verified live stream replays on ChatLustora.
+            </p>
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => feedSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs sm:text-sm font-bold shadow-lg shadow-[#ED1670]/30 transition-colors cursor-pointer"
+              >
+                Explore Videos
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/videos/upload')}
+                className="px-4 py-2.5 rounded-xl bg-[#1A1D27]/90 hover:bg-[#242836] border border-[#2C3140] text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-2"
+              >
+                <Upload className="w-4 h-4 text-[#ED1670]" />
+                <span>Upload Video</span>
+              </button>
+            </div>
+            <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px] text-[#9CA3B5]">
+              <button
+                type="button"
+                onClick={handleAgeAssuranceClick}
+                className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>
+                  {is18Verified
+                    ? '18+ Verified Session Active'
+                    : 'Confirm 18+ Age Verification'}
+                </span>
+              </button>
+              {ageNoticeMessage && <span className="text-slate-300">{ageNoticeMessage}</span>}
+            </div>
+          </div>
+        </section>
+
+        {/* Horizontal VAST Banner Ad (Consent-gated) */}
+        <HorizontalVastVideoAd />
+
+        {/* Error Alert (Honest failure reporting) */}
+        {loadError && (
+          <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-800/60 text-rose-200 text-xs flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+        )}
+
+        {/* Trending Videos Row */}
+        <section ref={feedSectionRef} className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-bold text-white flex items-center gap-2">
+              <Flame className="w-5 h-5 text-[#ED1670]" />
+              <span>{language === 'bn' ? 'ট্রেন্ডিং ভিডিও' : 'Trending Videos'}</span>
+            </h2>
+            <button
+              type="button"
+              onClick={() => navigate('/videos/category/trending')}
+              className="text-xs font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
+            >
+              See all
+            </button>
+          </div>
+
+          {isLoading ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {[1, 2, 3].map((n) => (
+                <div
+                  key={n}
+                  className="aspect-video rounded-2xl bg-[#111319] border border-[#1E222D] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : trendingVideos.length === 0 ? (
+            <div className="p-8 rounded-2xl bg-[#111319] border border-[#1E222D] text-center space-y-2">
+              <p className="text-sm font-semibold text-white">No trending videos published yet</p>
+              <p className="text-xs text-[#8E93A4]">
+                Videos approved by Administrators appear here as community views grow.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {trendingVideos.map((v) => (
+                <VideoCard key={v.id} video={v} />
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Popular Categories Row */}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-bold text-white flex items-center gap-2">
+              <FolderOpen className="w-5 h-5 text-[#ED1670]" />
+              <span>{language === 'bn' ? 'জনপ্রিয় ক্যাটাগরি' : 'Popular Categories'}</span>
+            </h2>
+            <button
+              type="button"
+              onClick={() => navigate('/videos/category/all')}
+              className="text-xs font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
+            >
+              All categories
+            </button>
+          </div>
+
+          {categories.length === 0 && !isLoading ? (
+            <div className="p-6 rounded-2xl bg-[#111319] border border-[#1E222D] text-center text-xs text-[#8E93A4]">
+              Categories will appear once configured in the database.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+              {categories.map((cat) => {
+                const bgImg = CATEGORY_ARTWORK[cat.slug] || catEntertainmentImg;
+                return (
+                  <button
+                    key={cat.slug}
+                    type="button"
+                    onClick={() => navigate(`/videos/category/${encodeURIComponent(cat.slug)}`)}
+                    className="relative aspect-[16/10] rounded-2xl overflow-hidden border border-[#1E222D] hover:border-[#ED1670]/70 group text-left cursor-pointer shadow-md"
+                  >
+                    <img
+                      src={bgImg}
+                      alt={cat.name.en}
+                      className="absolute inset-0 w-full h-full object-cover opacity-70 group-hover:scale-105 transition-transform duration-300"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
+                    <div className="relative z-10 h-full p-3.5 flex flex-col justify-end">
+                      <span className="text-sm font-bold text-white group-hover:text-[#FF5FA2] transition-colors">
+                        {cat.name[language] || cat.name.en}
+                      </span>
+                      <span className="text-[11px] text-[#C5C9D6] line-clamp-1">
+                        {cat.description?.[language] || cat.description?.en || cat.slug}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* All Published Videos Feed */}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-bold text-white flex items-center gap-2">
+              <VideoIcon className="w-5 h-5 text-[#ED1670]" />
+              <span>{language === 'bn' ? 'কমিউনিটি ভিডিও' : 'Community Feed'}</span>
+            </h2>
+            <button
+              type="button"
+              onClick={() => navigate('/videos/upload')}
+              className="text-xs font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
+            >
+              Submit video
+            </button>
+          </div>
+
+          {!isLoading && latestVideos.length === 0 ? (
+            <div className="p-10 rounded-2xl bg-[#111319] border border-[#1E222D] text-center space-y-3">
+              <VideoIcon className="w-10 h-10 text-[#6B7280] mx-auto" />
+              <h3 className="text-base font-bold text-white">No Published Videos Yet</h3>
+              <p className="text-xs text-[#8E93A4] max-w-md mx-auto">
+                Be the first creator to upload a video! All uploads undergo Admin moderation review before publishing.
+              </p>
+              <button
+                type="button"
+                onClick={() => navigate('/videos/upload')}
+                className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold transition-colors cursor-pointer"
+              >
+                Upload First Video
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {latestVideos.map((v) => (
+                <VideoCard key={v.id} video={v} />
+              ))}
+            </div>
+          )}
+        </section>
       </div>
-    </div>
+    </VideoDashboardShell>
   );
 };

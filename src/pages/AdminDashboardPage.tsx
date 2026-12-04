@@ -7,6 +7,7 @@ import { AdminOverviewSection } from '../components/admin/AdminOverviewSection';
 import { AdminMembersSection } from '../components/admin/AdminMembersSection';
 import { AdminModeratorsSection } from '../components/admin/AdminModeratorsSection';
 import { AdminSuperUsersSection } from '../components/admin/AdminSuperUsersSection';
+import { AdminVideosSection } from '../components/admin/AdminVideosSection';
 import {
   AdminAuditLogsSection,
   AdminBansSection,
@@ -28,6 +29,7 @@ const ROUTE_TO_SECTION: Record<string, AdminSectionId> = {
   '/admin/bans': 'bans',
   '/admin/reports': 'reports',
   '/admin/broadcasts': 'broadcasts',
+  '/admin/videos': 'videos',
   '/admin/dating': 'dating',
   '/admin/shop': 'shop',
   '/admin/blog-forum': 'blog-forum',
@@ -164,6 +166,14 @@ export const AdminDashboardPage: React.FC = () => {
         return (
           <AdminBroadcastsSection
             key={`broadcasts-${refreshTick}`}
+            onUnauthorized={handleUnauthorized}
+            onFeedback={showFeedback}
+          />
+        );
+      case 'videos':
+        return (
+          <AdminVideosSection
+            key={`videos-${refreshTick}`}
             onUnauthorized={handleUnauthorized}
             onFeedback={showFeedback}
           />

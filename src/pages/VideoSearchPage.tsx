@@ -1,138 +1,118 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
+import { AlertCircle, ArrowLeft, Search, Video as VideoIcon } from 'lucide-react';
 import { useRouter } from '../context/RouterContext';
-import { VideoItem } from '../types';
-import { Video, Search, ArrowLeft, Play } from 'lucide-react';
+import type { VideoItem } from '../types';
+import { videoPlatformService } from '../services/videoPlatformService';
+import { VideoDashboardShell } from '../components/video/VideoDashboardShell';
+import { VideoCard } from '../components/video/VideoCard';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
-
-const FALLBACK_VIDEOS: VideoItem[] = [
-  {
-    id: 'vid-1',
-    uploaderNickname: 'DhakaNights_99',
-    title: 'Late night rooftop vibe in Dhaka - Exclusive Cam Session Replay',
-    description: 'Enjoying the cool breeze and music with friends from the community!',
-    categorySlug: 'live-streams',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 342,
-    viewCount: 1540,
-    status: 'published',
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'vid-2',
-    uploaderNickname: 'DesiBeauty_X',
-    title: 'Traditional Desi Dance & Sangeet Moments 2026',
-    description: 'Stunning cultural dance highlights from our member showcase.',
-    categorySlug: 'bangla-vlog',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 512,
-    viewCount: 2890,
-    status: 'published',
-    createdAt: new Date().toISOString(),
-  },
-];
 
 export const VideoSearchPage: React.FC = () => {
   const { navigate, params } = useRouter();
-  const initialQuery = params?.q || '';
-  const [query, setQuery] = useState<string>(initialQuery);
-  const [videos, setVideos] = useState<VideoItem[]>(FALLBACK_VIDEOS);
+  const [query, setQuery] = useState<string>(params?.q || '');
+  const [videos, setVideos] = useState<VideoItem[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch(`/api/videos`)
-      .then((res) => res.json())
-      .then((data: any) => {
-        if (data?.success && Array.isArray(data?.videos)) {
-          setVideos(data.videos);
-        }
-      })
-      .catch(() => {});
-  }, []);
+    setQuery(params?.q || '');
+  }, [params?.q]);
 
-  const results = videos.filter(
-    (v) =>
-      !query ||
-      v.title.toLowerCase().includes(query.toLowerCase()) ||
-      v.description.toLowerCase().includes(query.toLowerCase()) ||
-      v.uploaderNickname.toLowerCase().includes(query.toLowerCase())
-  );
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      setErrorMsg(null);
+      const res = await videoPlatformService.listPublishedVideos({
+        q: query.trim() || undefined,
+        limit: 36,
+      });
+      if (!active) return;
+      if (!res.ok) {
+        setErrorMsg(res.error || 'Search failed.');
+        setVideos([]);
+      } else {
+        setVideos(res.data?.videos || []);
+      }
+      setLoading(false);
+    }, 200);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query]);
 
   return (
-    <div className="min-h-screen bg-[#080D18] text-slate-100 pb-16">
-      <div className="bg-[#0b1222] border-b border-slate-800 px-4 sm:px-6 lg:px-8 py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
+    <VideoDashboardShell
+      activeNavId="videos"
+      searchQuery={query}
+      onSearchChange={(val) => setQuery(val)}
+    >
+      <div className="space-y-6">
+        <div className="flex items-center justify-between gap-3">
           <button
+            type="button"
             onClick={() => navigate('/videos')}
-            className="text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer"
+            className="text-xs font-semibold text-[#C5C9D6] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4 text-rose-500" />
-            <span>Back to Video Gallery</span>
+            <ArrowLeft className="w-4 h-4 text-[#ED1670]" />
+            <span>Back to Video Hub</span>
           </button>
         </div>
-      </div>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8">
-        <HorizontalVastVideoAd className="mb-8" />
+        <HorizontalVastVideoAd />
 
-        <div className="mb-8">
-          <div className="relative max-w-xl mx-auto">
-            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search community videos..."
-              className="w-full pl-12 pr-4 py-3 bg-[#101828] border border-slate-800 rounded-2xl text-base text-white placeholder-slate-500 focus:outline-none focus:border-rose-500 transition-colors shadow-lg"
-            />
-          </div>
+        <div className="relative max-w-xl">
+          <Search className="w-4 h-4 text-[#717688] absolute left-4 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search published videos by title, description, or creator..."
+            className="w-full pl-11 pr-4 py-3 bg-[#111319] border border-[#242834] rounded-2xl text-sm text-white placeholder-[#6B7280] focus:outline-none focus:border-[#ED1670]"
+          />
         </div>
 
-        <h3 className="text-lg font-bold text-white mb-6 flex items-center gap-2">
-          <Video className="w-5 h-5 text-rose-500" />
-          <span>Search Results for "{query}"</span>
-          <span className="text-xs font-normal text-slate-400">({results.length})</span>
-        </h3>
+        <h1 className="text-lg font-bold text-white flex items-center gap-2">
+          <VideoIcon className="w-5 h-5 text-[#ED1670]" />
+          <span>{query.trim() ? `Search Results for "${query.trim()}"` : 'Search All Videos'}</span>
+          <span className="text-xs font-normal text-[#8E93A4]">({videos.length})</span>
+        </h1>
 
-        {results.length === 0 ? (
-          <div className="text-center py-20 bg-[#101828] border border-slate-800 rounded-2xl">
-            <p className="text-slate-400 font-medium">No videos found matching "{query}".</p>
+        {errorMsg && (
+          <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-800/60 text-rose-200 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            {[1, 2, 3].map((n) => (
+              <div
+                key={n}
+                className="aspect-video rounded-2xl bg-[#111319] border border-[#1E222D] animate-pulse"
+              />
+            ))}
+          </div>
+        ) : videos.length === 0 ? (
+          <div className="p-12 rounded-2xl bg-[#111319] border border-[#1E222D] text-center space-y-2">
+            <p className="text-sm font-semibold text-white">
+              {query.trim()
+                ? `No published videos found matching "${query.trim()}".`
+                : 'No published videos available yet.'}
+            </p>
+            <p className="text-xs text-[#8E93A4]">Try a different keyword or browse categories.</p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {results.map((video) => (
-              <div
-                key={video.id}
-                onClick={() => navigate(`/videos/watch/${video.id}`)}
-                className="bg-[#101828] border border-slate-800 hover:border-slate-700 rounded-2xl overflow-hidden shadow-lg group cursor-pointer flex flex-col"
-              >
-                <div className="relative aspect-video bg-black overflow-hidden">
-                  <img
-                    src={video.thumbnailUrl}
-                    alt={video.title}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                  />
-                  <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                    <div className="w-12 h-12 rounded-full bg-rose-600 text-white flex items-center justify-center">
-                      <Play className="w-5 h-5 ml-0.5 fill-white" />
-                    </div>
-                  </div>
-                </div>
-                <div className="p-4 flex flex-col flex-1 justify-between">
-                  <div>
-                    <span className="text-xs text-rose-400 font-semibold">{video.viewCount} views</span>
-                    <h4 className="font-bold text-white text-sm line-clamp-2 mt-1">{video.title}</h4>
-                  </div>
-                  <div className="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
-                    <span>{video.uploaderNickname}</span>
-                    <span>18+ Verified</span>
-                  </div>
-                </div>
-              </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            {videos.map((v) => (
+              <VideoCard key={v.id} video={v} />
             ))}
           </div>
         )}
       </div>
-    </div>
+    </VideoDashboardShell>
   );
 };

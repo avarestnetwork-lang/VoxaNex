@@ -550,6 +550,7 @@ export type AdminSectionId =
   | 'bans'
   | 'reports'
   | 'broadcasts'
+  | 'videos'
   | 'dating'
   | 'shop'
   | 'blog-forum'

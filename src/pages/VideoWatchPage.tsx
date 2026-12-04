@@ -1,306 +1,351 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  Eye,
+  Play,
+  Share2,
+  ShieldAlert,
+  ShieldCheck,
+  Video as VideoIcon,
+} from 'lucide-react';
 import { useRouter } from '../context/RouterContext';
 import { useAuth } from '../context/AuthContext';
-import { VideoItem } from '../types';
-import { Video, ThumbsUp, Share2, AlertTriangle, ArrowLeft, Eye, ShieldCheck, Check } from 'lucide-react';
+import type { VideoAdSettings, VideoItem } from '../types';
+import { videoPlatformService } from '../services/videoPlatformService';
+import { VideoDashboardShell } from '../components/video/VideoDashboardShell';
+import { InStreamVastVideoPlayer } from '../components/ads/InStreamVastVideoPlayer';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
-
-const FALLBACK_VIDEOS: VideoItem[] = [
-  {
-    id: 'vid-1',
-    uploaderNickname: 'DhakaNights_99',
-    title: 'Late night rooftop vibe in Dhaka - Exclusive Cam Session Replay',
-    description: 'Enjoying the cool breeze and music with friends from the community! High energy session with live interaction.',
-    categorySlug: 'live-streams',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 342,
-    viewCount: 1540,
-    status: 'published',
-    isFeatured: true,
-    isTrending: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'vid-2',
-    uploaderNickname: 'DesiBeauty_X',
-    title: 'Traditional Desi Dance & Sangeet Moments 2026',
-    description: 'Stunning cultural dance highlights from our member showcase.',
-    categorySlug: 'bangla-vlog',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 512,
-    viewCount: 2890,
-    status: 'published',
-    isFeatured: false,
-    isTrending: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'vid-3',
-    uploaderNickname: 'KolkataVibes',
-    title: 'Street Food & Nightlife Tour in Park Street',
-    description: 'Exploring the vibrant night scene and culinary delights.',
-    categorySlug: 'entertainment',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 420,
-    viewCount: 920,
-    status: 'published',
-    isFeatured: false,
-    isTrending: false,
-    createdAt: new Date().toISOString(),
-  },
-];
 
 export const VideoWatchPage: React.FC = () => {
   const { navigate, params } = useRouter();
-  const { user } = useAuth();
-  const videoId = params?.videoId || 'vid-1';
+  const { hasActiveSession } = useAuth();
+  const videoId = params?.videoId || '';
 
-  const [video, setVideo] = useState<VideoItem>(
-    FALLBACK_VIDEOS.find((v) => v.id === videoId) || FALLBACK_VIDEOS[0]
-  );
-  const [relatedVideos, setRelatedVideos] = useState<VideoItem[]>(
-    FALLBACK_VIDEOS.filter((v) => v.id !== videoId)
-  );
-  const [hasLiked, setHasLiked] = useState<boolean>(false);
-  const [likesCount, setLikesCount] = useState<number>(128);
+  const [video, setVideo] = useState<(VideoItem & { playbackExpiresAt?: string }) | null>(null);
+  const [relatedVideos, setRelatedVideos] = useState<VideoItem[]>([]);
+  const [adSettings, setAdSettings] = useState<VideoAdSettings | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   const [showReportModal, setShowReportModal] = useState<boolean>(false);
   const [reportReason, setReportReason] = useState<string>('inappropriate');
+  const [reportDetails, setReportDetails] = useState<string>('');
+  const [reportSubmitting, setReportSubmitting] = useState<boolean>(false);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [reportSuccess, setReportSuccess] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
 
   useEffect(() => {
-    // Fetch video detail from worker api
-    fetch(`/api/videos/${videoId}`)
-      .then((res) => res.json())
-      .then((data: any) => {
-        if (data?.success && data?.video) {
-          setVideo(data.video);
-        }
-      })
-      .catch(() => {});
-  }, [videoId]);
+    let active = true;
+    const loadWatchData = async () => {
+      if (!videoId) {
+        setErrorMsg('No video identifier specified.');
+        setLoading(false);
+        return;
+      }
 
-  const handleLike = () => {
-    if (!hasLiked) {
-      setHasLiked(true);
-      setLikesCount((c) => c + 1);
-    } else {
-      setHasLiked(false);
-      setLikesCount((c) => Math.max(0, c - 1));
-    }
-  };
+      setLoading(true);
+      setErrorMsg(null);
+      setVideo(null);
+
+      const [detailRes, adRes] = await Promise.all([
+        videoPlatformService.getVideoById(videoId),
+        videoPlatformService.getAdSettings(),
+      ]);
+
+      if (!active) return;
+
+      if (adRes.ok && adRes.data?.settings) {
+        setAdSettings(adRes.data.settings);
+      }
+
+      if (!detailRes.ok || !detailRes.data?.video) {
+        setErrorMsg(
+          detailRes.error ||
+            'This video could not be found, is still pending Admin review, or private video playback is unavailable.'
+        );
+        setLoading(false);
+        return;
+      }
+
+      const loadedVideo = detailRes.data.video;
+      setVideo(loadedVideo);
+      setLoading(false);
+
+      const relRes = await videoPlatformService.listPublishedVideos({
+        category: loadedVideo.categorySlug,
+        limit: 8,
+      });
+      if (active && relRes.ok && relRes.data?.videos) {
+        setRelatedVideos(relRes.data.videos.filter((v) => v.id !== loadedVideo.id));
+      }
+    };
+
+    loadWatchData();
+    return () => {
+      active = false;
+    };
+  }, [videoId]);
 
   const handleShare = () => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(window.location.href);
+      navigator.clipboard.writeText(window.location.href).catch(() => {});
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2500);
     }
   };
 
-  const submitReport = (e: React.FormEvent) => {
+  const submitReport = async (e: React.FormEvent) => {
     e.preventDefault();
-    fetch(`/api/videos/${videoId}/report`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason: reportReason, reporterId: user?.id || 'guest' }),
-    })
-      .then(() => {})
-      .catch(() => {});
+    if (!video) return;
+    setReportSubmitting(true);
+    setReportError(null);
+
+    const res = await videoPlatformService.submitReport({
+      videoId: video.id,
+      reason: reportReason,
+      details: reportDetails,
+    });
+    setReportSubmitting(false);
+
+    if (!res.ok) {
+      setReportError(res.error || 'Unable to submit video report.');
+      return;
+    }
+
     setReportSuccess(true);
+    setReportDetails('');
     setTimeout(() => {
       setReportSuccess(false);
       setShowReportModal(false);
-    }, 2000);
+    }, 1800);
   };
 
   return (
-    <div className="min-h-screen bg-[#080D18] text-slate-100 pb-16">
-      {/* Top Navigation Back */}
-      <div className="bg-[#0b1222] border-b border-slate-800 px-4 sm:px-6 lg:px-8 py-3">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
+    <VideoDashboardShell activeNavId="videos">
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <button
+            type="button"
             onClick={() => navigate('/videos')}
-            className="text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer"
+            className="text-xs font-semibold text-[#C5C9D6] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4 text-rose-500" />
-            <span>Back to Video Gallery</span>
+            <ArrowLeft className="w-4 h-4 text-[#ED1670]" />
+            <span>Back to Video Hub</span>
           </button>
-          <div className="flex items-center gap-2 text-xs text-rose-400 font-semibold bg-rose-950/40 px-3 py-1 rounded-full border border-rose-800/60">
+
+          <div className="inline-flex items-center gap-2 text-xs text-emerald-300 font-semibold bg-emerald-950/50 px-3 py-1 rounded-lg border border-emerald-800/50">
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>18+ Age Verified Secure Player</span>
+            <span>18+ Private R2 Signed Stream</span>
           </div>
         </div>
-      </div>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-          {/* Main Video Section */}
-          <div className="lg:col-span-8">
-            {/* Video Player */}
-            <div className="relative aspect-video w-full bg-black rounded-2xl overflow-hidden shadow-2xl border border-slate-800 mb-4">
-              <video
-                src={video.videoUrl}
-                controls
-                autoPlay
-                playsInline
-                className="w-full h-full object-contain"
-                poster={video.thumbnailUrl}
+        {loading ? (
+          <div className="aspect-video rounded-2xl bg-[#111319] border border-[#1E222D] animate-pulse flex items-center justify-center text-xs text-[#8E93A4]">
+            Loading authorized video stream...
+          </div>
+        ) : errorMsg || !video ? (
+          <div className="p-10 rounded-2xl bg-[#111319] border border-[#1E222D] text-center space-y-4">
+            <ShieldAlert className="w-12 h-12 text-[#ED1670] mx-auto" />
+            <h2 className="text-xl font-bold text-white">Video Unavailable</h2>
+            <p className="text-sm text-[#9CA3B5] max-w-lg mx-auto">{errorMsg}</p>
+            <button
+              type="button"
+              onClick={() => navigate('/videos')}
+              className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer"
+            >
+              Return to Video Hub
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Main Video Player Column */}
+            <div className="lg:col-span-8 space-y-5">
+              <InStreamVastVideoPlayer
+                videoId={video.id}
+                videoUrl={video.videoUrl}
+                posterUrl={video.thumbnailUrl}
+                title={video.title}
+                adSettings={adSettings}
+                onMainVideoPlayStarted={() => videoPlatformService.recordView(video.id)}
               />
-            </div>
 
-            {/* Video Title & Info */}
-            <div className="mb-6">
-              <div className="flex items-center gap-2 text-xs text-rose-400 font-semibold mb-1">
-                <span>{video.categorySlug.toUpperCase()}</span>
-                <span>•</span>
-                <span className="flex items-center gap-1">
-                  <Eye className="w-3.5 h-3.5" />
-                  {video.viewCount} views
-                </span>
-              </div>
-              <h1 className="text-xl sm:text-2xl font-bold text-white mb-3">{video.title}</h1>
+              <div className="bg-[#111319] border border-[#1F222C] rounded-2xl p-5 space-y-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#ED1670] font-semibold mb-1.5">
+                    <span className="uppercase">{video.categorySlug}</span>
+                    <span>•</span>
+                    <span className="inline-flex items-center gap-1 text-[#9CA3B5] tabular-nums">
+                      <Eye className="w-3.5 h-3.5" />
+                      {video.viewCount} views
+                    </span>
+                  </div>
+                  <h1 className="text-xl sm:text-2xl font-bold text-white">{video.title}</h1>
+                </div>
 
-              {/* Action Buttons Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-4 py-3 border-y border-slate-800 mb-4">
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-4 pt-4 border-t border-[#1E222D]">
                   <button
-                    onClick={() => navigate(`/videos/creator/${video.uploaderNickname}`)}
-                    className="flex items-center gap-2.5 text-left group cursor-pointer"
+                    type="button"
+                    onClick={() => navigate(`/videos/creator/${encodeURIComponent(video.uploaderNickname)}`)}
+                    className="flex items-center gap-3 text-left group cursor-pointer"
                   >
-                    <div className="w-10 h-10 rounded-full bg-rose-950 border border-rose-800 flex items-center justify-center text-rose-300 font-bold text-sm">
+                    <div className="w-10 h-10 rounded-full bg-[#241626] border border-[#ED1670]/50 flex items-center justify-center text-[#FF5FA2] font-bold text-sm">
                       {video.uploaderNickname.charAt(0).toUpperCase()}
                     </div>
                     <div>
-                      <span className="font-bold text-sm text-white group-hover:text-rose-400 transition-colors block">
+                      <span className="font-bold text-sm text-white group-hover:text-[#FF5FA2] transition-colors block">
                         {video.uploaderNickname}
                       </span>
-                      <span className="text-[10px] text-slate-400">Verified Creator</span>
+                      <span className="text-[11px] text-[#8E93A4]">Verified Uploader</span>
                     </div>
                   </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleShare}
+                      className="px-4 py-2 rounded-xl bg-[#181B24] hover:bg-[#222634] text-slate-200 border border-[#262A38] text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                    >
+                      {copiedLink ? <Check className="w-4 h-4 text-emerald-400" /> : <Share2 className="w-4 h-4" />}
+                      <span>{copiedLink ? 'Copied' : 'Share'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReportError(null);
+                        setReportSuccess(false);
+                        setShowReportModal(true);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-[#181B24] hover:bg-rose-950/50 text-[#9CA3B5] hover:text-rose-300 border border-[#262A38] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <AlertTriangle className="w-4 h-4" />
+                      <span>Report</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={handleLike}
-                    className={`px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
-                      hasLiked
-                        ? 'bg-rose-600 text-white shadow-md shadow-rose-900/40'
-                        : 'bg-[#121c2e] hover:bg-[#1a2742] text-slate-300 border border-slate-800'
-                    }`}
-                  >
-                    <ThumbsUp className="w-4 h-4" />
-                    <span>{likesCount}</span>
-                  </button>
-                  <button
-                    onClick={handleShare}
-                    className="px-4 py-2 rounded-xl bg-[#121c2e] hover:bg-[#1a2742] text-slate-300 border border-slate-800 text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer"
-                  >
-                    {copiedLink ? <Check className="w-4 h-4 text-emerald-400" /> : <Share2 className="w-4 h-4" />}
-                    <span>{copiedLink ? 'Copied Link!' : 'Share'}</span>
-                  </button>
-                  <button
-                    onClick={() => setShowReportModal(true)}
-                    className="p-2 rounded-xl bg-[#121c2e] hover:bg-rose-950/40 text-slate-400 hover:text-rose-400 border border-slate-800 transition-colors cursor-pointer"
-                    title="Report Video"
-                  >
-                    <AlertTriangle className="w-4 h-4" />
-                  </button>
-                </div>
+                {video.description && (
+                  <p className="text-sm text-[#C5C9D6] leading-relaxed pt-2">
+                    {video.description}
+                  </p>
+                )}
               </div>
 
-              {/* Description Box */}
-              <div className="p-4 bg-[#101828] border border-slate-800 rounded-xl text-sm text-slate-300 leading-relaxed">
-                <p>{video.description}</p>
-                <div className="mt-3 pt-3 border-t border-slate-800 text-xs text-slate-500 flex items-center justify-between">
-                  <span>Published on ChatLustora Secure CDN</span>
-                  <span>Category: {video.categorySlug}</span>
-                </div>
-              </div>
+              <HorizontalVastVideoAd />
             </div>
 
-            {/* VAST Video Ad Placement below description */}
-            <HorizontalVastVideoAd />
-          </div>
+            {/* Related Videos Sidebar */}
+            <div className="lg:col-span-4 space-y-4">
+              <h3 className="text-base font-bold text-white flex items-center gap-2">
+                <VideoIcon className="w-4 h-4 text-[#ED1670]" />
+                <span>Related Videos</span>
+              </h3>
 
-          {/* Sidebar / Related Videos */}
-          <div className="lg:col-span-4">
-            <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
-              <Video className="w-5 h-5 text-rose-500" />
-              <span>Related Videos</span>
-            </h3>
-
-            <div className="space-y-4">
-              {relatedVideos.map((rel) => (
-                <div
-                  key={rel.id}
-                  onClick={() => navigate(`/videos/watch/${rel.id}`)}
-                  className="bg-[#101828] border border-slate-800 hover:border-slate-700 rounded-xl p-3 flex gap-3 cursor-pointer group transition-all"
-                >
-                  <div className="relative w-32 aspect-video bg-black rounded-lg overflow-hidden shrink-0">
-                    <img
-                      src={rel.thumbnailUrl}
-                      alt={rel.title}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                    {rel.durationSeconds && (
-                      <div className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-mono text-white">
-                        {Math.floor(rel.durationSeconds / 60)}:
-                        {String(rel.durationSeconds % 60).padStart(2, '0')}
+              {relatedVideos.length === 0 ? (
+                <div className="p-6 rounded-2xl bg-[#111319] border border-[#1E222D] text-center text-xs text-[#8E93A4]">
+                  No additional videos in this category yet.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {relatedVideos.map((rel) => (
+                    <div
+                      key={rel.id}
+                      onClick={() => navigate(`/videos/watch/${rel.id}`)}
+                      className="bg-[#111319] border border-[#1E222D] hover:border-[#ED1670]/60 rounded-xl p-2.5 flex gap-3 cursor-pointer group transition-all"
+                    >
+                      <div className="w-28 aspect-video bg-[#08090C] rounded-lg overflow-hidden shrink-0 flex items-center justify-center">
+                        {rel.thumbnailUrl ? (
+                          <img
+                            src={rel.thumbnailUrl}
+                            alt={rel.title}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                        ) : (
+                          <Play className="w-4 h-4 text-[#6B7280]" />
+                        )}
                       </div>
-                    )}
-                  </div>
-                  <div className="flex flex-col justify-between min-w-0 flex-1">
-                    <h4 className="font-bold text-xs text-white line-clamp-2 group-hover:text-rose-400 transition-colors">
-                      {rel.title}
-                    </h4>
-                    <div>
-                      <span className="text-[11px] text-slate-400 block truncate">{rel.uploaderNickname}</span>
-                      <span className="text-[10px] text-rose-500 font-semibold">{rel.viewCount} views</span>
+                      <div className="min-w-0 flex-1 flex flex-col justify-between">
+                        <h4 className="font-bold text-xs text-white line-clamp-2 group-hover:text-[#FF5FA2]">
+                          {rel.title}
+                        </h4>
+                        <div className="text-[11px] text-[#8E93A4]">
+                          <span className="block truncate">{rel.uploaderNickname}</span>
+                          <span className="text-[#ED1670] font-semibold">{rel.viewCount} views</span>
+                        </div>
+                      </div>
                     </div>
-                  </div>
+                  ))}
                 </div>
-              ))}
+              )}
             </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Report Modal */}
-      {showReportModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-[#101828] border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl">
-            <h3 className="text-lg font-bold text-white mb-2">Report Video Content</h3>
-            <p className="text-xs text-slate-400 mb-4">
-              Please select a reason for reporting this video. Our moderation team reviews reports 24/7.
+      {showReportModal && video && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-[#111319] border border-[#242836] rounded-2xl max-w-md w-full p-6 shadow-2xl">
+            <h3 className="text-lg font-bold text-white mb-1.5">Report Video Content</h3>
+            <p className="text-xs text-[#8E93A4] mb-4">
+              Reports are stored directly for Administrator safety review.
             </p>
+
+            {!hasActiveSession && (
+              <div className="mb-4 p-3 rounded-xl bg-amber-950/40 border border-amber-800/60 text-amber-200 text-xs">
+                Please{' '}
+                <button
+                  type="button"
+                  onClick={() => navigate('/user/login')}
+                  className="underline font-bold cursor-pointer"
+                >
+                  sign in
+                </button>{' '}
+                or{' '}
+                <button
+                  type="button"
+                  onClick={() => navigate('/user/guest-entry')}
+                  className="underline font-bold cursor-pointer"
+                >
+                  confirm 18+ guest access
+                </button>{' '}
+                to submit verified safety reports.
+              </div>
+            )}
 
             {reportSuccess ? (
               <div className="py-8 text-center">
                 <div className="w-12 h-12 rounded-full bg-emerald-950 border border-emerald-800 text-emerald-400 flex items-center justify-center mx-auto mb-3">
                   <Check className="w-6 h-6" />
                 </div>
-                <h4 className="font-bold text-white text-base">Report Submitted Successfully</h4>
-                <p className="text-xs text-slate-400 mt-1">Thank you for helping keep ChatLustora safe.</p>
+                <h4 className="font-bold text-white text-base">Report Submitted</h4>
+                <p className="text-xs text-[#8E93A4] mt-1">Thank you for helping protect ChatLustora.</p>
               </div>
             ) : (
-              <form onSubmit={submitReport}>
-                <div className="space-y-3 mb-6">
+              <form onSubmit={submitReport} className="space-y-4">
+                {reportError && (
+                  <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs">
+                    {reportError}
+                  </div>
+                )}
+
+                <div className="space-y-2">
                   {[
-                    { id: 'inappropriate', label: 'Inappropriate or adult content violation' },
+                    { id: 'inappropriate', label: 'Inappropriate or policy-violating content' },
+                    { id: 'non_consensual', label: 'Non-consensual imagery or privacy violation' },
+                    { id: 'underage_concern', label: 'Suspected underage content (urgent)' },
                     { id: 'harassment', label: 'Harassment or hate speech' },
                     { id: 'copyright', label: 'Copyright infringement' },
-                    { id: 'spam', label: 'Spam or misleading information' },
+                    { id: 'spam', label: 'Spam or misleading content' },
                   ].map((opt) => (
                     <label
                       key={opt.id}
                       className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
                         reportReason === opt.id
-                          ? 'bg-rose-950/40 border-rose-800 text-white'
-                          : 'bg-[#0b1222] border-slate-800 text-slate-300 hover:border-slate-700'
+                          ? 'bg-[#24121E] border-[#ED1670] text-white'
+                          : 'bg-[#0C0E13] border-[#222634] text-[#C5C9D6]'
                       }`}
                     >
                       <input
@@ -309,26 +354,41 @@ export const VideoWatchPage: React.FC = () => {
                         value={opt.id}
                         checked={reportReason === opt.id}
                         onChange={() => setReportReason(opt.id)}
-                        className="text-rose-600 focus:ring-rose-500"
+                        className="accent-[#ED1670]"
                       />
                       <span className="text-xs font-medium">{opt.label}</span>
                     </label>
                   ))}
                 </div>
 
-                <div className="flex items-center justify-end gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#C5C9D6] mb-1">
+                    Additional context (optional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={500}
+                    value={reportDetails}
+                    onChange={(e) => setReportDetails(e.target.value)}
+                    placeholder="Optional details for Admin review..."
+                    className="w-full px-3 py-2 rounded-xl bg-[#0C0E13] border border-[#222634] text-xs text-white"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2.5 pt-2">
                   <button
                     type="button"
                     onClick={() => setShowReportModal(false)}
-                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-colors cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-[#1A1D27] text-[#C5C9D6] text-xs font-bold cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-colors cursor-pointer shadow-lg shadow-rose-900/40"
+                    disabled={reportSubmitting || !hasActiveSession}
+                    className="px-5 py-2 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
-                    Submit Report
+                    {reportSubmitting ? 'Submitting...' : 'Submit Report'}
                   </button>
                 </div>
               </form>
@@ -336,6 +396,6 @@ export const VideoWatchPage: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+    </VideoDashboardShell>
   );
 };

@@ -1,131 +1,199 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
+import { AlertCircle, ArrowLeft, ShieldCheck, Users, Video as VideoIcon } from 'lucide-react';
 import { useRouter } from '../context/RouterContext';
-import { VideoItem } from '../types';
-import { Video, ArrowLeft, ShieldCheck, Play, Sparkles } from 'lucide-react';
+import type { VideoItem } from '../types';
+import {
+  videoPlatformService,
+  type VideoCreatorSummary,
+} from '../services/videoPlatformService';
+import { VideoDashboardShell } from '../components/video/VideoDashboardShell';
+import { VideoCard } from '../components/video/VideoCard';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
-
-const FALLBACK_VIDEOS: VideoItem[] = [
-  {
-    id: 'vid-1',
-    uploaderNickname: 'DhakaNights_99',
-    title: 'Late night rooftop vibe in Dhaka - Exclusive Cam Session Replay',
-    description: 'Enjoying the cool breeze and music with friends from the community!',
-    categorySlug: 'live-streams',
-    videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-    durationSeconds: 342,
-    viewCount: 1540,
-    status: 'published',
-    createdAt: new Date().toISOString(),
-  },
-];
 
 export const CreatorProfilePage: React.FC = () => {
   const { navigate, params } = useRouter();
-  const creatorSlug = params?.creatorSlug || 'DhakaNights_99';
-  const [videos, setVideos] = useState<VideoItem[]>(FALLBACK_VIDEOS);
+  const creatorSlug = params?.creatorSlug ? decodeURIComponent(params.creatorSlug) : '';
+
+  const [creators, setCreators] = useState<VideoCreatorSummary[]>([]);
+  const [videos, setVideos] = useState<VideoItem[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/videos')
-      .then((res) => res.json())
-      .then((data: any) => {
-        if (data?.success && Array.isArray(data?.videos)) {
-          setVideos(data.videos);
+    let active = true;
+    const loadCreatorData = async () => {
+      setLoading(true);
+      setErrorMsg(null);
+      if (creatorSlug) {
+        const vidRes = await videoPlatformService.listPublishedVideos({
+          creator: creatorSlug,
+          limit: 36,
+        });
+        if (!active) return;
+        if (!vidRes.ok) {
+          setErrorMsg(vidRes.error || 'Failed to load creator channel.');
+          setVideos([]);
+        } else {
+          setVideos(vidRes.data?.videos || []);
         }
-      })
-      .catch(() => {});
-  }, []);
+      } else {
+        const crRes = await videoPlatformService.listCreators();
+        if (!active) return;
+        if (!crRes.ok) {
+          setErrorMsg(crRes.error || 'Failed to load creators directory.');
+          setCreators([]);
+        } else {
+          setCreators(crRes.data?.creators || []);
+        }
+      }
+      setLoading(false);
+    };
 
-  const creatorVideos = videos.filter(
-    (v) => v.uploaderNickname.toLowerCase() === creatorSlug.toLowerCase()
-  );
+    loadCreatorData();
+    return () => {
+      active = false;
+    };
+  }, [creatorSlug]);
+
+  const totalViews = videos.reduce((acc, v) => acc + (v.viewCount || 0), 0);
 
   return (
-    <div className="min-h-screen bg-[#080D18] text-slate-100 pb-16">
-      <div className="bg-[#0b1222] border-b border-slate-800 px-4 sm:px-6 lg:px-8 py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
+    <VideoDashboardShell activeNavId="creators">
+      <div className="space-y-6">
+        <div className="flex items-center justify-between gap-3">
           <button
-            onClick={() => navigate('/videos')}
-            className="text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer"
+            type="button"
+            onClick={() => navigate(creatorSlug ? '/videos/creator' : '/videos')}
+            className="text-xs font-semibold text-[#C5C9D6] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4 text-rose-500" />
-            <span>Back to Video Gallery</span>
+            <ArrowLeft className="w-4 h-4 text-[#ED1670]" />
+            <span>{creatorSlug ? 'All Creators' : 'Back to Video Hub'}</span>
           </button>
         </div>
-      </div>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8">
-        {/* Creator Header Card */}
-        <div className="bg-[#101828] border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl mb-8 flex flex-col sm:flex-row items-center gap-6">
-          <div className="w-24 h-24 rounded-full bg-rose-950 border-2 border-rose-800 flex items-center justify-center text-rose-300 font-bold text-3xl shrink-0 shadow-lg shadow-rose-950/50">
-            {creatorSlug.charAt(0).toUpperCase()}
+        {errorMsg && (
+          <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-800/60 text-rose-200 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{errorMsg}</span>
           </div>
-          <div className="text-center sm:text-left flex-1">
-            <div className="flex items-center justify-center sm:justify-start gap-2 mb-1">
-              <h1 className="text-2xl font-bold text-white">{creatorSlug}</h1>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-950/80 border border-rose-800 text-rose-400 text-[10px] font-semibold">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Verified Creator</span>
-              </span>
+        )}
+
+        {!creatorSlug ? (
+          <>
+            <HorizontalVastVideoAd />
+            <div className="flex items-center justify-between">
+              <h1 className="text-2xl font-bold text-white flex items-center gap-2">
+                <Users className="w-6 h-6 text-[#ED1670]" />
+                <span>Community Creators</span>
+              </h1>
+              <span className="text-xs text-[#8E93A4]">{creators.length} active</span>
             </div>
-            <p className="text-xs text-slate-400 max-w-xl">
-              Official ChatLustora community creator sharing live cam highlights, vlogs, and entertainment clips.
-            </p>
-            <div className="mt-4 flex items-center justify-center sm:justify-start gap-6 text-xs text-slate-300">
-              <div>
-                <span className="font-bold text-white">{creatorVideos.length || 1}</span> Videos Published
-              </div>
-              <div>
-                <span className="font-bold text-white">4.8k</span> Total Views
-              </div>
-              <div className="flex items-center gap-1 text-rose-400">
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Active Member</span>
-              </div>
-            </div>
-          </div>
-        </div>
 
-        <HorizontalVastVideoAd className="mb-8" />
-
-        <h3 className="text-lg font-bold text-white mb-6 flex items-center gap-2">
-          <Video className="w-5 h-5 text-rose-500" />
-          <span>Videos by {creatorSlug}</span>
-        </h3>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-          {(creatorVideos.length > 0 ? creatorVideos : FALLBACK_VIDEOS).map((video) => (
-            <div
-              key={video.id}
-              onClick={() => navigate(`/videos/watch/${video.id}`)}
-              className="bg-[#101828] border border-slate-800 hover:border-slate-700 rounded-2xl overflow-hidden shadow-lg group cursor-pointer flex flex-col"
-            >
-              <div className="relative aspect-video bg-black overflow-hidden">
-                <img
-                  src={video.thumbnailUrl}
-                  alt={video.title}
-                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                />
-                <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                  <div className="w-12 h-12 rounded-full bg-rose-600 text-white flex items-center justify-center">
-                    <Play className="w-5 h-5 ml-0.5 fill-white" />
+            {loading ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                {[1, 2, 3].map((n) => (
+                  <div
+                    key={n}
+                    className="h-32 rounded-2xl bg-[#111319] border border-[#1E222D] animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : creators.length === 0 ? (
+              <div className="p-12 rounded-2xl bg-[#111319] border border-[#1E222D] text-center space-y-3">
+                <Users className="w-10 h-10 text-[#6B7280] mx-auto" />
+                <h3 className="text-base font-bold text-white">No Creators Published Yet</h3>
+                <p className="text-xs text-[#8E93A4]">
+                  Creators appear automatically once their uploaded videos are approved by Admin.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => navigate('/videos/upload')}
+                  className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer"
+                >
+                  Become the First Creator
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                {creators.map((c) => (
+                  <button
+                    key={c.nickname}
+                    type="button"
+                    onClick={() => navigate(`/videos/creator/${encodeURIComponent(c.nickname)}`)}
+                    className="p-5 rounded-2xl bg-[#111319] border border-[#1E222D] hover:border-[#ED1670]/70 text-left flex items-center gap-4 transition-all cursor-pointer"
+                  >
+                    <div className="w-12 h-12 rounded-full bg-[#241626] border border-[#ED1670]/50 text-[#FF5FA2] font-bold text-lg flex items-center justify-center shrink-0">
+                      {c.nickname.charAt(0).toUpperCase()}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-bold text-white text-sm truncate">{c.nickname}</div>
+                      <div className="text-xs text-[#8E93A4] mt-0.5 tabular-nums">
+                        {c.videoCount} video{c.videoCount === 1 ? '' : 's'} · {c.totalViews} total views
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="bg-[#111319] border border-[#1F222C] rounded-2xl p-6 sm:p-8 flex flex-col sm:flex-row items-center gap-6">
+              <div className="w-20 h-20 rounded-full bg-[#241626] border-2 border-[#ED1670] flex items-center justify-center text-[#FF5FA2] font-bold text-2xl shrink-0">
+                {creatorSlug.charAt(0).toUpperCase()}
+              </div>
+              <div className="text-center sm:text-left flex-1">
+                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5 mb-1">
+                  <h1 className="text-2xl font-bold text-white">{creatorSlug}</h1>
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-950/60 border border-emerald-800/50 text-emerald-300 text-[11px] font-semibold">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Verified Uploader</span>
+                  </span>
+                </div>
+                <p className="text-xs text-[#8E93A4]">
+                  ChatLustora community creator channel
+                </p>
+                <div className="mt-4 flex items-center justify-center sm:justify-start gap-6 text-xs text-[#C5C9D6] tabular-nums">
+                  <div>
+                    <span className="font-bold text-white">{videos.length}</span> Published Videos
+                  </div>
+                  <div>
+                    <span className="font-bold text-white">{totalViews}</span> Total Views
                   </div>
                 </div>
               </div>
-              <div className="p-4 flex flex-col flex-1 justify-between">
-                <div>
-                  <span className="text-xs text-rose-400 font-semibold">{video.viewCount} views</span>
-                  <h4 className="font-bold text-white text-sm line-clamp-2 mt-1">{video.title}</h4>
-                </div>
-                <div className="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
-                  <span>{video.categorySlug}</span>
-                  <span>18+ Verified</span>
-                </div>
-              </div>
             </div>
-          ))}
-        </div>
+
+            <HorizontalVastVideoAd />
+
+            <h2 className="text-lg font-bold text-white flex items-center gap-2">
+              <VideoIcon className="w-5 h-5 text-[#ED1670]" />
+              <span>Published Videos by {creatorSlug}</span>
+            </h2>
+
+            {loading ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                {[1, 2, 3].map((n) => (
+                  <div
+                    key={n}
+                    className="aspect-video rounded-2xl bg-[#111319] border border-[#1E222D] animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : videos.length === 0 ? (
+              <div className="p-10 rounded-2xl bg-[#111319] border border-[#1E222D] text-center text-xs text-[#8E93A4]">
+                No published videos found for creator {creatorSlug}.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                {videos.map((v) => (
+                  <VideoCard key={v.id} video={v} />
+                ))}
+              </div>
+            )}
+          </>
+        )}
       </div>
-    </div>
+    </VideoDashboardShell>
   );
 };

@@ -27,9 +27,12 @@ export const EXOCLICK_CONFIG = {
   // ExoClick Video Slider zone (eas6a97888e31)
   videoSliderZoneId: '6102494',
   videoSliderElementClass: 'eas6a97888e31',
-  // User-supplied ExoClick VAST Video zone
+  // User-supplied ExoClick Horizontal VAST zone (non-video platform placements)
   horizontalVastZoneId: '6109970',
   horizontalVastUrl: 'https://s.magsrv.com/v1/vast.php?idz=6109970',
+  // User-supplied ExoClick in-stream VAST Video zone (Zone ID: 6119832) for Video Platform
+  inStreamVastZoneId: '6119832',
+  inStreamVastUrl: 'https://s.magsrv.com/v1/vast.php?idz=6119832',
   scriptUrl: 'https://a.magsrv.com/ad-provider.js',
   verificationFile: '28befc4532cb8837aa59edffca607a5a.html',
   integrationType: 'async' as const,

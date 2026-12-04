@@ -58,6 +58,7 @@ const AppRoutes: React.FC = () => {
   const { isLoading, hasActiveSession } = useAuth();
 
   const isAdminRoute = currentRoute === '/admin' || currentRoute.startsWith('/admin/');
+  const isVideoPlatformRoute = currentRoute === '/videos' || currentRoute.startsWith('/videos/');
 
   if (isLoading && !isAdminRoute) {
     return (
@@ -121,6 +122,7 @@ const AppRoutes: React.FC = () => {
       case '/admin/bans':
       case '/admin/reports':
       case '/admin/broadcasts':
+      case '/admin/videos':
       case '/admin/dating':
       case '/admin/shop':
       case '/admin/blog-forum':
@@ -183,6 +185,17 @@ const AppRoutes: React.FC = () => {
     return (
       <div className="min-h-screen bg-[#080D18] text-slate-100 antialiased overflow-x-clip max-w-full">
         {renderCurrentPage()}
+      </div>
+    );
+  }
+
+  if (isVideoPlatformRoute) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#090A0D] text-[#F3F4F6] antialiased overflow-x-clip max-w-full">
+        <main className="flex-1 w-full">{renderCurrentPage()}</main>
+        <Footer />
+        <BackToTop />
+        <CookieConsent />
       </div>
     );
   }

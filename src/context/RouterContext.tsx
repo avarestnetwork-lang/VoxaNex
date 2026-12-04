@@ -31,6 +31,7 @@ export type AppRoute =
   | '/admin/bans'
   | '/admin/reports'
   | '/admin/broadcasts'
+  | '/admin/videos'
   | '/admin/dating'
   | '/admin/shop'
   | '/admin/blog-forum'
@@ -183,6 +184,7 @@ function parsePath(pathname: string, searchStr?: string): { route: AppRoute; par
     '/admin/bans',
     '/admin/reports',
     '/admin/broadcasts',
+    '/admin/videos',
     '/admin/dating',
     '/admin/shop',
     '/admin/blog-forum',

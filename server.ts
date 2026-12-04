@@ -15,6 +15,7 @@ import {
 } from './src/server/guestSessionManager';
 import { adminAuthMiddleware, parseCookies } from './src/server/adminAuthMiddleware';
 import { handleWorkerAdminGovernanceRoute, recordAdminAuditLog } from './src/lib/adminGovernance';
+import { handleAdminVideoPlatformRoute } from './src/lib/videoPlatformApi';
 import {
   registerRoomStream,
   registerConversationStream,
@@ -1916,13 +1917,23 @@ export function createExpressApp(dbEnvOverride?: {
           updatePlatformSettings(nextSettings, String(adminUser?.username || 'Admin'));
         },
       });
-      if (!webRes) return next();
+      const resolvedRes =
+        webRes ||
+        (await handleAdminVideoPlatformRoute(webReq, targetUrl, normalizedPath, {
+          baseSupabaseUrl,
+          supabaseServiceKey,
+          verifiedAdminUsername: String(adminUser?.username || 'Admin'),
+          isDevMode: process.env.NODE_ENV !== 'production',
+          env: process.env as Record<string, any>,
+          noStoreHeaders: { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' },
+        }));
+      if (!resolvedRes) return next();
       res.setHeader('Cache-Control', 'private, no-store');
-      webRes.headers.forEach((value, key) => {
+      resolvedRes.headers.forEach((value, key) => {
         res.setHeader(key, value);
       });
-      const text = await webRes.text();
-      res.status(webRes.status).send(text);
+      const text = await resolvedRes.text();
+      res.status(resolvedRes.status).send(text);
     } catch {
       res.setHeader('Cache-Control', 'private, no-store');
       res.status(500).json({ success: false, error: 'Admin governance route failed.' });
@@ -1939,6 +1950,8 @@ export function createExpressApp(dbEnvOverride?: {
   app.all('/api/admin/super-users/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/broadcasts', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/broadcasts/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/videos', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/videos/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/audit-logs*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
 
   // ---------------------------------------------------------------------------

@@ -1,215 +1,569 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Check,
+  Clock,
+  FileVideo,
+  Image as ImageIcon,
+  ShieldCheck,
+  Upload,
+} from 'lucide-react';
 import { useRouter } from '../context/RouterContext';
 import { useAuth } from '../context/AuthContext';
-import { Upload, ArrowLeft, ShieldCheck, Check, AlertCircle } from 'lucide-react';
+import type { VideoCategory, VideoItem } from '../types';
+import { videoPlatformService } from '../services/videoPlatformService';
+import { validateMediaFileMetadata } from '../lib/mediaValidation';
+import { VideoDashboardShell } from '../components/video/VideoDashboardShell';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
+
+async function captureVideoThumbnailFrame(file: File): Promise<Blob | null> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return null;
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+
+    const cleanup = () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+
+    const failTimer = setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, 3500);
+
+    video.onloadeddata = () => {
+      video.currentTime = Math.min(0.8, (video.duration || 1) / 2);
+    };
+
+    video.onseeked = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 640;
+        canvas.height = 360;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          clearTimeout(failTimer);
+          cleanup();
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          (blob) => {
+            clearTimeout(failTimer);
+            cleanup();
+            resolve(blob || null);
+          },
+          'image/jpeg',
+          0.82
+        );
+      } catch {
+        clearTimeout(failTimer);
+        cleanup();
+        resolve(null);
+      }
+    };
+
+    video.onerror = () => {
+      clearTimeout(failTimer);
+      cleanup();
+      resolve(null);
+    };
+
+    video.src = objectUrl;
+  });
+}
+
+async function readVideoDurationSeconds(file: File): Promise<number> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return 0;
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    const timer = setTimeout(() => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(0);
+    }, 2500);
+    video.onloadedmetadata = () => {
+      clearTimeout(timer);
+      const sec = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
+      URL.revokeObjectURL(objectUrl);
+      resolve(sec);
+    };
+    video.onerror = () => {
+      clearTimeout(timer);
+      URL.revokeObjectURL(objectUrl);
+      resolve(0);
+    };
+    video.src = objectUrl;
+  });
+}
 
 export const VideoUploadPage: React.FC = () => {
   const { navigate } = useRouter();
-  const { user } = useAuth();
+  const { hasActiveSession, is18Verified, confirmAgeDeclaration } = useAuth();
+
+  const [categories, setCategories] = useState<VideoCategory[]>([]);
+  const [maxUploadMb, setMaxUploadMb] = useState<number>(100);
+  const [myUploads, setMyUploads] = useState<Array<VideoItem & { moderationReason?: string }>>([]);
 
   const [title, setTitle] = useState<string>('');
   const [description, setDescription] = useState<string>('');
-  const [categorySlug, setCategorySlug] = useState<string>('live-streams');
-  const [videoUrl, setVideoUrl] = useState<string>('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyrides.mp4');
-  const [thumbnailUrl, setThumbnailUrl] = useState<string>('https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80');
+  const [categorySlug, setCategorySlug] = useState<string>('entertainment');
+  const [visibility, setVisibility] = useState<'public' | 'unlisted'>('public');
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [thumbnailFile, setThumbnailFile] = useState<File | null>(null);
+  const [detectedDurationSec, setDetectedDurationSec] = useState<number>(0);
   const [attestationAccepted, setAttestationAccepted] = useState<boolean>(false);
+
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [successMessage, setSuccessMessage] = useState<boolean>(false);
+  const [submittedVideo, setSubmittedVideo] = useState<VideoItem | null>(null);
   const [errorMessage, setErrorMessage] = useState<string>('');
+
+  const loadContextData = async () => {
+    const [catRes, adRes] = await Promise.all([
+      videoPlatformService.listCategories(),
+      videoPlatformService.getAdSettings(),
+    ]);
+    if (catRes.ok && catRes.data?.categories && catRes.data.categories.length > 0) {
+      const selectable = catRes.data.categories.filter((c) => c.slug !== 'trending');
+      setCategories(selectable);
+      if (selectable.length > 0 && !selectable.some((c) => c.slug === categorySlug)) {
+        setCategorySlug(selectable[0].slug);
+      }
+    }
+    if (adRes.ok && adRes.data?.settings?.maxUploadSizeMb) {
+      setMaxUploadMb(adRes.data.settings.maxUploadSizeMb);
+    }
+    if (hasActiveSession) {
+      const myRes = await videoPlatformService.listMyUploads();
+      if (myRes.ok && myRes.data?.videos) {
+        setMyUploads(myRes.data.videos);
+      }
+    }
+  };
+
+  useEffect(() => {
+    loadContextData();
+  }, [hasActiveSession]);
+
+  const handleVideoFileChange = async (file: File | null) => {
+    setErrorMessage('');
+    if (!file) {
+      setVideoFile(null);
+      setDetectedDurationSec(0);
+      return;
+    }
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (ext !== 'mp4' && ext !== 'webm') {
+      setErrorMessage('Only MP4 (.mp4) and WebM (.webm) video files are supported.');
+      setVideoFile(null);
+      return;
+    }
+    if (file.size <= 0 || file.size > maxUploadMb * 1024 * 1024) {
+      setErrorMessage(`Video size must be greater than 0 bytes and under ${maxUploadMb} MB.`);
+      setVideoFile(null);
+      return;
+    }
+    setVideoFile(file);
+    const dur = await readVideoDurationSeconds(file);
+    setDetectedDurationSec(dur);
+  };
+
+  const handleThumbChange = (file: File | null) => {
+    setErrorMessage('');
+    if (!file) {
+      setThumbnailFile(null);
+      return;
+    }
+    const check = validateMediaFileMetadata({
+      fileName: file.name,
+      fileSize: file.size,
+      mimeType: file.type,
+      imageOnly: true,
+    });
+    if (!check.valid || check.canonicalMime === 'image/gif') {
+      setErrorMessage('Thumbnail must be a valid JPEG, PNG, or WebP image (max 5 MB).');
+      setThumbnailFile(null);
+      return;
+    }
+    setThumbnailFile(file);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !videoUrl.trim()) {
-      setErrorMessage('Please provide a title and video URL.');
+    setErrorMessage('');
+
+    if (!videoFile) {
+      setErrorMessage('Please select an MP4 or WebM video file to upload.');
+      return;
+    }
+    if (title.trim().length < 3) {
+      setErrorMessage('Video title must be at least 3 characters.');
       return;
     }
     if (!attestationAccepted) {
-      setErrorMessage('You must attest that you are 18+ and own or have rights to upload this content.');
+      setErrorMessage('You must confirm you are 18+ and hold rights to upload this content.');
       return;
     }
 
     setIsSubmitting(true);
-    setErrorMessage('');
+    setUploadProgress(5);
 
-    try {
-      const res = await fetch('/api/videos/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          description,
-          categorySlug,
-          videoUrl,
-          thumbnailUrl,
-          uploaderId: user?.id || 'guest_user',
-          uploaderNickname: user?.nickname || 'CommunityMember',
-          uploaderAttestationAccepted: true,
-        }),
-      });
-      const data = await res.json();
-      if (data?.success) {
-        setSuccessMessage(true);
-        setTimeout(() => {
-          navigate('/videos');
-        }, 2000);
-      } else {
-        setErrorMessage(data?.error || 'Failed to publish video.');
-      }
-    } catch {
-      // Fallback simulated success
-      setSuccessMessage(true);
-      setTimeout(() => {
-        navigate('/videos');
-      }, 2000);
-    } finally {
-      setIsSubmitting(false);
+    let effectiveThumb: File | Blob | null = thumbnailFile;
+    if (!effectiveThumb) {
+      effectiveThumb = await captureVideoThumbnailFrame(videoFile);
     }
+
+    const res = await videoPlatformService.uploadVideo({
+      file: videoFile,
+      thumbnailFile: effectiveThumb,
+      title,
+      description,
+      categorySlug,
+      visibility,
+      durationSeconds: detectedDurationSec,
+      uploaderAttestationAccepted: attestationAccepted,
+      onProgress: (pct) => setUploadProgress(pct),
+    });
+
+    setIsSubmitting(false);
+
+    if (!res.ok || !res.data?.video) {
+      setUploadProgress(0);
+      setErrorMessage(res.error || 'Video upload failed.');
+      return;
+    }
+
+    setSubmittedVideo(res.data.video);
+    setTitle('');
+    setDescription('');
+    setVideoFile(null);
+    setThumbnailFile(null);
+    setAttestationAccepted(false);
+    setUploadProgress(100);
+    loadContextData();
   };
 
   return (
-    <div className="min-h-screen bg-[#080D18] text-slate-100 pb-16">
-      <div className="bg-[#0b1222] border-b border-slate-800 px-4 sm:px-6 lg:px-8 py-4">
-        <div className="max-w-4xl mx-auto flex items-center justify-between">
+    <VideoDashboardShell activeNavId="upload">
+      <div className="max-w-3xl mx-auto space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <button
+            type="button"
             onClick={() => navigate('/videos')}
-            className="text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer"
+            className="text-xs font-semibold text-[#C5C9D6] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4 text-rose-500" />
-            <span>Back to Video Gallery</span>
+            <ArrowLeft className="w-4 h-4 text-[#ED1670]" />
+            <span>Back to Video Hub</span>
           </button>
-          <div className="flex items-center gap-2 text-xs text-rose-400 font-semibold bg-rose-950/40 px-3 py-1 rounded-full border border-rose-800/60">
+
+          <div className="inline-flex items-center gap-2 text-xs text-emerald-300 font-semibold bg-emerald-950/50 px-3 py-1 rounded-lg border border-emerald-800/50">
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Secure Creator Upload</span>
+            <span>Private R2 Upload · Admin Moderated</span>
           </div>
         </div>
-      </div>
 
-      <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 pt-8">
-        <HorizontalVastVideoAd className="mb-8" />
+        <HorizontalVastVideoAd />
 
-        <div className="bg-[#101828] border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl">
-          <div className="flex items-center gap-3 mb-6">
-            <div className="w-10 h-10 rounded-xl bg-rose-950/80 border border-rose-800 flex items-center justify-center text-rose-400">
-              <Upload className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-xl font-bold text-white">Upload Community Video</h1>
-              <p className="text-xs text-slate-400">Share vlogs, cam replays or entertainment clips with ChatLustora members.</p>
+        {!hasActiveSession ? (
+          <div className="bg-[#111319] border border-[#1F222C] rounded-2xl p-8 text-center space-y-4">
+            <ShieldCheck className="w-12 h-12 text-[#ED1670] mx-auto" />
+            <h1 className="text-xl font-bold text-white">Sign In or Verify 18+ Guest Access to Upload</h1>
+            <p className="text-xs text-[#9CA3B5] max-w-md mx-auto">
+              Only verified Registered Members and 18+ signed Guest accounts can upload videos to ChatLustora. All submissions require Administrator approval before publishing.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/user/login')}
+                className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer"
+              >
+                Member Login
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/user/guest-entry')}
+                className="px-5 py-2.5 rounded-xl bg-[#1A1D27] border border-[#2A2E3D] text-white text-xs font-semibold cursor-pointer"
+              >
+                18+ Guest Entry
+              </button>
             </div>
           </div>
-
-          {successMessage ? (
-            <div className="py-12 text-center">
-              <div className="w-16 h-16 rounded-full bg-emerald-950 border border-emerald-800 text-emerald-400 flex items-center justify-center mx-auto mb-4">
-                <Check className="w-8 h-8" />
+        ) : !is18Verified ? (
+          <div className="bg-[#111319] border border-[#1F222C] rounded-2xl p-8 text-center space-y-4">
+            <ShieldCheck className="w-12 h-12 text-[#ED1670] mx-auto" />
+            <h1 className="text-xl font-bold text-white">18+ Age Verification Required</h1>
+            <p className="text-xs text-[#9CA3B5] max-w-md mx-auto">
+              Confirm that you are at least 18 years old to unlock Video Platform uploads.
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                if (confirmAgeDeclaration) {
+                  const res = await confirmAgeDeclaration(true);
+                  if (!res.success) setErrorMessage(res.error || 'Failed to verify 18+ status.');
+                }
+              }}
+              className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer"
+            >
+              Confirm 18+ Verification
+            </button>
+          </div>
+        ) : (
+          <div className="bg-[#111319] border border-[#1F222C] rounded-2xl p-6 sm:p-8 shadow-2xl">
+            <div className="flex items-center gap-3 mb-6">
+              <div className="w-10 h-10 rounded-xl bg-[#24121E] border border-[#ED1670]/40 flex items-center justify-center text-[#FF5FA2]">
+                <Upload className="w-5 h-5" />
               </div>
-              <h3 className="text-xl font-bold text-white">Video Published Successfully!</h3>
-              <p className="text-xs text-slate-400 mt-1">Redirecting to video gallery...</p>
-            </div>
-          ) : (
-            <form onSubmit={handleSubmit} className="space-y-6">
-              {errorMessage && (
-                <div className="p-4 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-300 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{errorMessage}</span>
-                </div>
-              )}
-
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-2">Video Title</label>
-                <input
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g. Late night rooftop session replay"
-                  required
-                  className="w-full px-4 py-2.5 bg-[#0b1222] border border-slate-800 rounded-xl text-sm text-white placeholder-slate-600 focus:outline-none focus:border-rose-500 transition-colors"
-                />
+                <h1 className="text-xl font-bold text-white">Upload Community Video</h1>
+                <p className="text-xs text-[#8E93A4]">
+                  MP4 or WebM up to {maxUploadMb} MB · Saved to private storage in <code className="text-[#FF5FA2]">pending_review</code> status.
+                </p>
               </div>
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-2">Category</label>
-                  <select
-                    value={categorySlug}
-                    onChange={(e) => setCategorySlug(e.target.value)}
-                    className="w-full px-4 py-2.5 bg-[#0b1222] border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-rose-500 transition-colors"
+            {submittedVideo ? (
+              <div className="py-10 text-center space-y-3">
+                <div className="w-14 h-14 rounded-full bg-amber-950/70 border border-amber-700 text-amber-300 flex items-center justify-center mx-auto">
+                  <Clock className="w-7 h-7" />
+                </div>
+                <h3 className="text-lg font-bold text-white">Uploaded — Pending Admin Review</h3>
+                <p className="text-xs text-[#9CA3B5] max-w-md mx-auto">
+                  Your video <strong className="text-white">{submittedVideo.title}</strong> is stored privately in <code className="text-amber-300">pending_review</code> status and will appear publicly once approved by an Administrator.
+                </p>
+                <div className="flex items-center justify-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setSubmittedVideo(null)}
+                    className="px-4 py-2 rounded-xl bg-[#1A1D27] text-white text-xs font-semibold cursor-pointer"
                   >
-                    <option value="live-streams">Live & Cam Replays</option>
-                    <option value="bangla-vlog">Bangla Vlogs</option>
-                    <option value="entertainment">Entertainment</option>
-                    <option value="trending">Trending</option>
-                  </select>
+                    Upload Another
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/videos')}
+                    className="px-4 py-2 rounded-xl bg-[#ED1670] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Return to Video Hub
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmit} className="space-y-5">
+                {errorMessage && (
+                  <div className="p-3.5 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{errorMessage}</span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#C5C9D6] mb-1.5">
+                    Video File (MP4 or WebM, max {maxUploadMb} MB)
+                  </label>
+                  <label className="flex flex-col items-center justify-center gap-2 p-6 rounded-xl bg-[#0B0D12] border border-dashed border-[#2C3140] hover:border-[#ED1670] transition-colors cursor-pointer text-center">
+                    <FileVideo className="w-7 h-7 text-[#ED1670]" />
+                    <span className="text-xs font-semibold text-white">
+                      {videoFile ? videoFile.name : 'Click to select MP4 or WebM file'}
+                    </span>
+                    <span className="text-[11px] text-[#8E93A4]">
+                      {videoFile
+                        ? `${(videoFile.size / (1024 * 1024)).toFixed(2)} MB${detectedDurationSec ? ` · ${detectedDurationSec}s` : ''}`
+                        : 'Binary magic-byte verification enforced server-side'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".mp4,.webm,video/mp4,video/webm"
+                      onChange={(e) => handleVideoFileChange(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                  </label>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-2">Video Direct URL (MP4 / WebM)</label>
+                  <label className="block text-xs font-semibold text-[#C5C9D6] mb-1.5">Title</label>
                   <input
-                    type="url"
-                    value={videoUrl}
-                    onChange={(e) => setVideoUrl(e.target.value)}
+                    type="text"
                     required
-                    className="w-full px-4 py-2.5 bg-[#0b1222] border border-slate-800 rounded-xl text-sm text-white placeholder-slate-600 focus:outline-none focus:border-rose-500 transition-colors"
+                    minLength={3}
+                    maxLength={128}
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="Enter descriptive video title..."
+                    className="w-full px-4 py-2.5 bg-[#0B0D12] border border-[#242836] rounded-xl text-sm text-white placeholder-[#5D6274] focus:outline-none focus:border-[#ED1670]"
                   />
                 </div>
-              </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-2">Thumbnail Image URL</label>
-                <input
-                  type="url"
-                  value={thumbnailUrl}
-                  onChange={(e) => setThumbnailUrl(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-[#0b1222] border border-slate-800 rounded-xl text-sm text-white placeholder-slate-600 focus:outline-none focus:border-rose-500 transition-colors"
-                />
-              </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#C5C9D6] mb-1.5">Category</label>
+                    <select
+                      value={categorySlug}
+                      onChange={(e) => setCategorySlug(e.target.value)}
+                      className="w-full px-4 py-2.5 bg-[#0B0D12] border border-[#242836] rounded-xl text-sm text-white focus:outline-none focus:border-[#ED1670]"
+                    >
+                      {(categories.length > 0
+                        ? categories
+                        : [
+                            { slug: 'live-streams', name: { en: 'Live & Cam Replays', bn: 'লাইভ' } },
+                            { slug: 'deshi-culture', name: { en: 'Deshi Culture', bn: 'দেশি সংস্কৃতি' } },
+                            { slug: 'entertainment', name: { en: 'Entertainment', bn: 'বিনোদন' } },
+                            { slug: 'lifestyle', name: { en: 'Vlogs & Lifestyle', bn: 'ভ্লগ' } },
+                            { slug: 'gaming', name: { en: 'Gaming', bn: 'গেমিং' } },
+                          ]
+                      ).map((c) => (
+                        <option key={c.slug} value={c.slug}>
+                          {c.name.en}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-2">Description</label>
-                <textarea
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  rows={4}
-                  placeholder="Describe your video content..."
-                  className="w-full px-4 py-2.5 bg-[#0b1222] border border-slate-800 rounded-xl text-sm text-white placeholder-slate-600 focus:outline-none focus:border-rose-500 transition-colors"
-                />
-              </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#C5C9D6] mb-1.5">Visibility (after approval)</label>
+                    <select
+                      value={visibility}
+                      onChange={(e) => setVisibility(e.target.value as 'public' | 'unlisted')}
+                      className="w-full px-4 py-2.5 bg-[#0B0D12] border border-[#242836] rounded-xl text-sm text-white focus:outline-none focus:border-[#ED1670]"
+                    >
+                      <option value="public">Public Video Hub</option>
+                      <option value="unlisted">Unlisted (Direct Link Only)</option>
+                    </select>
+                  </div>
+                </div>
 
-              <div className="p-4 rounded-xl bg-[#0b1222] border border-slate-800">
-                <label className="flex items-start gap-3 cursor-pointer">
+                <div>
+                  <label className="block text-xs font-semibold text-[#C5C9D6] mb-1.5">
+                    Custom Cover Image (optional — auto-captured if omitted)
+                  </label>
+                  <label className="flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#0B0D12] border border-[#242836] hover:border-[#ED1670] cursor-pointer text-xs text-[#C5C9D6]">
+                    <ImageIcon className="w-4 h-4 text-[#ED1670]" />
+                    <span className="truncate">
+                      {thumbnailFile ? thumbnailFile.name : 'Choose JPG, PNG, or WebP thumbnail (max 5 MB)'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                      onChange={(e) => handleThumbChange(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#C5C9D6] mb-1.5">Description</label>
+                  <textarea
+                    rows={3}
+                    maxLength={2000}
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="Describe your video..."
+                    className="w-full px-4 py-2.5 bg-[#0B0D12] border border-[#242836] rounded-xl text-sm text-white placeholder-[#5D6274] focus:outline-none focus:border-[#ED1670]"
+                  />
+                </div>
+
+                <label className="flex items-start gap-3 p-4 rounded-xl bg-[#0B0D12] border border-[#242836] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={attestationAccepted}
                     onChange={(e) => setAttestationAccepted(e.target.checked)}
-                    className="mt-1 text-rose-600 focus:ring-rose-500 rounded"
+                    className="mt-1 accent-[#ED1670]"
                   />
-                  <span className="text-xs text-slate-300 leading-relaxed">
-                    I confirm that I am at least 18 years of age, and that this video complies with ChatLustora community safety guidelines and does not contain non-consensual imagery or illegal content.
+                  <span className="text-xs text-[#B3B8C8] leading-relaxed">
+                    I confirm that I am at least 18 years old, own or hold rights to this video, and that all participants are consenting adults complying with ChatLustora community guidelines.
                   </span>
                 </label>
-              </div>
 
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => navigate('/videos')}
-                  className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-colors cursor-pointer"
+                {isSubmitting && (
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs text-[#C5C9D6]">
+                      <span>Uploading securely to private storage...</span>
+                      <span className="tabular-nums">{uploadProgress}%</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-[#1C202B] overflow-hidden">
+                      <div
+                        className="h-full bg-[#ED1670] transition-all duration-200"
+                        style={{ width: `${uploadProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#1E222D]">
+                  <button
+                    type="button"
+                    onClick={() => navigate('/videos')}
+                    className="px-5 py-2.5 rounded-xl bg-[#1A1D27] text-[#C5C9D6] text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting}
+                    className="px-6 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {isSubmitting ? 'Uploading...' : 'Upload for Review'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {/* Creator Upload Queue Status Table */}
+        {hasActiveSession && myUploads.length > 0 && (
+          <section className="bg-[#111319] border border-[#1F222C] rounded-2xl p-6 space-y-3">
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <Check className="w-4 h-4 text-[#ED1670]" />
+              <span>Your Submitted Videos</span>
+            </h2>
+            <div className="space-y-2">
+              {myUploads.map((item) => (
+                <div
+                  key={item.id}
+                  className="p-3 rounded-xl bg-[#0B0D12] border border-[#222634] flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 text-white text-xs font-bold transition-all shadow-lg shadow-rose-900/40 cursor-pointer disabled:opacity-50"
-                >
-                  {isSubmitting ? 'Publishing...' : 'Publish Video'}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
+                  <div>
+                    <div className="font-semibold text-white">{item.title}</div>
+                    {item.moderationReason && (
+                      <div className="text-[11px] text-rose-300">Note: {item.moderationReason}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] uppercase ${
+                        item.status === 'published'
+                          ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/50'
+                          : item.status === 'pending_review'
+                          ? 'bg-amber-950/70 text-amber-300 border border-amber-800/50'
+                          : 'bg-rose-950/70 text-rose-300 border border-rose-800/50'
+                      }`}
+                    >
+                      {item.status}
+                    </span>
+                    {item.status === 'published' && (
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/videos/watch/${item.id}`)}
+                        className="text-[#ED1670] font-semibold hover:underline cursor-pointer"
+                      >
+                        Watch
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
-    </div>
+    </VideoDashboardShell>
   );
 };

@@ -46,6 +46,11 @@ import {
   recordAdminAuditLog,
   type AdminAuditWriteResult,
 } from './lib/adminGovernance';
+import {
+  handleAdminVideoPlatformRoute,
+  handlePublicVideoPlatformRoute,
+} from './lib/videoPlatformApi';
+import type { VideoR2Binding } from './lib/videoR2';
 
 /**
  * ChatLustora Cloudflare Workers Edge Entrypoint
@@ -254,7 +259,11 @@ function isAdultRoom(roomIdOrSlug: string): boolean {
   return clean === 'sex' || clean === 'adult' || clean === 'adults' || clean.startsWith('adult-') || clean.startsWith('adult_') || clean.endsWith('-adult') || clean.endsWith('_adult');
 }
 
-function isAuthorizedForAdultRoom(authResult: { verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession }): boolean {
+function isAuthorizedForAdultRoom(authResult: {
+  verifiedUserId: string;
+  isGuestCaller: boolean;
+  guestSession?: { is18Verified?: boolean; ageDeclarationAccepted?: boolean };
+}): boolean {
   if (!authResult.isGuestCaller) {
     // Registered member is authenticated
     return true;
@@ -1061,6 +1070,11 @@ export interface R2BucketBinding {
 
 export interface WorkerEnv {
   CHAT_MEDIA?: R2BucketBinding;
+  VIDEO_MEDIA?: VideoR2Binding;
+  VIDEO_R2_ACCOUNT_ID?: string;
+  VIDEO_R2_BUCKET_NAME?: string;
+  VIDEO_R2_ACCESS_KEY_ID?: string;
+  VIDEO_R2_SECRET_ACCESS_KEY?: string;
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;
@@ -1223,6 +1237,7 @@ function isWorkerNativeEndpoint(pathname: string): boolean {
   if (/^\/api\/chat\/conversations\/[^/]+\/(events|messages|typing|read)$/.test(normalized)) return true;
   if (/^\/api\/broadcast\/.+/.test(normalized)) return true;
   if (/^\/api\/webrtc\/.+/.test(normalized)) return true;
+  if (normalized === '/api/videos' || normalized.startsWith('/api/videos/')) return true;
   return false;
 }
 
@@ -2515,6 +2530,19 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
       });
       if (governanceRes) {
         return governanceRes;
+      }
+
+      // Admin-only Video Platform Moderation, Reports & VAST Ad Configuration
+      const adminVideoRes = await handleAdminVideoPlatformRoute(request, url, normalizedAdminPath, {
+        baseSupabaseUrl,
+        supabaseServiceKey,
+        verifiedAdminUsername,
+        isDevMode,
+        env,
+        noStoreHeaders: adminNoStoreHeaders(),
+      });
+      if (adminVideoRes) {
+        return adminVideoRes;
       }
 
       // GET /api/admin/settings & POST /api/admin/settings
@@ -4027,81 +4055,40 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
     }
 
     // -------------------------------------------------------------------------
-    // VIDEO PLATFORM API ENDPOINTS
+    // VIDEO PLATFORM API ENDPOINTS (Supabase + Private R2 Fail-Closed)
     // -------------------------------------------------------------------------
-    if (url.pathname === '/api/videos' && request.method === 'GET') {
-      const sampleVideos = [
-        {
-          id: 'vid-1',
-          uploaderNickname: 'DhakaNights_99',
-          title: 'Late night rooftop vibe in Dhaka - Exclusive Cam Session Replay',
-          description: 'Enjoying the cool breeze and music with friends from the community!',
-          categorySlug: 'live-streams',
-          videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-          thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-          durationSeconds: 342,
-          viewCount: 1540,
-          status: 'published',
-          isFeatured: true,
-          isTrending: true,
-          createdAt: new Date().toISOString(),
-        },
-        {
-          id: 'vid-2',
-          uploaderNickname: 'DesiBeauty_X',
-          title: 'Traditional Desi Dance & Sangeet Moments 2026',
-          description: 'Stunning cultural dance highlights from our member showcase.',
-          categorySlug: 'bangla-vlog',
-          videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
-          thumbnailUrl: 'https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?auto=format&fit=crop&w=800&q=80',
-          durationSeconds: 512,
-          viewCount: 2890,
-          status: 'published',
-          isFeatured: false,
-          isTrending: true,
-          createdAt: new Date().toISOString(),
-        },
-      ];
-      return jsonResponse({ success: true, videos: sampleVideos });
-    }
-
-    const videoDetailMatch = url.pathname.match(/^\/api\/videos\/([^/]+)$/);
-    if (videoDetailMatch && request.method === 'GET') {
-      const vidId = decodeURIComponent(videoDetailMatch[1]);
-      return jsonResponse({
-        success: true,
-        video: {
-          id: vidId,
-          uploaderNickname: 'DhakaNights_99',
-          title: 'Exclusive Community Video Replay #' + vidId,
-          description: 'High quality community video stream with VAST ad integration.',
-          categorySlug: 'live-streams',
-          videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-          thumbnailUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-          durationSeconds: 342,
-          viewCount: 1620,
-          status: 'published',
-          createdAt: new Date().toISOString(),
-        },
-      });
-    }
-
-    if (url.pathname === '/api/videos/upload' && request.method === 'POST') {
-      try {
-        const body: any = await request.json().catch(() => null);
-        return jsonResponse({
-          success: true,
-          message: 'Video published successfully.',
-          video: { id: 'vid-' + Date.now(), ...(body || {}) },
-        });
-      } catch {
-        return jsonResponse({ success: false, error: 'Invalid payload.' }, 400);
-      }
-    }
-
-    const videoReportMatch = url.pathname.match(/^\/api\/videos\/([^/]+)\/report$/);
-    if (videoReportMatch && request.method === 'POST') {
-      return jsonResponse({ success: true, message: 'Video report received successfully.' });
+    const videoRouteResponse = await handlePublicVideoPlatformRoute(request, url, {
+      baseSupabaseUrl,
+      supabaseServiceKey,
+      supabaseAnonKey,
+      isDevMode: isRecognizedDevMode(env),
+      env,
+      authenticateRequest: (req, u) =>
+        authenticateRequest(
+          req,
+          u,
+          guestSecretInfo,
+          { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+          supabaseClient,
+          env
+        ),
+      enforceActiveAccountStanding: (uid, isGuest, scope) =>
+        enforceActiveAccountStanding(
+          uid,
+          isGuest,
+          { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+          scope
+        ),
+      isAuthorizedForAdultRoom,
+      checkAdminCookieOrHeader: async (req) => {
+        const token = extractAdminTokenFromRequest(req);
+        if (!token) return null;
+        const verified = await verifyAdminTokenDetailed(token, env.JWT_SECRET);
+        return verified.valid ? String(verified.payload?.sub || 'Admin') : null;
+      },
+    });
+    if (videoRouteResponse) {
+      return videoRouteResponse;
     }
 
     // Health check endpoint
