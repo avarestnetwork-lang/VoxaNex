@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { getGenderInfo } from '../../pages/PublicChatPage';
+import { AvatarView } from '../common/AvatarView';
 import { MessageSquare, AtSign, UserX, ShieldCheck, Clock } from 'lucide-react';
 
 interface UserProfileModalProps {
@@ -38,9 +39,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       <div className="space-y-4">
         {/* Profile Card Header */}
         <div className="p-4 rounded-xl bg-gradient-to-br from-slate-900 to-[#121b30] border border-slate-700/80 flex items-center gap-3.5">
-          <div className="w-14 h-14 rounded-2xl bg-slate-800 border-2 border-slate-700 flex items-center justify-center text-3xl shadow-inner select-none shrink-0">
-            {member.avatar || '👤'}
-          </div>
+          <AvatarView avatar={member.avatar} nickname={member.nickname} className="w-14 h-14 rounded-2xl text-2xl shrink-0" />
           <div className="min-w-0 flex-1">
             <h3 className={`text-lg font-bold truncate ${genderInfo.textColor}`}>
               {member.nickname}

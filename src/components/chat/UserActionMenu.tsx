@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { RealtimePresenceMember } from '../../services/messagingService';
 import { getGenderInfo } from '../../pages/PublicChatPage';
+import { AvatarView } from '../common/AvatarView';
 
 export interface UserActionMenuProps {
   member: {
@@ -89,7 +90,7 @@ export const UserActionMenu: React.FC<UserActionMenuProps> = ({
       {/* Header with avatar, nickname & gender */}
       <div className="p-3 bg-gradient-to-r from-slate-900 to-[#10192e] border-b border-slate-800 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-xl select-none shrink-0">{member.avatar || '👤'}</span>
+          <AvatarView avatar={member.avatar} nickname={member.nickname} className="w-8 h-8 rounded-full text-base shrink-0" />
           <div className="min-w-0">
             <div className={`font-bold truncate text-sm ${genderInfo.textColor}`}>
               {member.nickname}

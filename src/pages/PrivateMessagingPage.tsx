@@ -12,6 +12,7 @@ import { Modal } from '../components/ui/Modal';
 import { messagingService, LinkPreviewData, GifItem } from '../services/messagingService';
 import { useCall } from '../context/CallContext';
 import { SEOHead } from '../components/common/SEOHead';
+import { AvatarView } from '../components/common/AvatarView';
 import {
   MessageSquare,
   Shield,
@@ -372,9 +373,7 @@ export const PrivateMessagingPage: React.FC = () => {
                       isSelected ? 'bg-[#141c30]' : 'hover:bg-[#101729]'
                     }`}
                   >
-                    <div className="w-10 h-10 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center text-lg shrink-0 select-none">
-                      {c.partnerAvatar}
-                    </div>
+                    <AvatarView avatar={c.partnerAvatar} nickname={c.partnerNickname} className="w-10 h-10 rounded-xl text-lg shrink-0" />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between mb-1">
                         <span className="font-semibold text-xs text-white truncate flex items-center gap-1">
@@ -424,7 +423,7 @@ export const PrivateMessagingPage: React.FC = () => {
                 >
                   <ArrowLeft className="w-5 h-5 text-cyan-400" />
                 </button>
-                <span className="text-xl select-none">{activeConversation.partnerAvatar}</span>
+                <AvatarView avatar={activeConversation.partnerAvatar} nickname={activeConversation.partnerNickname} className="w-7 h-7 rounded-full text-sm shrink-0" />
                 <div>
                   <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
                     <span>{activeConversation.partnerNickname}</span>
@@ -532,9 +531,7 @@ export const PrivateMessagingPage: React.FC = () => {
                         isMe ? 'ml-auto flex-row-reverse' : ''
                       }`}
                     >
-                      <div className="w-7 h-7 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-xs shrink-0 select-none">
-                        {msg.senderAvatar}
-                      </div>
+                      <AvatarView avatar={msg.senderAvatar} nickname={msg.senderNickname} className="w-7 h-7 rounded-lg text-xs shrink-0 shadow-sm" />
                       <div
                         className={`rounded-xl p-3 text-xs leading-relaxed ${
                           isMe

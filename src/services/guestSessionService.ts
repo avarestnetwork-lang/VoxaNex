@@ -206,6 +206,38 @@ export const guestSessionService = {
   },
 
   /**
+   * Upload custom profile picture for guest session
+   */
+  async uploadAvatar(file: File, token?: string): Promise<{ success: boolean; avatarUrl?: string; error?: string }> {
+    const targetToken = token || (typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null);
+    if (!targetToken) {
+      return { success: false, error: 'No active guest session token found.' };
+    }
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+
+      const res = await fetch('/api/profile/avatar/upload', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${targetToken}`,
+        },
+        body: formData,
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Failed to upload profile picture.' };
+      }
+
+      return { success: true, avatarUrl: data.avatarUrl };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Network error uploading profile picture.' };
+    }
+  },
+
+  /**
    * Get currently stored token
    */
   getStoredToken(): string | null {

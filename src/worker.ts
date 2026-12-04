@@ -6923,6 +6923,160 @@ async function authorizeConversationAccess(
     }
 
     // -------------------------------------------------------------------------
+    // PROFILE PICTURE UPLOAD & ACCESS ENDPOINTS
+    // -------------------------------------------------------------------------
+
+    // POST /api/profile/avatar/upload
+    if (url.pathname === '/api/profile/avatar/upload' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) {
+        return authResult.errorResponse;
+      }
+
+      if (!env?.CHAT_MEDIA) {
+        return jsonResponse({ success: false, error: 'R2 storage binding CHAT_MEDIA is not configured.' }, 503);
+      }
+
+      const boundedResult = await readBoundedRequestBody(request, 6 * 1024 * 1024);
+      if (!boundedResult.success) {
+        return jsonResponse({ success: false, error: boundedResult.error }, boundedResult.status);
+      }
+
+      try {
+        let fileBytes: Uint8Array | null = null;
+        let fileName = 'avatar.jpg';
+        let mimeType = 'image/jpeg';
+
+        const contentTypeHeader = (request.headers.get('content-type') || '').toLowerCase();
+        if (contentTypeHeader.includes('multipart/form-data')) {
+          const syntheticResponse = new Response(boundedResult.bytes as unknown as BodyInit, {
+            headers: { 'Content-Type': request.headers.get('content-type') || contentTypeHeader },
+          });
+          const formData = await syntheticResponse.formData();
+          const fileField = formData.get('file');
+          if (!fileField || typeof fileField === 'string' || typeof (fileField as any).arrayBuffer !== 'function') {
+            return jsonResponse({ success: false, error: 'No valid file provided in upload request.' }, 400);
+          }
+          const uploadedFile = fileField as File;
+          fileName = uploadedFile.name || 'avatar.jpg';
+          mimeType = uploadedFile.type || 'image/jpeg';
+          fileBytes = new Uint8Array(await uploadedFile.arrayBuffer());
+        } else {
+          fileBytes = boundedResult.bytes;
+          fileName = url.searchParams.get('fileName') || request.headers.get('x-file-name') || 'avatar.jpg';
+          mimeType = contentTypeHeader || 'image/jpeg';
+        }
+
+        if (!fileBytes || fileBytes.byteLength === 0) {
+          return jsonResponse({ success: false, error: 'No file data provided.' }, 400);
+        }
+
+        if (fileBytes.byteLength > 5 * 1024 * 1024) {
+          return jsonResponse({ success: false, error: 'File exceeds 5 MB size limit.' }, 413);
+        }
+
+        const binValidation = validateMediaBinary({
+          fileName,
+          mimeType,
+          bytes: fileBytes,
+          imageOnly: true,
+        });
+
+        if (!binValidation.valid || !binValidation.canonicalMime || binValidation.category !== 'image') {
+          return jsonResponse({ success: false, error: binValidation.error || 'Invalid image file or unsupported format.' }, 400);
+        }
+
+        const userId = authResult.verifiedUserId;
+        const objectKey = `avatars/objects/${userId}`;
+
+        await env.CHAT_MEDIA.put(objectKey, fileBytes, {
+          httpMetadata: {
+            contentType: binValidation.canonicalMime,
+            cacheControl: 'public, max-age=86400',
+          },
+          customMetadata: {
+            userId,
+            uploadedAt: new Date().toISOString(),
+            metadataVersion: '1.2',
+          },
+        });
+
+        const avatarUrl = `/api/profile/avatar/${userId}?v=${Date.now()}`;
+
+        if (baseSupabaseUrl && supabaseServiceKey) {
+          if (authResult.isGuestCaller) {
+            await fetch(`${baseSupabaseUrl}/rest/v1/guest_sessions?id=eq.${encodeURIComponent(userId)}`, {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+                'apikey': supabaseServiceKey,
+                'Authorization': `Bearer ${supabaseServiceKey}`,
+              },
+              body: JSON.stringify({ avatar: avatarUrl }),
+            });
+          } else {
+            await fetch(`${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+                'apikey': supabaseServiceKey,
+                'Authorization': `Bearer ${supabaseServiceKey}`,
+              },
+              body: JSON.stringify({ avatar_url: avatarUrl, updated_at: new Date().toISOString() }),
+            });
+          }
+        }
+
+        return jsonResponse({ success: true, avatarUrl });
+      } catch (err: any) {
+        console.error('[Worker] Avatar upload exception:', err);
+        return jsonResponse({ success: false, error: 'Internal error processing avatar upload.' }, 500);
+      }
+    }
+
+    // GET /api/profile/avatar/:userId
+    const avatarGetMatch = url.pathname.match(/^\/api\/profile\/avatar\/([^/]+)$/);
+    if (avatarGetMatch && request.method === 'GET') {
+      const targetUserId = safeDecodeURIComponent(avatarGetMatch[1] || '');
+      const cleanUserId = targetUserId.split('?')[0];
+
+      if (!env?.CHAT_MEDIA) {
+        return new Response('R2 storage binding not configured.', { status: 503 });
+      }
+
+      if (!cleanUserId || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUserId)) {
+        return new Response('Invalid user identifier.', { status: 400 });
+      }
+
+      try {
+        const objectKey = `avatars/objects/${cleanUserId}`;
+        const matchedObj = await env.CHAT_MEDIA.get(objectKey);
+
+        if (!matchedObj || !matchedObj.body) {
+          return new Response('Avatar not found.', { status: 404 });
+        }
+
+        const contentType = matchedObj.httpMetadata?.contentType || 'image/jpeg';
+        const headers = new Headers();
+        headers.set('Content-Type', contentType);
+        headers.set('Cache-Control', 'public, max-age=86400, stale-while-revalidate=3600');
+        headers.set('X-Content-Type-Options', 'nosniff');
+
+        return new Response(matchedObj.body as unknown as BodyInit, { status: 200, headers });
+      } catch (err) {
+        console.error('[Worker] Avatar fetch exception:', err);
+        return new Response('Error retrieving avatar.', { status: 500 });
+      }
+    }
+
+    // -------------------------------------------------------------------------
     // 6B. AUTHENTICATED DATA EXPORT ENDPOINT
     // -------------------------------------------------------------------------
     if (url.pathname === '/api/auth/data-export' && request.method === 'GET') {
@@ -7025,11 +7179,27 @@ async function authorizeConversationAccess(
           }
           allowedUpdates.bio = updates.bio.slice(0, 255);
         }
-        if (updates.avatar !== undefined) {
-          if (typeof updates.avatar !== 'string') {
+        if (updates.avatar !== undefined || updates.avatar_url !== undefined) {
+          const rawAvatar = updates.avatar !== undefined ? updates.avatar : updates.avatar_url;
+          if (rawAvatar === null || rawAvatar === '' || rawAvatar === '👤') {
+            allowedUpdates.avatar_url = '👤';
+          } else if (typeof rawAvatar === 'string') {
+            const trimmed = rawAvatar.trim();
+            if (trimmed.startsWith('/api/profile/avatar/')) {
+              const expectedPath = `/api/profile/avatar/${encodeURIComponent(authResult.verifiedUserId)}`;
+              const altExpectedPath = `/api/profile/avatar/${authResult.verifiedUserId}`;
+              if (!trimmed.startsWith(expectedPath) && !trimmed.startsWith(altExpectedPath)) {
+                return jsonResponse({ success: false, error: 'Forbidden: Cannot set avatar to another user identifier.' }, 403);
+              }
+              allowedUpdates.avatar_url = trimmed.slice(0, 500);
+            } else if (trimmed.length <= 8 && !trimmed.includes('/') && !trimmed.includes('\\') && !trimmed.includes('<') && !trimmed.includes(':') && !trimmed.includes('.')) {
+              allowedUpdates.avatar_url = trimmed;
+            } else {
+              return jsonResponse({ success: false, error: 'Bad Request: Invalid avatar format.' }, 400);
+            }
+          } else {
             return jsonResponse({ success: false, error: 'Bad Request: Invalid avatar format.' }, 400);
           }
-          allowedUpdates.avatar_url = updates.avatar;
         }
         if (updates.safeFilterEnabled !== undefined) {
           if (typeof updates.safeFilterEnabled !== 'boolean') {

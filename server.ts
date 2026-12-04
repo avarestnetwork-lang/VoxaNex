@@ -125,8 +125,12 @@ import {
   getMediaList,
   EXTERNAL_PROVIDERS_DOCUMENTATION,
 } from './src/server/mediaAndEmbedManager';
+import { validateMediaBinary } from './src/lib/mediaValidation';
 
 dotenv.config();
+
+// In-memory avatar storage for Node/Express local dev & test parity with R2
+const devAvatarStore = new Map<string, { bytes: Buffer; contentType: string; updatedAt: string }>();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2344,6 +2348,205 @@ export function createExpressApp(dbEnvOverride?: {
   app.post('/api/media/:id/flag', (req, res) => {
     const success = flagMediaUpload(req.params.id);
     res.json({ success });
+  });
+
+  // ---------------------------------------------------------------------------
+  // PROFILE AVATAR ENDPOINTS (Dev & Test parity with Cloudflare Workers)
+  // ---------------------------------------------------------------------------
+  app.post('/api/profile/avatar/upload', express.raw({ type: () => true, limit: '6mb' }), async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
+    }
+
+    try {
+      const rawBody = req.body;
+      if (!rawBody || (Buffer.isBuffer(rawBody) && rawBody.length === 0)) {
+        return res.status(400).json({ success: false, error: 'No file data provided.' });
+      }
+
+      let fileBytes: Uint8Array | null = null;
+      let fileName = 'avatar.jpg';
+      let mimeType = 'image/jpeg';
+
+      const contentTypeHeader = (req.headers['content-type'] || '').toLowerCase();
+      if (contentTypeHeader.includes('multipart/form-data')) {
+        const syntheticResponse = new Response(rawBody, {
+          headers: { 'Content-Type': req.headers['content-type'] || contentTypeHeader },
+        });
+        const formData = await syntheticResponse.formData();
+        const fileField = formData.get('file');
+        if (!fileField || typeof fileField === 'string' || typeof (fileField as any).arrayBuffer !== 'function') {
+          return res.status(400).json({ success: false, error: 'No valid file provided in upload request.' });
+        }
+        const uploadedFile = fileField as File;
+        fileName = uploadedFile.name || 'avatar.jpg';
+        mimeType = uploadedFile.type || 'image/jpeg';
+        fileBytes = new Uint8Array(await uploadedFile.arrayBuffer());
+      } else {
+        fileBytes = new Uint8Array(Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody));
+        fileName = (req.query.fileName as string) || (req.headers['x-file-name'] as string) || 'avatar.jpg';
+        mimeType = contentTypeHeader || 'image/jpeg';
+      }
+
+      if (!fileBytes || fileBytes.byteLength === 0) {
+        return res.status(400).json({ success: false, error: 'No file data provided.' });
+      }
+
+      if (fileBytes.byteLength > 5 * 1024 * 1024) {
+        return res.status(413).json({ success: false, error: 'File exceeds 5 MB size limit.' });
+      }
+
+      const binValidation = validateMediaBinary({
+        fileName,
+        mimeType,
+        bytes: fileBytes,
+        imageOnly: true,
+      });
+
+      if (!binValidation.valid || !binValidation.canonicalMime || binValidation.category !== 'image') {
+        return res.status(400).json({ success: false, error: binValidation.error || 'Invalid image file or unsupported format.' });
+      }
+
+      const userId = authResult.verifiedUserId;
+      devAvatarStore.set(userId, {
+        bytes: Buffer.from(fileBytes),
+        contentType: binValidation.canonicalMime,
+        updatedAt: new Date().toISOString(),
+      });
+
+      const avatarUrl = `/api/profile/avatar/${userId}?v=${Date.now()}`;
+
+      // Update Supabase if configured
+      if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
+        if (authResult.isGuestCaller) {
+          await fetch(`${dbEnv.supabaseUrl}/rest/v1/guest_sessions?id=eq.${encodeURIComponent(userId)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+            body: JSON.stringify({ avatar: avatarUrl }),
+          }).catch(() => {});
+        } else {
+          await fetch(`${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+            body: JSON.stringify({ avatar_url: avatarUrl, updated_at: new Date().toISOString() }),
+          }).catch(() => {});
+        }
+      }
+
+      return res.json({ success: true, avatarUrl });
+    } catch (err: any) {
+      console.error('[Server] Avatar upload exception:', err);
+      return res.status(500).json({ success: false, error: 'Internal error processing avatar upload.' });
+    }
+  });
+
+  app.get('/api/profile/avatar/:userId', (req, res) => {
+    const targetUserId = req.params.userId;
+    const cleanUserId = targetUserId.split('?')[0];
+
+    if (!cleanUserId || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUserId)) {
+      return res.status(400).send('Invalid user identifier.');
+    }
+
+    const record = devAvatarStore.get(cleanUserId);
+    if (!record) {
+      return res.status(404).send('Avatar not found.');
+    }
+
+    res.setHeader('Content-Type', record.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(record.bytes);
+  });
+
+  app.post('/api/auth/profile/update', async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
+    }
+
+    if (authResult.isGuestCaller) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Profile updates via this endpoint are restricted to registered members.',
+      });
+    }
+
+    try {
+      const { updates } = req.body || {};
+      if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+        return res.status(400).json({ success: false, error: 'Bad Request: Missing update payload.' });
+      }
+
+      const allowedUpdates: Record<string, unknown> = {
+        updated_at: new Date().toISOString(),
+      };
+
+      if (updates.nickname !== undefined) {
+        if (typeof updates.nickname !== 'string' || updates.nickname.trim().length === 0) {
+          return res.status(400).json({ success: false, error: 'Bad Request: Invalid nickname.' });
+        }
+        allowedUpdates.nickname = updates.nickname.trim().slice(0, 32);
+      }
+      if (updates.bio !== undefined) {
+        if (typeof updates.bio !== 'string') {
+          return res.status(400).json({ success: false, error: 'Bad Request: Invalid bio format.' });
+        }
+        allowedUpdates.bio = updates.bio.slice(0, 255);
+      }
+      if (updates.avatar !== undefined || updates.avatar_url !== undefined) {
+        const rawAvatar = updates.avatar !== undefined ? updates.avatar : updates.avatar_url;
+        if (rawAvatar === null || rawAvatar === '' || rawAvatar === '👤') {
+          allowedUpdates.avatar_url = '👤';
+        } else if (typeof rawAvatar === 'string') {
+          const trimmed = rawAvatar.trim();
+          if (trimmed.startsWith('/api/profile/avatar/')) {
+            const expectedPath = `/api/profile/avatar/${encodeURIComponent(authResult.verifiedUserId)}`;
+            const altExpectedPath = `/api/profile/avatar/${authResult.verifiedUserId}`;
+            if (!trimmed.startsWith(expectedPath) && !trimmed.startsWith(altExpectedPath)) {
+              return res.status(403).json({ success: false, error: 'Forbidden: Cannot set avatar to another user identifier.' });
+            }
+            allowedUpdates.avatar_url = trimmed.slice(0, 500);
+          } else if (trimmed.length <= 8 && !trimmed.includes('/') && !trimmed.includes('\\') && !trimmed.includes('<') && !trimmed.includes(':') && !trimmed.includes('.')) {
+            allowedUpdates.avatar_url = trimmed;
+          } else {
+            return res.status(400).json({ success: false, error: 'Bad Request: Invalid avatar format.' });
+          }
+        } else {
+          return res.status(400).json({ success: false, error: 'Bad Request: Invalid avatar format.' });
+        }
+      }
+
+      if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
+        const patchRes = await fetch(`${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authResult.verifiedUserId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'apikey': dbEnv.supabaseServiceKey,
+            'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            'Prefer': 'return=representation',
+          },
+          body: JSON.stringify(allowedUpdates),
+        });
+        if (!patchRes.ok) {
+          return res.status(500).json({ success: false, error: `Profile update failed (HTTP ${patchRes.status}).` });
+        }
+      }
+
+      return res.json({ success: true, message: 'Profile updated successfully.' });
+    } catch (err: any) {
+      console.error('[Server] Profile update exception:', err);
+      return res.status(500).json({ success: false, error: 'Internal error updating profile.' });
+    }
   });
 
   return app;

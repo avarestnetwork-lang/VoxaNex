@@ -16,6 +16,7 @@ import {
   SUPPORTED_ALL_FORMATS_TEXT,
 } from '../../lib/mediaValidation';
 import { Button } from '../ui/Button';
+import { AvatarView } from '../common/AvatarView';
 import { useCall } from '../../context/CallContext';
 import {
   Send,
@@ -386,7 +387,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
             </button>
           )}
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <span className="text-2xl select-none shrink-0">{partner.avatar || '👤'}</span>
+            <AvatarView avatar={partner.avatar} nickname={partner.nickname} className="w-8 h-8 rounded-full text-base shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 min-w-0">
                 <h2 className={`font-bold text-sm tracking-tight truncate ${partnerGender.textColor}`}>
@@ -503,9 +504,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
                 key={`${msg.id}-${idx}`}
                 className={`flex items-start gap-2.5 max-w-xl ${isMe ? 'ml-auto flex-row-reverse' : ''}`}
               >
-                <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-sm shrink-0 select-none shadow-sm">
-                  {msg.senderAvatar}
-                </div>
+                <AvatarView avatar={msg.senderAvatar} nickname={msg.senderNickname} className="w-8 h-8 rounded-lg text-sm shrink-0 shadow-sm" />
                 <div
                   className={`rounded-2xl px-3.5 py-2 text-xs leading-relaxed max-w-[85%] sm:max-w-md shadow-sm ${
                     isMe

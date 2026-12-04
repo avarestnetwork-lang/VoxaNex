@@ -30,6 +30,7 @@ import {
 import { safetyService } from '../services/safetyService';
 import { Button } from '../components/ui/Button';
 import { SEOHead } from '../components/common/SEOHead';
+import { AvatarView } from '../components/common/AvatarView';
 import { PrivateChatPane } from '../components/chat/PrivateChatPane';
 import { AdPlacementBox } from '../components/ads/AdPlacementBox';
 import { broadcastService } from '../services/broadcastService';
@@ -2333,7 +2334,7 @@ export const PublicChatPage: React.FC = () => {
                         key={msg.id || `sys-${idx}`}
                         className="p-3 my-2 rounded-xl bg-[#111728]/90 border border-slate-800 text-xs text-slate-300 flex items-start gap-2.5 max-w-xl mx-auto shadow-sm"
                       >
-                        <span className="text-lg select-none shrink-0">{msg.senderAvatar}</span>
+                        <AvatarView avatar={msg.senderAvatar} nickname={msg.senderNickname} className="w-6 h-6 text-xs shrink-0" />
                         <div className="flex-1 min-w-0">
                           <div className="font-semibold text-cyan-300 text-[11px] mb-0.5">
                             {msg.senderNickname}
@@ -2373,10 +2374,10 @@ export const PublicChatPage: React.FC = () => {
                             isGuest: senderIsGuest,
                           })
                         }
-                        className="w-8 h-8 rounded-xl bg-slate-800 border border-slate-700/80 flex items-center justify-center text-sm shrink-0 select-none hover:scale-105 hover:border-cyan-500 transition-all cursor-pointer shadow-sm"
+                        className="w-8 h-8 rounded-xl bg-slate-800 border border-slate-700/80 flex items-center justify-center text-sm shrink-0 select-none hover:scale-105 hover:border-cyan-500 transition-all cursor-pointer shadow-sm overflow-hidden"
                         title="Click user options"
                       >
-                        {msg.senderAvatar}
+                        <AvatarView avatar={msg.senderAvatar} nickname={msg.senderNickname} className="w-full h-full rounded-xl text-xs" />
                       </button>
 
                       {/* Message Details */}
@@ -2833,7 +2834,7 @@ export const PublicChatPage: React.FC = () => {
                   >
                     <div className="flex items-center justify-between gap-1.5 mb-1">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-lg select-none shrink-0">{user?.avatar || '👤'}</span>
+                        <AvatarView avatar={user?.avatar} nickname={user?.nickname} className="w-6 h-6 text-xs shrink-0" />
                         <span className={`font-bold truncate text-xs ${getGenderColor(user?.gender)}`}>
                           {user?.nickname || 'You'}
                         </span>
@@ -2886,9 +2887,7 @@ export const PublicChatPage: React.FC = () => {
                         >
                           <div className="flex items-center justify-between gap-1.5 mb-1">
                             <div className="flex items-center gap-2 min-w-0">
-                              <span className="text-lg select-none shrink-0 group-hover:scale-110 transition-transform">
-                                {member.avatar || '👤'}
-                              </span>
+                              <AvatarView avatar={member.avatar} nickname={member.nickname} className="w-6 h-6 text-xs shrink-0 group-hover:scale-110 transition-transform" />
                               <span
                                 className={`font-semibold truncate text-xs group-hover:underline ${getGenderColor(
                                   member.gender
@@ -2969,7 +2968,7 @@ export const PublicChatPage: React.FC = () => {
                       >
                         <div className="flex items-center justify-between gap-1.5 mb-1">
                           <div className="flex items-center gap-2 min-w-0">
-                            <span className="text-lg select-none shrink-0">{conv.partnerAvatar}</span>
+                            <AvatarView avatar={conv.partnerAvatar} nickname={conv.partnerNickname} className="w-6 h-6 text-xs shrink-0" />
                             <span className="font-semibold text-xs text-white truncate">
                               {conv.partnerNickname}
                             </span>

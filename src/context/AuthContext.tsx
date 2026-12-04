@@ -22,6 +22,7 @@ interface AuthContextType {
   revoke18: () => void;
   setNickname: (nickname: string) => Promise<{ success: boolean; error?: string }>;
   setAvatar: (avatar: string) => Promise<{ success: boolean; error?: string }>;
+  uploadAvatar: (file: File) => Promise<{ success: boolean; error?: string }>;
   loginGuest: (nickname?: string, lang?: AppLanguage, gender?: string, ageDeclarationAccepted?: boolean) => Promise<{ success: boolean; error?: string }>;
   loginWithAccount: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
   registerWithAccount: (
@@ -486,6 +487,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: true };
   };
 
+  const uploadAvatar = async (file: File): Promise<{ success: boolean; error?: string }> => {
+    let res: { success: boolean; avatarUrl?: string; error?: string };
+    if (user.isGuest) {
+      res = await guestSessionService.uploadAvatar(file);
+    } else {
+      res = await authService.uploadAvatar(file);
+    }
+    if (!res.success || !res.avatarUrl) {
+      return { success: false, error: res.error || 'Failed to upload profile picture.' };
+    }
+    setUser((prev) => ({ ...prev, avatar: res.avatarUrl! }));
+    return { success: true };
+  };
+
   const loginGuest = async (
     nickname?: string,
     lang: AppLanguage = 'en',
@@ -764,6 +779,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         revoke18,
         setNickname,
         setAvatar,
+        uploadAvatar,
         loginGuest,
         loginWithAccount,
         registerWithAccount,

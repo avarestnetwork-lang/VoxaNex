@@ -11,6 +11,7 @@ import { BlockedUserEntry, UserConnection } from '../types';
 import {
   User,
   Settings,
+  Shield,
   ShieldCheck,
   ShieldAlert,
   Bell,
@@ -31,10 +32,11 @@ import {
   Heart,
   LogOut,
   ArrowRight,
-  Shield,
   Clock,
   ExternalLink,
+  Upload,
 } from 'lucide-react';
+import { AvatarView } from '../components/common/AvatarView';
 
 const INTERESTS_OPTIONS = [
   'Bangla Chat',
@@ -59,6 +61,7 @@ export const MemberDashboardPage: React.FC = () => {
     hasActiveSession,
     is18Verified,
     setAvatar,
+    uploadAvatar,
     updatePreferences,
     logout,
     deleteAccount,
@@ -94,6 +97,8 @@ export const MemberDashboardPage: React.FC = () => {
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const avatarFileInputRef = useRef<HTMLInputElement>(null);
 
   // Blocked users & connections
   const [blockedUsers, setBlockedUsers] = useState<BlockedUserEntry[]>([]);
@@ -353,6 +358,40 @@ export const MemberDashboardPage: React.FC = () => {
     }
   };
 
+  const handleCustomAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      setAvatarError('File exceeds 5 MB size limit.');
+      return;
+    }
+
+    setUploadingAvatar(true);
+    setAvatarError(null);
+    setValidationError(null);
+    setSaveSuccess(false);
+    if (saveSuccessTimerRef.current) {
+      clearTimeout(saveSuccessTimerRef.current);
+      saveSuccessTimerRef.current = null;
+    }
+
+    try {
+      const res = await uploadAvatar(file);
+      if (!res.success) {
+        setAvatarError(res.error || 'Failed to upload profile picture.');
+        return;
+      }
+      setAvatarModalOpen(false);
+      setSaveSuccess(true);
+      saveSuccessTimerRef.current = setTimeout(() => setSaveSuccess(false), 2500);
+    } catch {
+      setAvatarError('Unexpected error uploading profile picture. Please try again.');
+    } finally {
+      setUploadingAvatar(false);
+      if (avatarFileInputRef.current) avatarFileInputRef.current.value = '';
+    }
+  };
+
   const handleUnblock = async (targetId: string) => {
     await safetyService.toggleBlockUser({
       blockerId: user.id,
@@ -522,10 +561,10 @@ export const MemberDashboardPage: React.FC = () => {
                   setAvatarError(null);
                   setAvatarModalOpen(true);
                 }}
-                className="w-20 h-20 rounded-2xl bg-gradient-to-tr from-rose-500 to-orange-400 flex items-center justify-center text-4xl shadow-md cursor-pointer group-hover:scale-105 transition-transform"
+                className="w-20 h-20 rounded-2xl overflow-hidden flex items-center justify-center text-4xl shadow-md cursor-pointer group-hover:scale-105 transition-transform"
                 title="Click to change avatar"
               >
-                {user.avatar || '⚡'}
+                <AvatarView avatar={user.avatar} nickname={user.nickname} className="w-full h-full text-4xl" />
               </div>
               <button
                 type="button"
@@ -764,9 +803,7 @@ export const MemberDashboardPage: React.FC = () => {
                   Preferred Avatar
                 </label>
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-orange-100 dark:bg-orange-950/60 flex items-center justify-center text-xl font-bold">
-                    {user.avatar || '⚡'}
-                  </div>
+                  <AvatarView avatar={user.avatar} nickname={user.nickname} className="w-10 h-10 rounded-xl text-xl font-bold" />
                   <Button
                     type="button"
                     variant="secondary"
@@ -1179,12 +1216,40 @@ export const MemberDashboardPage: React.FC = () => {
               <span>{avatarError}</span>
             </div>
           )}
-          <div className="grid grid-cols-4 sm:grid-cols-6 gap-3 py-4">
+          {/* Custom Picture Upload */}
+          <div className="pt-2 pb-3 border-b border-slate-200 dark:border-slate-800">
+            <input
+              ref={avatarFileInputRef}
+              type="file"
+              accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif"
+              onChange={handleCustomAvatarUpload}
+              className="hidden"
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="w-full flex items-center justify-center gap-1.5"
+              disabled={uploadingAvatar || saving}
+              onClick={() => avatarFileInputRef.current?.click()}
+            >
+              <Upload className="w-4 h-4 text-cyan-500" />
+              <span>{uploadingAvatar ? 'Uploading Picture...' : 'Upload Profile Picture (JPG, PNG, WebP)'}</span>
+            </Button>
+            <span className="text-[10px] text-slate-500 text-center block mt-1">
+              Maximum file size: 5 MB
+            </span>
+          </div>
+
+          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 pt-3">
+            Or Choose Emoji Avatar
+          </div>
+          <div className="grid grid-cols-4 sm:grid-cols-6 gap-3 py-3">
             {GUEST_AVATARS.map((av) => (
               <button
                 type="button"
                 key={av}
-                disabled={saving}
+                disabled={saving || uploadingAvatar}
                 onClick={() => handleSelectAvatar(av)}
                 className={`w-14 h-14 rounded-2xl text-2xl flex items-center justify-center transition-all cursor-pointer disabled:opacity-50 ${
                   user.avatar === av

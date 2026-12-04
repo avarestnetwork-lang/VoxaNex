@@ -12,6 +12,7 @@ import {
 import { useRouter } from '../../context/RouterContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { useAuth } from '../../context/AuthContext';
+import { AvatarView } from '../common/AvatarView';
 
 export const Navbar: React.FC = () => {
   const { currentRoute, navigate } = useRouter();

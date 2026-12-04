@@ -939,6 +939,44 @@ export const authService = {
   },
 
   /**
+   * Upload custom profile picture for authenticated member
+   */
+  async uploadAvatar(file: File): Promise<{ success: boolean; avatarUrl?: string; error?: string }> {
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return { success: false, error: 'Database service is unavailable.' };
+    }
+
+    try {
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token;
+      if (sessionError || !token) {
+        return { success: false, error: 'Authentication required: No active member session found.' };
+      }
+
+      const formData = new FormData();
+      formData.append('file', file);
+
+      const res = await fetch('/api/profile/avatar/upload', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+        },
+        body: formData,
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Failed to upload profile picture.' };
+      }
+
+      return { success: true, avatarUrl: data.avatarUrl };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Network error uploading profile picture.' };
+    }
+  },
+
+  /**
    * Account deletion workflow foundation
    */
   async requestAccountDeletion(): Promise<{ success: boolean; message: string }> {
