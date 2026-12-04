@@ -105,7 +105,7 @@ export const videoPlatformService = {
       return {
         ok: false,
         status: 401,
-        error: 'Please sign in or enter as an 18+ verified guest to submit a video report.',
+        error: 'Please sign in or enter as an 18+ confirmed guest to submit a video report.',
       };
     }
     return fetchJson(`/api/videos/${encodeURIComponent(params.videoId)}/report`, {
@@ -137,7 +137,7 @@ export const videoPlatformService = {
       return {
         ok: false,
         status: 401,
-        error: 'Please sign in or enter as an 18+ verified guest to upload videos.',
+        error: 'Please sign in or enter as an 18+ confirmed guest to upload videos.',
       };
     }
 

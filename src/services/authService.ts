@@ -239,10 +239,12 @@ export const authService = {
     password: string,
     nickname: string,
     gender: string = 'prefer_not_to_say',
-    languagePref: AppLanguage = 'en'
+    languagePref: AppLanguage = 'en',
+    ageDeclarationAccepted: boolean = false
   ): Promise<AuthResponse> {
     const supabase = getSupabaseClient();
     const sanitizedNick = nickname.trim().slice(0, 32) || email.split('@')[0] || 'User';
+    const hasAccepted18 = Boolean(ageDeclarationAccepted);
 
     if (!supabase) {
       // Offline / Local Simulation Mode fallback
@@ -253,7 +255,8 @@ export const authService = {
         gender: gender as any,
         isGuest: false,
         is18Verified: false,
-        verificationMethod: 'pending',
+        ageDeclarationAccepted: hasAccepted18,
+        verificationMethod: hasAccepted18 ? 'self_declaration' : 'pending',
         avatar: '🛡️',
         languagePreference: languagePref,
         safeFilterEnabled: true,
@@ -276,6 +279,7 @@ export const authService = {
             nickname: sanitizedNick,
             avatar_url: '🛡️',
             gender,
+            ...(hasAccepted18 ? { ageDeclarationAccepted: true } : {}),
           },
         },
       });
@@ -299,9 +303,22 @@ export const authService = {
         };
       }
 
+      const authUserWithDeclaration = hasAccepted18
+        ? {
+            ...data.user,
+            user_metadata: {
+              ...(data.user.user_metadata || {}),
+              ageDeclarationAccepted: true,
+            },
+          }
+        : data.user;
+
       // Fetch actual database record strictly without presentation fallback (requireDatabaseRecord = true)
-      const profile = await this.getProfile(data.user.id, data.user, true);
+      const profile = await this.getProfile(data.user.id, authUserWithDeclaration, true);
       if (profile) {
+        if (profile.ageDeclarationAccepted) {
+          persistMemberAgeDeclaration(profile.id, true);
+        }
         return { success: true, user: profile, profileConfirmed: true };
       }
 
@@ -392,6 +409,70 @@ export const authService = {
       } catch {
         // Best-effort cleanup after confirmed password update
       }
+    }
+  },
+
+  /**
+   * Persist self-declared 18+ age declaration status in Supabase Auth user_metadata
+   * so members confirm once and retain that declaration across sessions and devices.
+   * Never sets trusted third-party verification flags (is_18_verified / is18Verified).
+   */
+  async updateAgeDeclarationPreference(accepted: boolean): Promise<{ success: boolean; error?: string }> {
+    const supabase = getSupabaseClient();
+    const nextAccepted = Boolean(accepted);
+    if (!supabase) {
+      return { success: true };
+    }
+
+    try {
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      const sessionUser = sessionData?.session?.user;
+      if (sessionError || !sessionUser?.id) {
+        return {
+          success: false,
+          error: 'Authentication required: No active member session found. Please sign in again.',
+        };
+      }
+
+      if (nextAccepted && sessionUser.user_metadata?.ageDeclarationAccepted === true) {
+        persistMemberAgeDeclaration(sessionUser.id, true);
+        return { success: true };
+      }
+
+      if (typeof supabase.auth?.updateUser !== 'function') {
+        return {
+          success: false,
+          error: 'Account metadata service is unavailable. Could not persist 18+ declaration.',
+        };
+      }
+
+      const { data: updateData, error: updateError } = await supabase.auth.updateUser({
+        data: {
+          ageDeclarationAccepted: nextAccepted,
+        },
+      });
+
+      if (updateError) {
+        return {
+          success: false,
+          error: sanitizeAuthError(updateError),
+        };
+      }
+
+      if (updateData?.user?.id && updateData.user.id !== sessionUser.id) {
+        return {
+          success: false,
+          error: 'Authentication mismatch while saving 18+ age declaration.',
+        };
+      }
+
+      persistMemberAgeDeclaration(sessionUser.id, nextAccepted);
+      return { success: true };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: sanitizeAuthError(err),
+      };
     }
   },
 
@@ -622,7 +703,10 @@ export const authService = {
 
       // Get metadata from authUser if provided, or try to fetch current authenticated user
       let metadata = authUser?.user_metadata || {};
-      if (!metadata?.gender && typeof supabase.auth?.getUser === 'function') {
+      if (
+        (!metadata?.gender || metadata?.ageDeclarationAccepted === undefined) &&
+        typeof supabase.auth?.getUser === 'function'
+      ) {
         try {
           const { data: userRes } = await supabase.auth.getUser();
           if (userRes?.user?.id === userId && userRes.user.user_metadata) {
@@ -633,11 +717,17 @@ export const authService = {
         }
       }
 
+      const hasMetadataDeclaration =
+        metadata?.ageDeclarationAccepted !== undefined
+          ? Boolean(metadata.ageDeclarationAccepted)
+          : authUser?.user_metadata?.ageDeclarationAccepted !== undefined
+          ? Boolean(authUser.user_metadata.ageDeclarationAccepted)
+          : undefined;
+
       const restoredAgeDeclaration =
-        !requireDatabaseRecord &&
-        (getPersistedMemberAgeDeclaration(userId) ||
-          Boolean(metadata?.ageDeclarationAccepted) ||
-          Boolean(authUser?.user_metadata?.ageDeclarationAccepted));
+        hasMetadataDeclaration !== undefined
+          ? hasMetadataDeclaration
+          : !requireDatabaseRecord && getPersistedMemberAgeDeclaration(userId);
 
       if (error) {
         // Detailed logging for PostgREST errors (e.g. PGRST205 / 404)
@@ -691,6 +781,12 @@ export const authService = {
           // Best-effort local sign-out for deactivated/banned accounts
         }
         return null;
+      }
+
+      if (hasMetadataDeclaration !== undefined) {
+        persistMemberAgeDeclaration(data.id, hasMetadataDeclaration);
+      } else if (restoredAgeDeclaration) {
+        persistMemberAgeDeclaration(data.id, true);
       }
 
       const isDb18Verified = Boolean(data.is_18_verified);

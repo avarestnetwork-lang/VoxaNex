@@ -42,7 +42,11 @@ export const VideoDashboardShell: React.FC<VideoDashboardShellProps> = ({
   children,
 }) => {
   const { navigate } = useRouter();
-  const { user, hasActiveSession, is18Verified } = useAuth();
+  const { user, hasActiveSession, is18Verified, ageDeclarationAccepted } = useAuth();
+  const isTrusted18Verified = Boolean(is18Verified || user?.is18Verified);
+  const hasAdultDeclaration = Boolean(
+    isTrusted18Verified || ageDeclarationAccepted || user?.ageDeclarationAccepted
+  );
   const { language, setLanguage } = useLanguage();
   const { resolvedTheme, setTheme } = useTheme();
   const { totalUnreadCount } = usePrivateChat();
@@ -297,8 +301,11 @@ export const VideoDashboardShell: React.FC<VideoDashboardShellProps> = ({
 
             {hasActiveSession ? (
               <div className="flex items-center gap-2">
-                {is18Verified && (
-                  <span className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 text-[11px] font-semibold">
+                {hasAdultDeclaration && (
+                  <span
+                    title={isTrusted18Verified ? '18+ Verified Account' : '18+ Age Declaration Active'}
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 text-[11px] font-semibold"
+                  >
                     <ShieldCheck className="w-3 h-3" />
                     <span>18+</span>
                   </span>

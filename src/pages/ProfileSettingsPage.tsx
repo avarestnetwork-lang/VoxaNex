@@ -44,7 +44,11 @@ const INTERESTS_OPTIONS = [
 export const ProfileSettingsPage: React.FC = () => {
   const { navigate } = useRouter();
   const { language, setLanguage, t } = useLanguage();
-  const { user, is18Verified, setAvatar, updatePreferences, logout, deleteAccount } = useAuth();
+  const { user, is18Verified, ageDeclarationAccepted, setAvatar, updatePreferences, logout, deleteAccount } = useAuth();
+  const isTrusted18Verified = Boolean(is18Verified || user?.is18Verified);
+  const hasAdultDeclaration = Boolean(
+    isTrusted18Verified || ageDeclarationAccepted || user?.ageDeclarationAccepted
+  );
 
   const [activeTab, setActiveTab] = useState<'profile' | 'privacy' | 'blocked' | 'connections'>('profile');
 
@@ -408,16 +412,21 @@ export const ProfileSettingsPage: React.FC = () => {
             {/* 18+ Status in Profile */}
             <div className="pt-3 border-t border-slate-800/80 space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-300">Adult (18+) Gate:</span>
-                {is18Verified ? (
+                <span className="font-semibold text-slate-300">Adult (18+) Access:</span>
+                {isTrusted18Verified ? (
                   <span className="text-emerald-400 flex items-center gap-1 font-mono">
                     <ShieldCheck className="w-3.5 h-3.5" />
                     <span>Verified</span>
                   </span>
+                ) : hasAdultDeclaration ? (
+                  <span className="text-cyan-400 flex items-center gap-1 font-mono">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>18+ Confirmed</span>
+                  </span>
                 ) : (
                   <span className="text-slate-400 flex items-center gap-1 font-mono">
                     <ShieldAlert className="w-3.5 h-3.5" />
-                    <span>Unverified</span>
+                    <span>Not Confirmed</span>
                   </span>
                 )}
               </div>
@@ -426,7 +435,7 @@ export const ProfileSettingsPage: React.FC = () => {
                 onClick={() => navigate('/age-gate')}
                 className="text-[11px] text-cyan-400 hover:underline block text-left"
               >
-                {is18Verified ? 'Review or Revoke 18+ Access' : 'Verify Adult Access'}
+                {hasAdultDeclaration ? 'Review or Revoke 18+ Declaration' : 'Confirm 18+ Access'}
               </button>
             </div>
           </div>

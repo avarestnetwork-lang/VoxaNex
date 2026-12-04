@@ -28,7 +28,8 @@ interface AuthContextType {
     email: string,
     password: string,
     nickname: string,
-    gender?: string
+    gender?: string,
+    ageDeclarationAccepted?: boolean
   ) => Promise<{ success: boolean; error?: string; requiresEmailConfirmation?: boolean; message?: string }>;
   requestPasswordReset: (email: string) => Promise<{ success: boolean; error?: string }>;
   passwordRecoveryStatus: PasswordRecoveryStatus;
@@ -412,14 +413,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!current.id) {
       return { success: false, error: 'No active authenticated member session found.' };
     }
-    persistMemberAgeDeclaration(current.id, Boolean(accepted));
+
+    const nextAccepted = Boolean(accepted);
+    const persistRes = await authService.updateAgeDeclarationPreference(nextAccepted);
+    if (!persistRes.success) {
+      return {
+        success: false,
+        error: persistRes.error || 'Failed to save 18+ age declaration.',
+      };
+    }
+
+    persistMemberAgeDeclaration(current.id, nextAccepted);
     setUser((prev) => {
       const next: UserProfile = {
         ...prev,
-        ageDeclarationAccepted: Boolean(accepted),
+        ageDeclarationAccepted: nextAccepted,
         verificationMethod: prev.is18Verified
           ? prev.verificationMethod
-          : accepted
+          : nextAccepted
           ? ('self_declaration' as const)
           : ('pending' as const),
       };
@@ -501,6 +512,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isGuest: true,
         is18Verified: false,
         ageDeclarationAccepted: Boolean(res.session.ageDeclarationAccepted),
+        verificationMethod: res.session.ageDeclarationAccepted ? 'self_declaration' : 'pending',
         avatar: res.session.avatar,
         gender: (res.session.gender ?? gender) as UserGender,
         languagePreference: res.session.languagePref,
@@ -523,6 +535,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           isGuest: true,
           is18Verified: false,
           ageDeclarationAccepted: Boolean(ageDeclarationAccepted),
+          verificationMethod: ageDeclarationAccepted ? 'self_declaration' : 'pending',
           avatar: chosenAvatar,
           gender: gender as UserGender,
           languagePreference: lang,
@@ -554,14 +567,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: false, error: res.error || 'Authentication failed' };
   };
 
-  const registerWithAccount = async (email: string, password: string, nickname: string, gender?: string) => {
+  const registerWithAccount = async (
+    email: string,
+    password: string,
+    nickname: string,
+    gender?: string,
+    ageDeclarationAccepted: boolean = false
+  ) => {
     isRecoveryModeRef.current = false;
-    const res = await authService.register(email, password, nickname, gender, user.languagePreference);
+    const res = await authService.register(
+      email,
+      password,
+      nickname,
+      gender,
+      user.languagePreference,
+      Boolean(ageDeclarationAccepted)
+    );
     if (res.success) {
       if (res.user) {
         ++restoreSeqRef.current;
-        latestUserRef.current = res.user;
-        setUser(res.user);
+        const acceptedDeclaration = Boolean(ageDeclarationAccepted || res.user.ageDeclarationAccepted);
+        const nextUser: UserProfile = acceptedDeclaration
+          ? {
+              ...res.user,
+              ageDeclarationAccepted: true,
+              verificationMethod: res.user.is18Verified ? res.user.verificationMethod : 'self_declaration',
+            }
+          : res.user;
+        if (nextUser.ageDeclarationAccepted && nextUser.id) {
+          persistMemberAgeDeclaration(nextUser.id, true);
+        }
+        latestUserRef.current = nextUser;
+        setUser(nextUser);
         setHasActiveSession(true);
       }
       return {

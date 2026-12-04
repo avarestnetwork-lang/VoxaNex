@@ -41,7 +41,11 @@ const CATEGORY_ARTWORK: Record<string, string> = {
 export const VideoGalleryPage: React.FC = () => {
   const { navigate } = useRouter();
   const { language } = useLanguage();
-  const { hasActiveSession, is18Verified, confirmAgeDeclaration } = useAuth();
+  const { user, hasActiveSession, is18Verified, ageDeclarationAccepted, confirmAgeDeclaration } = useAuth();
+  const isTrusted18Verified = Boolean(is18Verified || user?.is18Verified);
+  const hasAdultDeclaration = Boolean(
+    isTrusted18Verified || ageDeclarationAccepted || user?.ageDeclarationAccepted
+  );
 
   const [trendingVideos, setTrendingVideos] = useState<VideoItem[]>([]);
   const [latestVideos, setLatestVideos] = useState<VideoItem[]>([]);
@@ -93,16 +97,24 @@ export const VideoGalleryPage: React.FC = () => {
       navigate('/user/guest-entry');
       return;
     }
-    if (confirmAgeDeclaration && !is18Verified) {
+    if (hasAdultDeclaration) {
+      setAgeNoticeMessage(
+        isTrusted18Verified
+          ? 'Your account already holds 18+ verified access.'
+          : 'Your active session already has 18+ age confirmation enabled.'
+      );
+      return;
+    }
+    if (confirmAgeDeclaration) {
       const res = await confirmAgeDeclaration(true);
       setAgeNoticeMessage(
         res.success
-          ? '18+ age verification confirmed for this session.'
+          ? '18+ age declaration confirmed for this session.'
           : res.error || 'Unable to confirm 18+ status right now.'
       );
       return;
     }
-    setAgeNoticeMessage('Your account already holds 18+ verified access.');
+    setAgeNoticeMessage('Unable to confirm 18+ status right now.');
   };
 
   const rightSidebar = (
@@ -165,7 +177,7 @@ export const VideoGalleryPage: React.FC = () => {
         </div>
         <h3 className="text-base font-bold text-white mb-1.5">Share with ChatLustora</h3>
         <p className="text-xs text-[#B3B8C8] leading-relaxed mb-4">
-          Registered members and verified 18+ guests can upload original MP4 or WebM videos for Admin review and community streaming.
+          Registered members and 18+ confirmed guests can upload original MP4 or WebM videos for Admin review and community streaming.
         </p>
         <button
           type="button"
@@ -269,18 +281,29 @@ export const VideoGalleryPage: React.FC = () => {
               </button>
             </div>
             <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px] text-[#9CA3B5]">
-              <button
-                type="button"
-                onClick={handleAgeAssuranceClick}
-                className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>
-                  {is18Verified
-                    ? '18+ Verified Session Active'
-                    : 'Confirm 18+ Age Verification'}
+              {hasAdultDeclaration ? (
+                <span className="inline-flex items-center gap-1.5 text-emerald-400 font-semibold">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>
+                    {isTrusted18Verified
+                      ? '18+ Verified Account Active'
+                      : '18+ Age Confirmation Active'}
+                  </span>
                 </span>
-              </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleAgeAssuranceClick}
+                  className="inline-flex items-center gap-1.5 text-amber-300 hover:text-emerald-300 font-semibold cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>
+                    {hasActiveSession
+                      ? 'Confirm 18+ Eligibility'
+                      : 'Sign In or Confirm 18+ Eligibility'}
+                  </span>
+                </button>
+              )}
               {ageNoticeMessage && <span className="text-slate-300">{ageNoticeMessage}</span>}
             </div>
           </div>

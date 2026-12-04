@@ -239,7 +239,7 @@ export const GuestEntryPage: React.FC = () => {
     setAccountNotice(null);
     try {
       if (activeTab === 'register') {
-        const res = await registerWithAccount(email, password, accountNickname.trim(), gender);
+        const res = await registerWithAccount(email, password, accountNickname.trim(), gender, adultConfirmed);
         if (!res.success) {
           setAccountError(res.error || 'Registration failed');
           setLoading(false);
@@ -258,6 +258,10 @@ export const GuestEntryPage: React.FC = () => {
           setActiveTab('login');
           return;
         }
+
+        if (adultConfirmed) {
+          verify18();
+        }
       } else {
         const res = await loginWithAccount(email, password);
         if (!res.success) {
@@ -265,10 +269,24 @@ export const GuestEntryPage: React.FC = () => {
           setLoading(false);
           return;
         }
-      }
 
-      if (adultConfirmed) {
-        verify18();
+        if (adultConfirmed) {
+          if (confirmAgeDeclaration) {
+            const confirmRes = await confirmAgeDeclaration(true);
+            if (!confirmRes.success) {
+              setAccountError(
+                confirmRes.error ||
+                  (language === 'bn'
+                    ? '১৮+ বয়স নিশ্চিতকরণ সংরক্ষণ করতে ব্যর্থ হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+                    : 'Failed to save 18+ age declaration. Please try again.')
+              );
+              setLoading(false);
+              return;
+            }
+          } else {
+            verify18();
+          }
+        }
       }
 
       setLoading(false);
@@ -378,6 +396,27 @@ export const GuestEntryPage: React.FC = () => {
     } else {
       navigate('/user/dashboard');
     }
+  };
+
+  const handleRevokeAgeDeclaration = async () => {
+    setGuestError(null);
+    if (confirmAgeDeclaration) {
+      setLoading(true);
+      const res = await confirmAgeDeclaration(false);
+      setLoading(false);
+      if (!res.success) {
+        setGuestError(
+          res.error ||
+            (language === 'bn'
+              ? '১৮+ ঘোষণা বাতিল করতে ব্যর্থ হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+              : 'Failed to revoke 18+ age declaration. Please try again.')
+        );
+        return;
+      }
+    } else {
+      revoke18();
+    }
+    setAdultConfirmed(false);
   };
 
   if (isLoading) {
@@ -508,6 +547,11 @@ export const GuestEntryPage: React.FC = () => {
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>Your active session already has 18+ age confirmation enabled.</span>
               </div>
+              {guestError && (
+                <div className="p-3 rounded-lg bg-rose-950/40 border border-rose-900 text-xs text-rose-300">
+                  {guestError}
+                </div>
+              )}
               <div className="flex flex-wrap gap-3">
                 <Button type="button" variant="primary" size="sm" onClick={() => navigate('/rooms')}>
                   Browse Public Rooms
@@ -515,8 +559,14 @@ export const GuestEntryPage: React.FC = () => {
                 <Button type="button" variant="secondary" size="sm" onClick={() => navigate('/user/dashboard')}>
                   Go to Dashboard
                 </Button>
-                <Button type="button" variant="outline" size="sm" onClick={() => revoke18()}>
-                  Revoke 18+ Declaration
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loading}
+                  onClick={handleRevokeAgeDeclaration}
+                >
+                  {loading ? 'Revoking...' : 'Revoke 18+ Declaration'}
                 </Button>
               </div>
             </div>

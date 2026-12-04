@@ -105,7 +105,10 @@ async function readVideoDurationSeconds(file: File): Promise<number> {
 
 export const VideoUploadPage: React.FC = () => {
   const { navigate } = useRouter();
-  const { hasActiveSession, is18Verified, confirmAgeDeclaration } = useAuth();
+  const { user, hasActiveSession, is18Verified, ageDeclarationAccepted, confirmAgeDeclaration } = useAuth();
+  const hasAdultDeclaration = Boolean(
+    is18Verified || user?.is18Verified || ageDeclarationAccepted || user?.ageDeclarationAccepted
+  );
 
   const [categories, setCategories] = useState<VideoCategory[]>([]);
   const [maxUploadMb, setMaxUploadMb] = useState<number>(100);
@@ -124,6 +127,30 @@ export const VideoUploadPage: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [submittedVideo, setSubmittedVideo] = useState<VideoItem | null>(null);
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [isConfirmingAge, setIsConfirmingAge] = useState<boolean>(false);
+  const [ageConfirmationError, setAgeConfirmationError] = useState<string>('');
+
+  const handleConfirmAgeDeclaration = async () => {
+    setAgeConfirmationError('');
+    setErrorMessage('');
+    if (!confirmAgeDeclaration) {
+      setAgeConfirmationError('Unable to confirm 18+ age declaration right now. Please refresh and try again.');
+      return;
+    }
+    setIsConfirmingAge(true);
+    try {
+      const res = await confirmAgeDeclaration(true);
+      if (!res.success) {
+        setAgeConfirmationError(
+          res.error || 'Failed to confirm 18+ age declaration. Please try again.'
+        );
+      }
+    } catch {
+      setAgeConfirmationError('Failed to confirm 18+ age declaration. Please try again.');
+    } finally {
+      setIsConfirmingAge(false);
+    }
+  };
 
   const loadContextData = async () => {
     const [catRes, adRes] = await Promise.all([
@@ -274,9 +301,9 @@ export const VideoUploadPage: React.FC = () => {
         {!hasActiveSession ? (
           <div className="bg-[#111319] border border-[#1F222C] rounded-2xl p-8 text-center space-y-4">
             <ShieldCheck className="w-12 h-12 text-[#ED1670] mx-auto" />
-            <h1 className="text-xl font-bold text-white">Sign In or Verify 18+ Guest Access to Upload</h1>
+            <h1 className="text-xl font-bold text-white">Sign In or Use an 18+ Guest Session to Upload</h1>
             <p className="text-xs text-[#9CA3B5] max-w-md mx-auto">
-              Only verified Registered Members and 18+ signed Guest accounts can upload videos to ChatLustora. All submissions require Administrator approval before publishing.
+              Only Registered Members and 18+ declared Guest accounts can upload videos to ChatLustora. All submissions require Administrator approval before publishing.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               <button
@@ -295,24 +322,29 @@ export const VideoUploadPage: React.FC = () => {
               </button>
             </div>
           </div>
-        ) : !is18Verified ? (
+        ) : !hasAdultDeclaration ? (
           <div className="bg-[#111319] border border-[#1F222C] rounded-2xl p-8 text-center space-y-4">
             <ShieldCheck className="w-12 h-12 text-[#ED1670] mx-auto" />
-            <h1 className="text-xl font-bold text-white">18+ Age Verification Required</h1>
+            <h1 className="text-xl font-bold text-white">18+ Age Confirmation Required</h1>
             <p className="text-xs text-[#9CA3B5] max-w-md mx-auto">
-              Confirm that you are at least 18 years old to unlock Video Platform uploads.
+              Confirm via self-declaration that you are at least 18 years old to unlock Video Platform uploads.
             </p>
+            {ageConfirmationError && (
+              <div
+                role="alert"
+                className="max-w-md mx-auto p-3.5 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center gap-2 text-left"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{ageConfirmationError}</span>
+              </div>
+            )}
             <button
               type="button"
-              onClick={async () => {
-                if (confirmAgeDeclaration) {
-                  const res = await confirmAgeDeclaration(true);
-                  if (!res.success) setErrorMessage(res.error || 'Failed to verify 18+ status.');
-                }
-              }}
-              className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer"
+              disabled={isConfirmingAge}
+              onClick={handleConfirmAgeDeclaration}
+              className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
             >
-              Confirm 18+ Verification
+              {isConfirmingAge ? 'Confirming 18+ Declaration...' : 'Confirm I Am 18+ (Self-Declaration)'}
             </button>
           </div>
         ) : (
