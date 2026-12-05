@@ -74,8 +74,12 @@ interface RouterContextType {
 
 const RouterContext = createContext<RouterContextType | undefined>(undefined);
 
-function parsePath(pathname: string, searchStr?: string): { route: AppRoute; params: Record<string, string> } {
-  let path = (pathname || '').split(/[?#]/)[0];
+function parsePath(rawTarget: string, searchStr?: string): { route: AppRoute; params: Record<string, string> } {
+  const withoutHash = (rawTarget || '').split('#')[0];
+  const qIdx = withoutHash.indexOf('?');
+  let path = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const inlineSearch = qIdx >= 0 ? withoutHash.slice(qIdx) : '';
+
   if (!path || path === '' || path === '/') {
     path = '/';
   } else if (path.endsWith('/')) {
@@ -83,9 +87,12 @@ function parsePath(pathname: string, searchStr?: string): { route: AppRoute; par
   }
 
   const queryParams: Record<string, string> = {};
-  const search = searchStr || (typeof window !== 'undefined' ? window.location.search : '');
-  if (search) {
-    const sp = new URLSearchParams(search);
+  const effectiveSearch =
+    searchStr !== undefined
+      ? searchStr
+      : inlineSearch || (typeof window !== 'undefined' && window.location.pathname === path ? window.location.search : '');
+  if (effectiveSearch) {
+    const sp = new URLSearchParams(effectiveSearch);
     sp.forEach((val, key) => {
       queryParams[key] = val;
     });
@@ -140,12 +147,22 @@ function parsePath(pathname: string, searchStr?: string): { route: AppRoute; par
   if (path === '/videos') return { route: '/videos', params: queryParams };
   if (path === '/videos/upload') return { route: '/videos/upload', params: queryParams };
   if (path === '/videos/search') return { route: '/videos/search', params: queryParams };
+  if (path === '/videos/categories') return { route: '/videos/category', params: { ...queryParams, categorySlug: 'all' } };
+  if (path === '/videos/popular') return { route: '/videos/category', params: { ...queryParams, categorySlug: 'popular' } };
+  if (path === '/videos/newest') return { route: '/videos/category', params: { ...queryParams, categorySlug: 'newest' } };
+  if (path === '/videos/shorts') return { route: '/videos/category', params: { ...queryParams, categorySlug: 'shorts' } };
+  if (path === '/videos/top-rated') return { route: '/videos/category', params: { ...queryParams, categorySlug: 'top-rated' } };
+  if (path === '/videos/trending') return { route: '/videos/category', params: { ...queryParams, categorySlug: 'trending' } };
+  if (path.startsWith('/videos/tag/')) {
+    const tag = decodeURIComponent(path.replace('/videos/tag/', ''));
+    return { route: '/videos/search', params: { ...queryParams, tag } };
+  }
   if (path.startsWith('/videos/watch/')) {
     const videoId = path.replace('/videos/watch/', '');
     return { route: '/videos/watch', params: { ...queryParams, videoId } };
   }
   if (path.startsWith('/videos/category/')) {
-    const categorySlug = path.replace('/videos/category/', '');
+    const categorySlug = decodeURIComponent(path.replace('/videos/category/', ''));
     return { route: '/videos/category', params: { ...queryParams, categorySlug } };
   }
   if (path.startsWith('/videos/creator/')) {
@@ -230,7 +247,10 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     navigationType: NavigationType;
     navigationSeq: number;
   }>(() => {
-    const initial = typeof window !== 'undefined' ? window.location.pathname : '/';
+    const initial =
+      typeof window !== 'undefined'
+        ? `${window.location.pathname || '/'}${window.location.search || ''}`
+        : '/';
     const parsed = parsePath(initial);
     return {
       route: parsed.route,
@@ -270,8 +290,8 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (typeof window === 'undefined') return;
 
     const handlePopState = (event: PopStateEvent) => {
-      const current = window.location.pathname;
-      const parsed = parsePath(current);
+      const current = `${window.location.pathname || '/'}${window.location.search || ''}`;
+      const parsed = parsePath(current, window.location.search || '');
       const historyParams: Record<string, string> = {};
       if (event.state && typeof event.state === 'object') {
         for (const [key, val] of Object.entries(event.state as Record<string, unknown>)) {

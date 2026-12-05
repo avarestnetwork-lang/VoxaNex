@@ -15,7 +15,11 @@ import {
 } from './src/server/guestSessionManager';
 import { adminAuthMiddleware, parseCookies } from './src/server/adminAuthMiddleware';
 import { handleWorkerAdminGovernanceRoute, recordAdminAuditLog } from './src/lib/adminGovernance';
-import { handleAdminVideoPlatformRoute } from './src/lib/videoPlatformApi';
+import {
+  handleAdminVideoPlatformRoute,
+  handleDynamicSitemapRequest,
+  handlePublicVideoPlatformRoute,
+} from './src/lib/videoPlatformApi';
 import {
   registerRoomStream,
   registerConversationStream,
@@ -356,7 +360,8 @@ export function createExpressApp(dbEnvOverride?: {
       nickname: nickname.trim(),
       avatar: avatar || '⚡',
       languagePref: languagePref === 'bn' ? 'bn' : 'en',
-      is18Verified: Boolean(is18Verified),
+      // Guests never hold trusted third-party 18+ verification on session creation
+      is18Verified: false,
       ageDeclarationAccepted: Boolean(ageDeclarationAccepted ?? is18Verified),
       ipAddress,
       gender: gender || 'prefer_not_to_say',
@@ -373,7 +378,7 @@ export function createExpressApp(dbEnvOverride?: {
       nickname: result.session.nickname,
       avatar: result.session.avatar,
       language_pref: result.session.languagePref,
-      is_18_verified: Boolean(result.session.is18Verified),
+      is_18_verified: false,
       verified_at: null,
       expires_at: new Date(result.session.expiresAt).toISOString(),
       is_revoked: false,
@@ -984,11 +989,43 @@ export function createExpressApp(dbEnvOverride?: {
   // ---------------------------------------------------------------------------
 
   // Join Queue or Attempt Immediate Match
-  app.post('/api/matchmaking/join', (req, res) => {
-    const { userId, nickname, avatar, isGuest, languagePref, regionPool, interests, is18Verified } = req.body || {};
+  app.post('/api/matchmaking/join', async (req, res) => {
+    const { userId, nickname, avatar, isGuest, languagePref, regionPool, interests } = req.body || {};
 
     if (!userId || !nickname) {
       return res.status(400).json({ success: false, error: 'User ID and nickname are required.' });
+    }
+
+    let verifiedAdultStatus = false;
+    if (req.headers['authorization']) {
+      const authRes = await authenticateRequest(req, dbEnv);
+      if ('errorCode' in authRes) {
+        return res.status(authRes.errorCode).json({ success: false, error: authRes.error });
+      }
+      if (authRes.verifiedUserId !== userId) {
+        return res.status(403).json({ success: false, error: 'Identity mismatch.' });
+      }
+      if (authRes.isGuestCaller) {
+        verifiedAdultStatus = Boolean(authRes.guestSession?.ageDeclarationAccepted || authRes.guestSession?.is18Verified);
+      } else if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
+        try {
+          const profRes = await fetch(
+            `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authRes.verifiedUserId)}&select=is_18_verified`,
+            {
+              headers: {
+                apikey: dbEnv.supabaseServiceKey,
+                Authorization: `Bearer ${dbEnv.supabaseServiceKey}`,
+              },
+            }
+          );
+          if (profRes.ok) {
+            const rows: any = await profRes.json().catch(() => []);
+            verifiedAdultStatus = Boolean(Array.isArray(rows) && rows[0]?.is_18_verified === true);
+          }
+        } catch {
+          verifiedAdultStatus = false;
+        }
+      }
     }
 
     const result = joinMatchmakingQueue({
@@ -999,7 +1036,8 @@ export function createExpressApp(dbEnvOverride?: {
       languagePref: languagePref || 'all',
       regionPool: regionPool || 'bangladesh',
       interests: Array.isArray(interests) ? interests : [],
-      is18Verified: Boolean(is18Verified),
+      // Never trust unauthenticated client-submitted is18Verified flags
+      is18Verified: verifiedAdultStatus,
     });
 
     if (!result.success) {
@@ -1958,6 +1996,174 @@ export function createExpressApp(dbEnvOverride?: {
   app.all('/api/admin/videos/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/audit-logs*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
 
+  const bridgePublicVideoToExpress: express.RequestHandler = async (req, res, next) => {
+    try {
+      const host = (req.headers.host as string) || 'localhost:3000';
+      const targetUrl = new URL(req.originalUrl, `http://${host}`);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === 'string') headers.set(k, v);
+        else if (Array.isArray(v)) headers.set(k, v.join(', '));
+      }
+      const method = req.method.toUpperCase();
+      const hasBody = method !== 'GET' && method !== 'HEAD';
+      let webBody: BodyInit | undefined = undefined;
+      if (hasBody) {
+        if (Buffer.isBuffer(req.body)) {
+          webBody = new Uint8Array(req.body);
+        } else if (req.body !== undefined) {
+          webBody = JSON.stringify(req.body);
+        }
+      }
+      const webReq = new Request(targetUrl.toString(), {
+        method,
+        headers,
+        body: webBody,
+      });
+      const resolved = await handlePublicVideoPlatformRoute(webReq, targetUrl, {
+        baseSupabaseUrl,
+        supabaseServiceKey,
+        supabaseAnonKey,
+        isDevMode: process.env.NODE_ENV !== 'production',
+        env: process.env as Record<string, any>,
+        authenticateRequest: async (r) => {
+          const authHeader = r.headers.get('authorization');
+          const guestHeader = r.headers.get('x-guest-token') || undefined;
+          const syntheticExpressReq: any = {
+            headers: {
+              ...(authHeader ? { authorization: authHeader } : {}),
+            },
+          };
+          const authRes = await authenticateRequest(syntheticExpressReq, dbEnv, guestHeader);
+          if ('errorCode' in authRes) {
+            return {
+              errorResponse: new Response(JSON.stringify({ success: false, error: authRes.error }), {
+                status: authRes.errorCode,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+            };
+          }
+          if (authRes.isGuestCaller) {
+            return {
+              verifiedUserId: authRes.verifiedUserId,
+              isGuestCaller: true,
+              guestSession: authRes.guestSession,
+              memberAgeDeclarationAccepted: Boolean(authRes.guestSession?.ageDeclarationAccepted),
+              memberIs18Verified: false,
+            };
+          }
+          let memberAgeDeclarationAccepted = false;
+          let memberIs18Verified = false;
+          if (baseSupabaseUrl && supabaseServiceKey) {
+            try {
+              const profileRes = await fetch(
+                `${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authRes.verifiedUserId)}&select=is_18_verified`,
+                {
+                  headers: {
+                    apikey: supabaseServiceKey,
+                    Authorization: `Bearer ${supabaseServiceKey}`,
+                  },
+                }
+              );
+              if (profileRes.ok) {
+                const rows: any = await profileRes.json();
+                memberIs18Verified = Boolean(Array.isArray(rows) && rows[0]?.is_18_verified === true);
+              }
+              const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+              if (bearer && supabaseAnonKey) {
+                const userRes = await fetch(`${baseSupabaseUrl}/auth/v1/user`, {
+                  headers: {
+                    apikey: supabaseAnonKey,
+                    Authorization: `Bearer ${bearer}`,
+                  },
+                });
+                if (userRes.ok) {
+                  const userData: any = await userRes.json();
+                  memberAgeDeclarationAccepted = Boolean(
+                    userData?.user_metadata?.ageDeclarationAccepted === true ||
+                      userData?.user_metadata?.age_declaration_accepted === true
+                  );
+                }
+              }
+            } catch {
+              // Fail closed on verification
+            }
+          }
+          return {
+            verifiedUserId: authRes.verifiedUserId,
+            isGuestCaller: false,
+            memberAgeDeclarationAccepted,
+            memberIs18Verified,
+          };
+        },
+        enforceActiveAccountStanding: async () => ({ allowed: true }),
+        isAuthorizedForAdultRoom: (authResult) => {
+          if (authResult.isGuestCaller) {
+            return Boolean(authResult.guestSession?.ageDeclarationAccepted === true);
+          }
+          return Boolean(
+            authResult.memberAgeDeclarationAccepted === true || authResult.memberIs18Verified === true
+          );
+        },
+        checkAdminCookieOrHeader: async (r) => {
+          try {
+            const cookies = parseCookies(r.headers.get('cookie') || '');
+            const authH = r.headers.get('authorization');
+            const token =
+              cookies['admin_token'] || (authH && authH.startsWith('Bearer ') ? authH.slice(7).trim() : null);
+            const secret = process.env.JWT_SECRET;
+            if (!token || !secret) return null;
+            const decoded: any = jwt.verify(token, secret, {
+              algorithms: ['HS256'],
+              issuer: 'chatlustora-auth',
+              audience: 'chatlustora-admin',
+            });
+            if (decoded?.role === 'admin' || decoded?.role === 'super_admin') {
+              return String(decoded?.username || 'Admin');
+            }
+            return null;
+          } catch {
+            return null;
+          }
+        },
+      });
+      if (!resolved) return next();
+      resolved.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+      const buf = Buffer.from(await resolved.arrayBuffer());
+      res.status(resolved.status).send(buf);
+    } catch {
+      res.status(500).json({ success: false, error: 'Video platform endpoint failed.' });
+    }
+  };
+
+  app.all('/api/videos', bridgePublicVideoToExpress);
+  app.all('/api/videos/*', express.raw({ type: 'multipart/form-data', limit: '100mb' }), bridgePublicVideoToExpress);
+
+  app.get(['/sitemap.xml', '/sitemap-videos.xml'], async (req, res) => {
+    try {
+      const host = (req.headers.host as string) || 'localhost:3000';
+      const proto = (req.headers['x-forwarded-proto'] as string) || 'https';
+      const targetUrl = new URL(req.originalUrl, `${proto}://${host}`);
+      const webReq = new Request(targetUrl.toString(), { method: 'GET' });
+      const webRes = await handleDynamicSitemapRequest(targetUrl.pathname, {
+        baseSupabaseUrl,
+        supabaseServiceKey,
+      });
+      if (!webRes) {
+        return res.status(404).type('text/plain').send('Sitemap not found');
+      }
+      webRes.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+      const text = await webRes.text();
+      res.status(webRes.status).send(text);
+    } catch {
+      res.status(500).type('text/plain').send('Failed to generate sitemap');
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // PHASE 7: COMMUNITY FORUM ENDPOINTS
   // ---------------------------------------------------------------------------
@@ -2562,13 +2768,10 @@ async function startServer() {
     cleanupExpiredSessions();
   }, 15 * 60 * 1000);
 
-  // Serve static assets from public folder (logos, favicons, robots.txt, sitemap.xml, manifest.json)
+  // Serve static assets from public folder (logos, favicons, robots.txt, manifest.json)
   app.use(express.static(path.resolve(__dirname, 'public')));
   app.get('/robots.txt', (req, res) => {
     res.sendFile(path.resolve(__dirname, 'public', 'robots.txt'));
-  });
-  app.get('/sitemap.xml', (req, res) => {
-    res.type('application/xml').sendFile(path.resolve(__dirname, 'public', 'sitemap.xml'));
   });
   app.get('/ads.txt', (req, res) => {
     res.type('text/plain').sendFile(path.resolve(__dirname, 'public', 'ads.txt'));

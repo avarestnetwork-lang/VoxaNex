@@ -12,6 +12,7 @@ import { CentralizedAdCoordinator } from './components/ads/CentralizedAdCoordina
 import { FloatingChatManager } from './components/chat/FloatingChatManager';
 import { Navbar } from './components/layout/Navbar';
 import { Footer } from './components/layout/Footer';
+import { VideoPlatformFooter } from './components/video/VideoBrandLogo';
 import { BackToTop } from './components/ui/BackToTop';
 
 // Page Views
@@ -193,7 +194,7 @@ const AppRoutes: React.FC = () => {
     return (
       <div className="min-h-screen flex flex-col bg-[#090A0D] text-[#F3F4F6] antialiased overflow-x-clip max-w-full">
         <main className="flex-1 w-full">{renderCurrentPage()}</main>
-        <Footer />
+        <VideoPlatformFooter />
         <BackToTop />
         <CookieConsent />
       </div>

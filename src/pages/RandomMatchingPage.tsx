@@ -57,7 +57,7 @@ const AVAILABLE_INTERESTS = [
 export const RandomMatchingPage: React.FC = () => {
   const { navigate } = useRouter();
   const { language, t } = useLanguage();
-  const { user, is18Verified } = useAuth();
+  const { user, is18Verified, ageDeclarationAccepted } = useAuth();
   const { initiateCall } = useCall();
 
   // Lifecycle state: idle | waiting | matched | connected | disconnected
@@ -232,7 +232,8 @@ export const RandomMatchingPage: React.FC = () => {
       languagePref: prefLanguage,
       regionPool: regionPool,
       interests: selectedInterests,
-      is18Verified: is18Verified,
+      is18Verified: Boolean(is18Verified && !user.isGuest),
+      ageDeclarationAccepted: Boolean(is18Verified || ageDeclarationAccepted || user.ageDeclarationAccepted),
     });
 
     if (!joinResult.success) {

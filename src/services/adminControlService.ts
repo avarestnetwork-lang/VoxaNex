@@ -328,7 +328,22 @@ export const adminControlService = {
     });
   },
 
-  async updateVideo(videoId: string, payload: { isFeatured?: boolean; isTrending?: boolean; visibility?: string; categorySlug?: string; title?: string; description?: string }): Promise<AdminApiResult<{ video: any }>> {
+  async updateVideo(
+    videoId: string,
+    payload: {
+      isFeatured?: boolean;
+      isTrending?: boolean;
+      isShort?: boolean;
+      visibility?: string;
+      status?: 'pending_review' | 'published' | 'rejected' | 'takedown';
+      categorySlug?: string;
+      title?: string;
+      description?: string;
+      tags?: string[];
+      seoTitle?: string;
+      seoMetaDescription?: string;
+    }
+  ): Promise<AdminApiResult<{ video: any }>> {
     return adminFetch(`/api/admin/videos/${encodeURIComponent(videoId)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
@@ -354,6 +369,72 @@ export const adminControlService = {
     return adminFetch('/api/admin/videos/ad-settings', {
       method: 'POST',
       body: JSON.stringify(settings),
+    });
+  },
+
+  async getVideoPlatformSettings(): Promise<AdminApiResult<{ settings: any; schemaReady?: boolean }>> {
+    return adminFetch('/api/admin/videos/platform-settings');
+  },
+
+  async updateVideoPlatformSettings(settings: Record<string, any>): Promise<AdminApiResult<{ settings: any }>> {
+    return adminFetch('/api/admin/videos/platform-settings', {
+      method: 'POST',
+      body: JSON.stringify(settings),
+    });
+  },
+
+  async listVideoCategories(): Promise<AdminApiResult<{ categories: Array<any> }>> {
+    return adminFetch('/api/admin/videos/categories');
+  },
+
+  async createVideoCategory(payload: {
+    slug?: string;
+    name: string;
+    description?: string;
+    sortOrder?: number;
+    isActive?: boolean;
+  }): Promise<AdminApiResult<{ category: any }>> {
+    return adminFetch('/api/admin/videos/categories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateVideoCategory(
+    slug: string,
+    payload: {
+      name?: string;
+      description?: string;
+      sortOrder?: number;
+      isActive?: boolean;
+    }
+  ): Promise<AdminApiResult<{ category: any }>> {
+    return adminFetch(`/api/admin/videos/categories/${encodeURIComponent(slug)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteVideoCategory(slug: string, reassignTo: string = 'entertainment'): Promise<AdminApiResult<{ reassignedCount?: number }>> {
+    return adminFetch(`/api/admin/videos/categories/${encodeURIComponent(slug)}?reassignTo=${encodeURIComponent(reassignTo)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async listVideoTags(): Promise<AdminApiResult<{ tags: Array<any> }>> {
+    return adminFetch('/api/admin/videos/tags');
+  },
+
+  async createVideoTag(payload: { slug?: string; name: string }): Promise<AdminApiResult<{ tag: any }>> {
+    return adminFetch('/api/admin/videos/tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteVideoTag(slug: string): Promise<AdminApiResult> {
+    return adminFetch(`/api/admin/videos/tags/${encodeURIComponent(slug)}`, {
+      method: 'DELETE',
     });
   },
 };

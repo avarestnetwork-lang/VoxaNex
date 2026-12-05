@@ -1,11 +1,20 @@
 import { getAuthToken } from './messagingService';
-import type { VideoAdSettings, VideoCategory, VideoItem } from '../types';
+import type {
+  VideoAdSettings,
+  VideoCategory,
+  VideoComment,
+  VideoEngagementSummary,
+  VideoItem,
+  VideoPlatformSettings,
+  VideoTag,
+} from '../types';
 
 export interface VideoCreatorSummary {
   nickname: string;
   videoCount: number;
   totalViews: number;
   latestVideoAt: string;
+  avatar?: string;
 }
 
 export interface VideoServiceResult<T> {
@@ -46,7 +55,9 @@ export const videoPlatformService = {
   async listPublishedVideos(params: {
     category?: string;
     q?: string;
-    sort?: 'latest' | 'trending' | 'featured';
+    tag?: string;
+    shorts?: boolean;
+    sort?: 'latest' | 'newest' | 'popular' | 'top_rated' | 'trending' | 'featured';
     creator?: string;
     limit?: number;
     offset?: number;
@@ -54,6 +65,8 @@ export const videoPlatformService = {
     const sp = new URLSearchParams();
     if (params.category && params.category !== 'all') sp.set('category', params.category);
     if (params.q) sp.set('q', params.q);
+    if (params.tag) sp.set('tag', params.tag);
+    if (params.shorts) sp.set('shorts', 'true');
     if (params.sort) sp.set('sort', params.sort);
     if (params.creator) sp.set('creator', params.creator);
     if (params.limit !== undefined) sp.set('limit', String(params.limit));
@@ -66,8 +79,16 @@ export const videoPlatformService = {
     return fetchJson('/api/videos/categories');
   },
 
+  async listTags(): Promise<VideoServiceResult<{ tags: VideoTag[] }>> {
+    return fetchJson('/api/videos/tags');
+  },
+
   async listCreators(): Promise<VideoServiceResult<{ creators: VideoCreatorSummary[] }>> {
     return fetchJson('/api/videos/creators');
+  },
+
+  async getPlatformSettings(): Promise<VideoServiceResult<{ settings: VideoPlatformSettings }>> {
+    return fetchJson('/api/videos/settings');
   },
 
   async getVideoById(videoId: string): Promise<VideoServiceResult<{ video: VideoItem & { playbackExpiresAt?: string } }>> {
@@ -83,6 +104,104 @@ export const videoPlatformService = {
 
   async getAdSettings(): Promise<VideoServiceResult<{ settings: VideoAdSettings & { maxUploadSizeMb?: number; maxVideoDurationSeconds?: number } }>> {
     return fetchJson('/api/videos/ad-settings');
+  },
+
+  async getEngagement(videoId: string): Promise<VideoServiceResult<{ engagement: VideoEngagementSummary }>> {
+    const token = await getAuthToken().catch(() => null);
+    return fetchJson(`/api/videos/${encodeURIComponent(videoId)}/engagement`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  },
+
+  async toggleReaction(
+    videoId: string,
+    reaction: 'like' | 'dislike'
+  ): Promise<VideoServiceResult<{ viewerReaction: 'like' | 'dislike' | null; likesCount: number; dislikesCount: number; unavailableReason?: string }>> {
+    const token = await getAuthToken();
+    if (!token) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Please sign in or enter as an 18+ confirmed guest to react to videos.',
+      };
+    }
+    return fetchJson(`/api/videos/${encodeURIComponent(videoId)}/reaction`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ reaction }),
+    });
+  },
+
+  async toggleFavorite(videoId: string): Promise<VideoServiceResult<{ viewerFavorited: boolean; unavailableReason?: string }>> {
+    const token = await getAuthToken();
+    if (!token) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Please sign in or enter as an 18+ confirmed guest to save favorites.',
+      };
+    }
+    return fetchJson(`/api/videos/${encodeURIComponent(videoId)}/favorite`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    });
+  },
+
+  async listComments(
+    videoId: string,
+    limit = 30
+  ): Promise<VideoServiceResult<{ comments: VideoComment[]; commentsCount?: number; schemaReady?: boolean; message?: string }>> {
+    return fetchJson(`/api/videos/${encodeURIComponent(videoId)}/comments?limit=${limit}`);
+  },
+
+  async addComment(
+    videoId: string,
+    body: string
+  ): Promise<VideoServiceResult<{ comment: VideoComment; commentsCount: number }>> {
+    const token = await getAuthToken();
+    if (!token) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Please sign in or enter as an 18+ confirmed guest to post a comment.',
+      };
+    }
+    return fetchJson(`/api/videos/${encodeURIComponent(videoId)}/comments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ body }),
+    });
+  },
+
+  async toggleCreatorSubscribe(
+    creatorNickname: string
+  ): Promise<VideoServiceResult<{ subscribed: boolean; subscribersCount: number; unavailableReason?: string }>> {
+    const token = await getAuthToken();
+    if (!token) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Please sign in or enter as an 18+ confirmed guest to follow creators.',
+      };
+    }
+    return fetchJson(`/api/videos/creator/${encodeURIComponent(creatorNickname)}/subscribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    });
   },
 
   async listMyUploads(): Promise<VideoServiceResult<{ videos: Array<VideoItem & { moderationReason?: string }> }>> {
@@ -127,6 +246,8 @@ export const videoPlatformService = {
     title: string;
     description: string;
     categorySlug: string;
+    tags?: string[];
+    isShort?: boolean;
     visibility: 'public' | 'unlisted';
     durationSeconds: number;
     uploaderAttestationAccepted: boolean;
@@ -149,6 +270,12 @@ export const videoPlatformService = {
     formData.append('title', params.title.trim());
     formData.append('description', params.description.trim());
     formData.append('categorySlug', params.categorySlug);
+    if (Array.isArray(params.tags) && params.tags.length > 0) {
+      formData.append('tags', JSON.stringify(params.tags));
+    }
+    if (params.isShort !== undefined) {
+      formData.append('isShort', String(Boolean(params.isShort)));
+    }
     formData.append('visibility', params.visibility);
     formData.append('durationSeconds', String(Math.max(0, Math.round(params.durationSeconds))));
     formData.append('uploaderAttestationAccepted', String(Boolean(params.uploaderAttestationAccepted)));

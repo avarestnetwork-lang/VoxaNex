@@ -6,6 +6,43 @@ import { videoPlatformService } from '../services/videoPlatformService';
 import { VideoDashboardShell } from '../components/video/VideoDashboardShell';
 import { VideoCard } from '../components/video/VideoCard';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
+import { SEOHead } from '../components/common/SEOHead';
+
+const SPECIAL_FEEDS: Record<
+  string,
+  { title: string; subtitle: string; navId: 'videos' | 'popular' | 'newest' | 'shorts' | 'trending' | 'top_rated' }
+> = {
+  all: {
+    title: 'All Published Videos',
+    subtitle: 'All approved public videos uploaded by the ChatLustora community.',
+    navId: 'videos',
+  },
+  popular: {
+    title: 'Most Viewed Videos',
+    subtitle: 'Sorted strictly by real database view counts.',
+    navId: 'popular',
+  },
+  newest: {
+    title: 'Newest Uploads',
+    subtitle: 'Most recently approved videos on ChatLustora.',
+    navId: 'newest',
+  },
+  shorts: {
+    title: 'Shorts Clips',
+    subtitle: 'Quick vertical and short-form 18+ clips.',
+    navId: 'shorts',
+  },
+  trending: {
+    title: 'Trending Videos',
+    subtitle: 'Highlighted trending videos curated and ranked by views.',
+    navId: 'trending',
+  },
+  'top-rated': {
+    title: 'Top Rated Videos',
+    subtitle: 'Videos ranked by community likes.',
+    navId: 'top_rated',
+  },
+};
 
 export const VideoCategoryPage: React.FC = () => {
   const { navigate, params } = useRouter();
@@ -21,10 +58,22 @@ export const VideoCategoryPage: React.FC = () => {
     const loadCategory = async () => {
       setLoading(true);
       setErrorMsg(null);
+
+      const isSpecial = categorySlug in SPECIAL_FEEDS;
+      const sortMode =
+        categorySlug === 'popular'
+          ? 'popular'
+          : categorySlug === 'trending'
+          ? 'trending'
+          : categorySlug === 'top-rated'
+          ? 'top_rated'
+          : 'newest';
+
       const [vidRes, catRes] = await Promise.all([
         videoPlatformService.listPublishedVideos({
-          category: categorySlug,
-          sort: categorySlug === 'trending' ? 'trending' : 'latest',
+          category: isSpecial ? undefined : categorySlug,
+          shorts: categorySlug === 'shorts' ? true : undefined,
+          sort: sortMode,
           limit: 36,
         }),
         videoPlatformService.listCategories(),
@@ -32,7 +81,7 @@ export const VideoCategoryPage: React.FC = () => {
       if (!active) return;
 
       if (!vidRes.ok) {
-        setErrorMsg(vidRes.error || 'Failed to load videos for this category.');
+        setErrorMsg(vidRes.error || 'Failed to load videos for this section.');
         setVideos([]);
       } else {
         setVideos(vidRes.data?.videos || []);
@@ -50,17 +99,27 @@ export const VideoCategoryPage: React.FC = () => {
   }, [categorySlug]);
 
   const activeCategory = categories.find((c) => c.slug === categorySlug);
+  const specialMeta = SPECIAL_FEEDS[categorySlug];
   const activeNavId =
-    categorySlug === 'trending'
-      ? 'trending'
-      : categorySlug === 'live-streams'
-      ? 'live'
-      : categorySlug === 'all'
-      ? 'videos'
-      : 'categories';
+    specialMeta?.navId ||
+    (categorySlug === 'live-streams' ? 'live' : 'categories');
+
+  const headingTitle = specialMeta?.title || activeCategory?.name?.en || categorySlug;
+  const headingDesc = specialMeta?.subtitle || activeCategory?.description?.en || '';
 
   return (
-    <VideoDashboardShell activeNavId={activeNavId}>
+    <VideoDashboardShell activeNavId={activeNavId} categories={categories}>
+      <SEOHead
+        title={`${headingTitle} – 18+ Videos`}
+        description={headingDesc || `Browse ${headingTitle} videos on ChatLustora.`}
+        canonicalPath={
+          specialMeta && categorySlug !== 'all'
+            ? `/videos/${categorySlug}`
+            : `/videos/category/${encodeURIComponent(categorySlug)}`
+        }
+        faviconHref="/video-favicon.svg"
+      />
+
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <button
@@ -107,15 +166,9 @@ export const VideoCategoryPage: React.FC = () => {
           <div>
             <h1 className="text-2xl font-bold text-white flex items-center gap-2">
               <VideoIcon className="w-6 h-6 text-[#ED1670]" />
-              <span>
-                {categorySlug === 'all'
-                  ? 'All Published Videos'
-                  : activeCategory?.name?.en || categorySlug}
-              </span>
+              <span>{headingTitle}</span>
             </h1>
-            {activeCategory?.description?.en && (
-              <p className="text-xs text-[#8E93A4] mt-1">{activeCategory.description.en}</p>
-            )}
+            {headingDesc && <p className="text-xs text-[#8E93A4] mt-1">{headingDesc}</p>}
           </div>
           <span className="text-xs text-[#8E93A4] tabular-nums">{videos.length} videos</span>
         </div>
@@ -141,7 +194,7 @@ export const VideoCategoryPage: React.FC = () => {
             <VideoIcon className="w-10 h-10 text-[#6B7280] mx-auto" />
             <h3 className="text-base font-bold text-white">No Published Videos Found</h3>
             <p className="text-xs text-[#8E93A4]">
-              There are currently no approved videos in this category.
+              There are currently no approved videos matching this filter.
             </p>
             <button
               type="button"

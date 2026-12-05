@@ -48,6 +48,7 @@ import {
 } from './lib/adminGovernance';
 import {
   handleAdminVideoPlatformRoute,
+  handleDynamicSitemapRequest,
   handlePublicVideoPlatformRoute,
 } from './lib/videoPlatformApi';
 import type { VideoR2Binding } from './lib/videoR2';
@@ -842,14 +843,13 @@ async function authenticateRequest(
               userData?.user_metadata?.ageDeclarationAccepted === true ||
               userData?.user_metadata?.age_declaration_accepted === true
             );
-            memberIs18Verified = Boolean(
-              userData?.user_metadata?.is18Verified === true ||
-              userData?.user_metadata?.is_18_verified === true
-            );
+            // SECURITY: Never trust mutable user_metadata for trusted third-party 18+ verification.
+            // memberIs18Verified MUST come strictly from PostgreSQL profiles.is_18_verified.
+            memberIs18Verified = false;
           }
         }
 
-        if (verifiedUserId && !memberIs18Verified) {
+        if (verifiedUserId) {
           try {
             const profRes = await fetch(
               `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=is_18_verified`,
@@ -867,7 +867,7 @@ async function authenticateRequest(
               }
             }
           } catch {
-            // ignore
+            // Leave memberIs18Verified = false (fail closed)
           }
         }
       } catch (err) {
@@ -885,19 +885,16 @@ async function authenticateRequest(
             userData.user?.user_metadata?.ageDeclarationAccepted === true ||
             userData.user?.user_metadata?.age_declaration_accepted === true
           );
-          memberIs18Verified = Boolean(
-            userData.user?.user_metadata?.is18Verified === true ||
-            userData.user?.user_metadata?.is_18_verified === true
-          );
+          memberIs18Verified = false;
         }
-        if (verifiedUserId && !memberIs18Verified && typeof supabaseClient.from === 'function') {
+        if (verifiedUserId && typeof supabaseClient.from === 'function') {
           const { data: profData } = await supabaseClient.from('profiles').select('is_18_verified').eq('id', verifiedUserId).single();
           if (profData) {
             memberIs18Verified = Boolean(profData.is_18_verified === true);
           }
         }
       } catch {
-        // ignore
+        // Leave memberIs18Verified = false (fail closed)
       }
     }
 
@@ -1987,6 +1984,19 @@ export default {
     if (isApiRoute) {
       const apiResponse = await handleApiFetch(request, url, env, ctx);
       return applyCorsToApiResponse(apiResponse, request, env, url.pathname);
+    }
+
+    if (
+      request.method === 'GET' &&
+      (url.pathname === '/sitemap.xml' || url.pathname === '/sitemap-videos.xml')
+    ) {
+      const baseSupabaseUrl = normalizeSupabaseBaseUrl(env?.SUPABASE_URL || env?.VITE_SUPABASE_URL || '');
+      const supabaseServiceKey = normalizeCredentialValue(env?.SUPABASE_SERVICE_ROLE_KEY);
+      const sitemapRes = await handleDynamicSitemapRequest(url.pathname, {
+        baseSupabaseUrl,
+        supabaseServiceKey,
+      });
+      if (sitemapRes) return sitemapRes;
     }
 
     // Static Assets fallback (Vite SPA)

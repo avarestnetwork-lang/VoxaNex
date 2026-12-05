@@ -1,19 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Clock,
   Crown,
   Flame,
   FolderOpen,
   Play,
   ShieldCheck,
+  Tag as TagIcon,
+  TrendingUp,
   Upload,
   Users,
   Video as VideoIcon,
+  Zap,
 } from 'lucide-react';
 import { useRouter } from '../context/RouterContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
-import type { VideoCategory, VideoItem } from '../types';
+import type {
+  VideoCategory,
+  VideoItem,
+  VideoPlatformSettings,
+  VideoTag,
+} from '../types';
 import {
   videoPlatformService,
   type VideoCreatorSummary,
@@ -21,12 +30,18 @@ import {
 import { VideoDashboardShell } from '../components/video/VideoDashboardShell';
 import { VideoCard } from '../components/video/VideoCard';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
+import { SEOHead } from '../components/common/SEOHead';
+import { AvatarView } from '../components/common/AvatarView';
 
 import heroBannerImg from '../assets/images/video_hero_banner_1796394819639.jpg';
 import catLiveCamImg from '../assets/images/category_live_cam_1796394819477.jpg';
 import catDeshiCultureImg from '../assets/images/category_deshi_culture_1796394819279.jpg';
 import catEntertainmentImg from '../assets/images/category_entertainment_1796394819912.jpg';
 import catLifestyleImg from '../assets/images/category_vlog_lifestyle_1796394820709.jpg';
+
+const DEFAULT_VIDEO_HERO_TITLE = 'Free Porn Videos & XXX Movies - Sex Videos Tube';
+const DEFAULT_VIDEO_HERO_DESC =
+  'Stream free HD adult videos, trending community clips, shorts, and Bangla & Desi creator uploads on ChatLustora.';
 
 const CATEGORY_ARTWORK: Record<string, string> = {
   'live-streams': catLiveCamImg,
@@ -47,10 +62,15 @@ export const VideoGalleryPage: React.FC = () => {
     isTrusted18Verified || ageDeclarationAccepted || user?.ageDeclarationAccepted
   );
 
+  const [platformSettings, setPlatformSettings] = useState<Partial<VideoPlatformSettings>>({});
   const [trendingVideos, setTrendingVideos] = useState<VideoItem[]>([]);
-  const [latestVideos, setLatestVideos] = useState<VideoItem[]>([]);
+  const [newestVideos, setNewestVideos] = useState<VideoItem[]>([]);
+  const [popularVideos, setPopularVideos] = useState<VideoItem[]>([]);
+  const [shortsVideos, setShortsVideos] = useState<VideoItem[]>([]);
   const [categories, setCategories] = useState<VideoCategory[]>([]);
+  const [tags, setTags] = useState<VideoTag[]>([]);
   const [creators, setCreators] = useState<VideoCreatorSummary[]>([]);
+  const [feedMode, setFeedMode] = useState<'newest' | 'popular'>('newest');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [ageNoticeMessage, setAgeNoticeMessage] = useState<string | null>(null);
@@ -62,23 +82,37 @@ export const VideoGalleryPage: React.FC = () => {
     const loadDashboard = async () => {
       setIsLoading(true);
       setLoadError(null);
-      const [trendRes, latestRes, catRes, creatorRes] = await Promise.all([
-        videoPlatformService.listPublishedVideos({ sort: 'trending', limit: 6 }),
-        videoPlatformService.listPublishedVideos({ sort: 'latest', limit: 12 }),
-        videoPlatformService.listCategories(),
-        videoPlatformService.listCreators(),
-      ]);
+      const [settingsRes, trendRes, newestRes, popularRes, shortsRes, catRes, tagsRes, creatorRes] =
+        await Promise.all([
+          videoPlatformService.getPlatformSettings(),
+          videoPlatformService.listPublishedVideos({ sort: 'trending', limit: 6 }),
+          videoPlatformService.listPublishedVideos({ sort: 'newest', limit: 12 }),
+          videoPlatformService.listPublishedVideos({ sort: 'popular', limit: 9 }),
+          videoPlatformService.listPublishedVideos({ shorts: true, sort: 'newest', limit: 6 }),
+          videoPlatformService.listCategories(),
+          videoPlatformService.listTags(),
+          videoPlatformService.listCreators(),
+        ]);
       if (!active) return;
 
-      if (!latestRes.ok && !trendRes.ok) {
-        setLoadError(latestRes.error || trendRes.error || 'Unable to load community videos.');
+      if (settingsRes.ok && settingsRes.data?.settings) {
+        setPlatformSettings(settingsRes.data.settings);
+      }
+
+      if (!newestRes.ok && !trendRes.ok && !popularRes.ok) {
+        setLoadError(newestRes.error || trendRes.error || 'Unable to load community videos.');
       } else {
         setTrendingVideos(trendRes.data?.videos || []);
-        setLatestVideos(latestRes.data?.videos || []);
+        setNewestVideos(newestRes.data?.videos || []);
+        setPopularVideos(popularRes.data?.videos || []);
+        setShortsVideos(shortsRes.data?.videos || []);
       }
 
       if (catRes.ok && catRes.data?.categories) {
         setCategories(catRes.data.categories);
+      }
+      if (tagsRes.ok && tagsRes.data?.tags) {
+        setTags(tagsRes.data.tags);
       }
       if (creatorRes.ok && creatorRes.data?.creators) {
         setCreators(creatorRes.data.creators);
@@ -117,6 +151,14 @@ export const VideoGalleryPage: React.FC = () => {
     setAgeNoticeMessage('Unable to confirm 18+ status right now.');
   };
 
+  const heroTitle = platformSettings.heroH1 || DEFAULT_VIDEO_HERO_TITLE;
+  const heroDesc = platformSettings.heroDescription || DEFAULT_VIDEO_HERO_DESC;
+  const heroCta = platformSettings.heroCtaLabel || 'Watch Now';
+  const seoTitle = platformSettings.seoTitle || DEFAULT_VIDEO_HERO_TITLE;
+  const seoMetaDesc = platformSettings.seoMetaDescription || DEFAULT_VIDEO_HERO_DESC;
+
+  const displayedFeedVideos = feedMode === 'popular' ? popularVideos : newestVideos;
+
   const rightSidebar = (
     <>
       {/* Top Creators Panel */}
@@ -148,9 +190,12 @@ export const VideoGalleryPage: React.FC = () => {
                 className="flex items-center justify-between gap-2.5 p-2 rounded-xl hover:bg-[#171A23] transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-full bg-[#241626] border border-[#ED1670]/40 text-[#FF5FA2] text-xs font-bold flex items-center justify-center shrink-0">
-                    {creator.nickname.charAt(0).toUpperCase()}
-                  </div>
+                  <AvatarView
+                    avatar={creator.avatar}
+                    nickname={creator.nickname}
+                    fallback={creator.nickname.charAt(0).toUpperCase()}
+                    className="w-8 h-8 rounded-full text-xs"
+                  />
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-white truncate">
                       {creator.nickname}
@@ -189,29 +234,29 @@ export const VideoGalleryPage: React.FC = () => {
         </button>
       </section>
 
-      {/* Latest Videos Compact List */}
+      {/* Latest / Trending Now Compact List */}
       <section className="bg-[#111319] border border-[#1F222C] rounded-2xl p-4">
         <div className="flex items-center justify-between mb-3.5">
           <h3 className="text-sm font-bold text-white flex items-center gap-2">
             <VideoIcon className="w-4 h-4 text-[#ED1670]" />
-            <span>{language === 'bn' ? 'সর্বশেষ ভিডিও' : 'Latest Videos'}</span>
+            <span>{language === 'bn' ? 'সর্বশেষ ভিডিও' : 'Trending & New'}</span>
           </h3>
           <button
             type="button"
-            onClick={() => navigate('/videos/category/all')}
+            onClick={() => navigate('/videos/popular')}
             className="text-[11px] font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
           >
             Browse
           </button>
         </div>
 
-        {latestVideos.length === 0 ? (
+        {newestVideos.length === 0 ? (
           <div className="py-5 text-center text-xs text-[#8E93A4]">
             No published videos yet.
           </div>
         ) : (
           <div className="space-y-3">
-            {latestVideos.slice(0, 5).map((item) => (
+            {newestVideos.slice(0, 5).map((item) => (
               <div
                 key={item.id}
                 onClick={() => navigate(`/videos/watch/${item.id}`)}
@@ -245,31 +290,36 @@ export const VideoGalleryPage: React.FC = () => {
   );
 
   return (
-    <VideoDashboardShell activeNavId="home" rightSidebar={rightSidebar}>
+    <VideoDashboardShell activeNavId="home" rightSidebar={rightSidebar} categories={categories}>
+      <SEOHead
+        title={seoTitle}
+        rawTitle={true}
+        description={seoMetaDesc}
+        canonicalPath="/videos"
+        faviconHref="/video-favicon.svg"
+      />
+
       <div className="space-y-8">
-        {/* Reference Hero Banner */}
-        <section className="relative rounded-2xl overflow-hidden border border-[#1F222C] bg-[#111319] min-h-[240px] sm:min-h-[280px] flex items-center shadow-2xl">
+        {/* Hero Banner (Admin-editable H1, description, CTA) */}
+        <section className="relative rounded-2xl overflow-hidden border border-[#1F222C] bg-[#111319] min-h-[240px] sm:min-h-[270px] flex items-center shadow-2xl">
           <img
             src={heroBannerImg}
-            alt="ChatLustora Video Showcase"
+            alt="ChatLustora 18+ Video Tube"
             className="absolute inset-0 w-full h-full object-cover opacity-55"
           />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#090A0D] via-[#090A0D]/85 to-transparent" />
-          <div className="relative z-10 p-6 sm:p-10 max-w-xl space-y-4">
-            <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white">
-              Watch <span className="text-[#ED1670]">•</span> Share{' '}
-              <span className="text-[#ED1670]">•</span> Enjoy
+          <div className="absolute inset-0 bg-gradient-to-r from-[#090A0D] via-[#090A0D]/88 to-transparent" />
+          <div className="relative z-10 p-6 sm:p-10 max-w-2xl space-y-4">
+            <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white leading-tight">
+              {heroTitle}
             </h1>
-            <p className="text-sm text-[#C5C9D6] leading-relaxed">
-              Explore curated 18+ community vlogs, Bangla & Desi clips, and verified live stream replays on ChatLustora.
-            </p>
+            <p className="text-sm text-[#C5C9D6] leading-relaxed">{heroDesc}</p>
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
                 type="button"
                 onClick={() => feedSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
                 className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs sm:text-sm font-bold shadow-lg shadow-[#ED1670]/30 transition-colors cursor-pointer"
               >
-                Explore Videos
+                {heroCta}
               </button>
               <button
                 type="button"
@@ -312,7 +362,27 @@ export const VideoGalleryPage: React.FC = () => {
         {/* Horizontal VAST Banner Ad (Consent-gated) */}
         <HorizontalVastVideoAd />
 
-        {/* Error Alert (Honest failure reporting) */}
+        {/* Real Tags Explorer (Only when DB tags exist) */}
+        {tags.length > 0 && (
+          <section className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-xs font-bold text-[#9CA3B5] mr-1">
+              <TagIcon className="w-3.5 h-3.5 text-[#ED1670]" />
+              <span>Tags:</span>
+            </span>
+            {tags.slice(0, 14).map((tag) => (
+              <button
+                key={tag.slug}
+                type="button"
+                onClick={() => navigate(`/videos/tag/${encodeURIComponent(tag.slug)}`)}
+                className="px-2.5 py-1 rounded-lg bg-[#111319] hover:bg-[#ED1670]/20 border border-[#1E222D] hover:border-[#ED1670]/60 text-xs font-medium text-[#C5C9D6] hover:text-[#FF5FA2] transition-colors cursor-pointer"
+              >
+                #{tag.slug}
+              </button>
+            ))}
+          </section>
+        )}
+
+        {/* Error Alert */}
         {loadError && (
           <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-800/60 text-rose-200 text-xs flex items-center gap-2.5">
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
@@ -325,11 +395,11 @@ export const VideoGalleryPage: React.FC = () => {
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-bold text-white flex items-center gap-2">
               <Flame className="w-5 h-5 text-[#ED1670]" />
-              <span>{language === 'bn' ? 'ট্রেন্ডিং ভিডিও' : 'Trending Videos'}</span>
+              <span>{language === 'bn' ? 'ট্রেন্ডিং ভিডিও' : 'Trending Now'}</span>
             </h2>
             <button
               type="button"
-              onClick={() => navigate('/videos/category/trending')}
+              onClick={() => navigate('/videos/trending')}
               className="text-xs font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
             >
               See all
@@ -361,16 +431,40 @@ export const VideoGalleryPage: React.FC = () => {
           )}
         </section>
 
-        {/* Popular Categories Row */}
+        {/* Shorts Strip (Only shown if real published Shorts exist) */}
+        {shortsVideos.length > 0 && (
+          <section className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                <Zap className="w-5 h-5 text-[#ED1670]" />
+                <span>{language === 'bn' ? 'শর্টস ক্লিপ' : 'Shorts'}</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => navigate('/videos/shorts')}
+                className="text-xs font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
+              >
+                View Shorts
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {shortsVideos.map((v) => (
+                <VideoCard key={v.id} video={v} />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Popular Categories Row (Real DB categories, zero fake counts) */}
         <section className="space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-bold text-white flex items-center gap-2">
               <FolderOpen className="w-5 h-5 text-[#ED1670]" />
-              <span>{language === 'bn' ? 'জনপ্রিয় ক্যাটাগরি' : 'Popular Categories'}</span>
+              <span>{language === 'bn' ? 'জনপ্রিয় ক্যাটাগরি' : 'Browse Categories'}</span>
             </h2>
             <button
               type="button"
-              onClick={() => navigate('/videos/category/all')}
+              onClick={() => navigate('/videos/categories')}
               className="text-xs font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
             >
               All categories
@@ -413,23 +507,46 @@ export const VideoGalleryPage: React.FC = () => {
           )}
         </section>
 
-        {/* All Published Videos Feed */}
+        {/* Newest & Popular Videos Feed */}
         <section className="space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-lg font-bold text-white flex items-center gap-2">
-              <VideoIcon className="w-5 h-5 text-[#ED1670]" />
-              <span>{language === 'bn' ? 'কমিউনিটি ভিডিও' : 'Community Feed'}</span>
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFeedMode('newest')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                  feedMode === 'newest'
+                    ? 'bg-[#ED1670] text-white'
+                    : 'bg-[#111319] text-[#A0A4B3] border border-[#1E222D] hover:text-white'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>{language === 'bn' ? 'সর্বশেষ' : 'Newest Videos'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFeedMode('popular')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                  feedMode === 'popular'
+                    ? 'bg-[#ED1670] text-white'
+                    : 'bg-[#111319] text-[#A0A4B3] border border-[#1E222D] hover:text-white'
+                }`}
+              >
+                <TrendingUp className="w-3.5 h-3.5" />
+                <span>{language === 'bn' ? 'জনপ্রিয়' : 'Most Viewed'}</span>
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => navigate('/videos/upload')}
+              onClick={() => navigate(feedMode === 'popular' ? '/videos/popular' : '/videos/newest')}
               className="text-xs font-semibold text-[#ED1670] hover:text-[#FF5FA2] cursor-pointer"
             >
-              Submit video
+              View full feed
             </button>
           </div>
 
-          {!isLoading && latestVideos.length === 0 ? (
+          {!isLoading && displayedFeedVideos.length === 0 ? (
             <div className="p-10 rounded-2xl bg-[#111319] border border-[#1E222D] text-center space-y-3">
               <VideoIcon className="w-10 h-10 text-[#6B7280] mx-auto" />
               <h3 className="text-base font-bold text-white">No Published Videos Yet</h3>
@@ -446,7 +563,7 @@ export const VideoGalleryPage: React.FC = () => {
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              {latestVideos.map((v) => (
+              {displayedFeedVideos.map((v) => (
                 <VideoCard key={v.id} video={v} />
               ))}
             </div>

@@ -2,10 +2,12 @@ import React, { useEffect } from 'react';
 
 export interface SEOHeadProps {
   title?: string;
+  rawTitle?: boolean;
   description?: string;
   canonicalPath?: string;
   ogType?: 'website' | 'article';
   ogImage?: string;
+  faviconHref?: string;
   jsonLd?: Record<string, unknown> | Array<Record<string, unknown>>;
   noindex?: boolean;
 }
@@ -15,17 +17,24 @@ const DEFAULT_DESC =
   'Join ChatLustora for Bangla, Bengali, Desi and international chat rooms. Meet new people, make friends and enjoy global conversations in a welcoming 18+ online community.';
 const BASE_DOMAIN = 'https://chatlustora.com';
 const DEFAULT_OG_IMAGE = 'https://chatlustora.com/logo.png';
+const DEFAULT_FAVICON = '/favicon.ico';
 
 export const SEOHead: React.FC<SEOHeadProps> = ({
   title,
+  rawTitle = false,
   description,
   canonicalPath = '',
   ogType = 'website',
   ogImage = DEFAULT_OG_IMAGE,
+  faviconHref,
   jsonLd,
   noindex = false,
 }) => {
-  const fullTitle = title ? (title.includes('ChatLustora') ? title : `${title} | ChatLustora`) : DEFAULT_TITLE;
+  const fullTitle = title
+    ? rawTitle || title.includes('ChatLustora')
+      ? title
+      : `${title} | ChatLustora`
+    : DEFAULT_TITLE;
   const metaDesc = description || DEFAULT_DESC;
 
   // Sanitize canonical URL: ensure leading slash, remove query params, avoid double slashes, retain single '/' for root
@@ -106,7 +115,45 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     } else if (scriptTag) {
       scriptTag.remove();
     }
-  }, [fullTitle, metaDesc, canonicalUrl, ogType, ogImage, jsonLd, noindex]);
+  }, [fullTitle, metaDesc, canonicalUrl, cleanPath, ogType, ogImage, jsonLd, noindex]);
+
+  // Route-scoped favicon swap (restores default Community favicon when leaving route)
+  useEffect(() => {
+    if (!faviconHref || typeof document === 'undefined') return;
+    const iconLinks = Array.from(document.querySelectorAll('link[rel="icon"]')) as HTMLLinkElement[];
+    const previousHrefs = iconLinks.map((el) => ({
+      el,
+      href: el.getAttribute('href') || DEFAULT_FAVICON,
+      type: el.getAttribute('type'),
+    }));
+
+    if (iconLinks.length > 0) {
+      iconLinks.forEach((link) => {
+        link.href = faviconHref;
+        if (faviconHref.endsWith('.svg')) {
+          link.type = 'image/svg+xml';
+        }
+      });
+    } else {
+      const created = document.createElement('link');
+      created.rel = 'icon';
+      created.href = faviconHref;
+      if (faviconHref.endsWith('.svg')) created.type = 'image/svg+xml';
+      document.head.appendChild(created);
+    }
+
+    return () => {
+      if (previousHrefs.length > 0) {
+        previousHrefs.forEach(({ el, href, type }) => {
+          el.href = href;
+          if (type) el.type = type;
+        });
+      } else {
+        const current = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null;
+        if (current) current.href = DEFAULT_FAVICON;
+      }
+    };
+  }, [faviconHref]);
 
   return null;
 };

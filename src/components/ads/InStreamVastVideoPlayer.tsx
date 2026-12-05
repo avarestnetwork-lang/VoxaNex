@@ -1,8 +1,21 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Volume2, VolumeX, ExternalLink, SkipForward, Play, Pause, Loader2 } from 'lucide-react';
+import {
+  Volume2,
+  VolumeX,
+  ExternalLink,
+  SkipForward,
+  Play,
+  Pause,
+  Loader2,
+  RotateCcw,
+  RotateCw,
+  Maximize,
+  Minimize,
+  PictureInPicture2,
+} from 'lucide-react';
 import { EXOCLICK_CONFIG } from '../../config/adsConfig';
 import { useOptionalConsent } from '../../context/ConsentContext';
-import type { VideoAdSettings } from '../../types';
+import type { VideoAdSettings, VideoPlatformSettings } from '../../types';
 import {
   fetchAndResolveVast,
   isSafeHttpUrl,
@@ -16,12 +29,15 @@ interface InStreamVastVideoPlayerProps {
   posterUrl?: string;
   title: string;
   adSettings?: VideoAdSettings | null;
+  playerSettings?: Partial<VideoPlatformSettings> | null;
   onMainVideoPlayStarted?: () => void;
+  onVideoEndedNext?: () => void;
 }
 
 type AdPodSlot = 'preroll' | 'midroll' | 'postroll';
 
 const SESSION_PLAY_COUNT_KEY = 'cl_video_play_count_v1';
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 
 function shouldShowAdByFrequency(frequency?: string): boolean {
   if (!frequency || frequency === 'every_video') return true;
@@ -42,13 +58,27 @@ function incrementSessionPlayCount(): void {
   sessionStorage.setItem(SESSION_PLAY_COUNT_KEY, String(prev + 1));
 }
 
+function formatTimeClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const total = Math.floor(sec);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = ({
   videoId,
   videoUrl,
   posterUrl,
   title,
   adSettings,
+  playerSettings,
   onMainVideoPlayStarted,
+  onVideoEndedNext,
 }) => {
   const consent = useOptionalConsent();
   const hasConsent = consent?.consentStatus === 'accepted';
@@ -64,6 +94,16 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
     frequency: 'every_video',
   };
 
+  const allowSpeedControl = playerSettings?.playbackSpeedEnabled !== false;
+  const allowPip = playerSettings?.pipEnabled !== false;
+  const allowKeyboardShortcuts = playerSettings?.keyboardShortcutsEnabled !== false;
+  const allowDoubleTapSeek = playerSettings?.doubleTapSeekEnabled !== false;
+  const allowAutoPlayNext = Boolean(playerSettings?.autoPlayNext);
+
+  const pipSupported =
+    allowPip && typeof document !== 'undefined' && Boolean((document as any).pictureInPictureEnabled);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const adVideoRef = useRef<HTMLVideoElement | null>(null);
   const trackerRef = useRef<VastEventTracker | null>(null);
@@ -71,13 +111,36 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
   const midRollTriggeredRef = useRef<boolean>(false);
   const postRollTriggeredRef = useRef<boolean>(false);
   const resumeTimeRef = useRef<number>(0);
+  const seekHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
 
+  // VAST state
   const [phase, setPhase] = useState<'loading_ad' | 'playing_ad' | 'main'>('main');
   const [activeSlot, setActiveSlot] = useState<AdPodSlot | null>(null);
   const [activeCreative, setActiveCreative] = useState<ParsedVastCreative | null>(null);
   const [adElapsedSec, setAdElapsedSec] = useState<number>(0);
   const [adMuted, setAdMuted] = useState<boolean>(true);
   const [adPaused, setAdPaused] = useState<boolean>(false);
+
+  // Modern Main Player Controls state
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [duration, setDuration] = useState<number>(0);
+  const [volume, setVolume] = useState<number>(1);
+  const [muted, setMuted] = useState<boolean>(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [showSpeedMenu, setShowSpeedMenu] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [seekFeedback, setSeekFeedback] = useState<'-10s' | '+10s' | null>(null);
+  const [controlsVisible, setControlsVisible] = useState<boolean>(true);
+
+  const triggerSeekFeedback = useCallback((badge: '-10s' | '+10s') => {
+    setSeekFeedback(badge);
+    if (seekHudTimerRef.current) clearTimeout(seekHudTimerRef.current);
+    seekHudTimerRef.current = setTimeout(() => {
+      setSeekFeedback(null);
+    }, 650);
+  }, []);
 
   const logPlatformAdEvent = useCallback(
     (eventType: string) => {
@@ -90,24 +153,21 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
     [videoId]
   );
 
-  const finishAdAndPlayMain = useCallback(
-    (resumeFromMidRoll = false) => {
-      setActiveCreative(null);
-      setActiveSlot(null);
-      setPhase('main');
-      trackerRef.current = null;
+  const finishAdAndPlayMain = useCallback((resumeFromMidRoll = false) => {
+    setActiveCreative(null);
+    setActiveSlot(null);
+    setPhase('main');
+    trackerRef.current = null;
 
-      requestAnimationFrame(() => {
-        const mainEl = mainVideoRef.current;
-        if (!mainEl) return;
-        if (resumeFromMidRoll && resumeTimeRef.current > 0) {
-          mainEl.currentTime = resumeTimeRef.current;
-        }
-        mainEl.play().catch(() => {});
-      });
-    },
-    []
-  );
+    requestAnimationFrame(() => {
+      const mainEl = mainVideoRef.current;
+      if (!mainEl) return;
+      if (resumeFromMidRoll && resumeTimeRef.current > 0) {
+        mainEl.currentTime = resumeTimeRef.current;
+      }
+      mainEl.play().catch(() => {});
+    });
+  }, []);
 
   const runAdSlot = useCallback(
     async (slot: AdPodSlot, signal?: AbortSignal) => {
@@ -155,6 +215,10 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
     midRollTriggeredRef.current = false;
     postRollTriggeredRef.current = false;
     resumeTimeRef.current = 0;
+    setCurrentTime(0);
+    setDuration(0);
+    setIsPlaying(false);
+    setShowSpeedMenu(false);
 
     const controller = new AbortController();
     const eligibleByFrequency = shouldShowAdByFrequency(effectiveSettings.frequency);
@@ -178,6 +242,15 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
       controller.abort();
     };
   }, [videoId, videoUrl]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
   const effectiveSkipSeconds =
     activeCreative?.skipOffsetSeconds !== undefined
@@ -212,6 +285,9 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
       setActiveCreative(null);
       setActiveSlot(null);
       setPhase('main');
+      if (allowAutoPlayNext) {
+        onVideoEndedNext?.();
+      }
       return;
     }
     finishAdAndPlayMain(wasMid);
@@ -223,7 +299,137 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
     finishAdAndPlayMain(wasMid);
   };
 
+  const toggleMainPlayPause = useCallback(() => {
+    const el = mainVideoRef.current;
+    if (!el || phase !== 'main') return;
+    if (el.paused) {
+      el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  }, [phase]);
+
+  const seekBySeconds = useCallback(
+    (delta: number) => {
+      const el = mainVideoRef.current;
+      if (!el || phase !== 'main') return;
+      const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration || 0;
+      const nextTime = Math.max(0, maxDur > 0 ? Math.min(maxDur, el.currentTime + delta) : el.currentTime + delta);
+      el.currentTime = nextTime;
+      setCurrentTime(nextTime);
+      triggerSeekFeedback(delta < 0 ? '-10s' : '+10s');
+    },
+    [duration, phase, triggerSeekFeedback]
+  );
+
+  const handleSeekInput = (value: number) => {
+    const el = mainVideoRef.current;
+    if (!el) return;
+    el.currentTime = value;
+    setCurrentTime(value);
+  };
+
+  const toggleMute = () => {
+    const el = mainVideoRef.current;
+    if (!el) return;
+    const nextMuted = !el.muted;
+    el.muted = nextMuted;
+    setMuted(nextMuted);
+    if (!nextMuted && el.volume === 0) {
+      el.volume = 0.7;
+      setVolume(0.7);
+    }
+  };
+
+  const handleVolumeChange = (val: number) => {
+    const el = mainVideoRef.current;
+    if (!el) return;
+    const clamped = Math.max(0, Math.min(1, val));
+    el.volume = clamped;
+    el.muted = clamped === 0;
+    setVolume(clamped);
+    setMuted(clamped === 0);
+  };
+
+  const handleRateChange = (rate: number) => {
+    const el = mainVideoRef.current;
+    if (el) el.playbackRate = rate;
+    setPlaybackRate(rate);
+    setShowSpeedMenu(false);
+  };
+
+  const toggleFullscreen = async () => {
+    const container = containerRef.current;
+    if (!container || typeof document === 'undefined') return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await container.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen rejection
+    }
+  };
+
+  const togglePip = async () => {
+    const el = mainVideoRef.current as any;
+    if (!el || typeof document === 'undefined') return;
+    try {
+      if ((document as any).pictureInPictureElement) {
+        await (document as any).exitPictureInPicture();
+      } else if (el.requestPictureInPicture) {
+        await el.requestPictureInPicture();
+      }
+    } catch {
+      // Ignore PiP rejection
+    }
+  };
+
+  const handlePlayerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!allowKeyboardShortcuts || phase !== 'main') return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (e.code === 'Space' || e.key === ' ') {
+      e.preventDefault();
+      toggleMainPlayPause();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      seekBySeconds(-10);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      seekBySeconds(10);
+    }
+  };
+
+  const handleSurfaceInteraction = (clientX: number, rect: DOMRect) => {
+    const side: 'left' | 'right' = clientX - rect.left < rect.width / 2 ? 'left' : 'right';
+    const now = Date.now();
+    if (
+      allowDoubleTapSeek &&
+      lastTapRef.current &&
+      lastTapRef.current.side === side &&
+      now - lastTapRef.current.time < 320
+    ) {
+      lastTapRef.current = null;
+      seekBySeconds(side === 'left' ? -10 : 10);
+      return;
+    }
+    lastTapRef.current = { time: now, side };
+    setControlsVisible(true);
+  };
+
   const handleMainPlay = () => {
+    setIsPlaying(true);
     if (!viewReportedRef.current) {
       viewReportedRef.current = true;
       onMainVideoPlayStarted?.();
@@ -233,6 +439,10 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
   const handleMainTimeUpdate = () => {
     const mainEl = mainVideoRef.current;
     if (!mainEl || phase !== 'main') return;
+    setCurrentTime(mainEl.currentTime || 0);
+    if (Number.isFinite(mainEl.duration) && mainEl.duration > 0) {
+      setDuration(mainEl.duration);
+    }
     if (
       hasConsent &&
       effectiveSettings.enabled &&
@@ -247,6 +457,7 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
   };
 
   const handleMainEnded = () => {
+    setIsPlaying(false);
     if (
       hasConsent &&
       effectiveSettings.enabled &&
@@ -255,6 +466,10 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
     ) {
       postRollTriggeredRef.current = true;
       runAdSlot('postroll');
+      return;
+    }
+    if (allowAutoPlayNext) {
+      onVideoEndedNext?.();
     }
   };
 
@@ -279,25 +494,239 @@ export const InStreamVastVideoPlayer: React.FC<InStreamVastVideoPlayerProps> = (
     }
   };
 
+  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+
   return (
     <div
+      ref={containerRef}
+      tabIndex={0}
+      onKeyDown={handlePlayerKeyDown}
+      onMouseMove={() => setControlsVisible(true)}
       data-testid="instream-vast-video-player"
-      className="relative aspect-video w-full bg-black rounded-2xl overflow-hidden shadow-2xl border border-[#222530]"
+      className="relative aspect-video w-full bg-black rounded-2xl overflow-hidden shadow-2xl border border-[#222530] focus:outline-none focus:ring-2 focus:ring-[#ED1670]/60 group select-none"
     >
-      {/* Main Content Video (paused automatically while VAST ad is active) */}
+      {/* Main Content Video (custom control bar rendered in phase === 'main') */}
       <video
         ref={mainVideoRef}
         src={videoUrl}
         poster={posterUrl || undefined}
-        controls={phase === 'main'}
+        controls={false}
         playsInline
         preload="metadata"
+        onLoadedMetadata={() => {
+          const el = mainVideoRef.current;
+          if (el && Number.isFinite(el.duration)) setDuration(el.duration);
+        }}
         onPlay={handleMainPlay}
+        onPause={() => setIsPlaying(false)}
         onTimeUpdate={handleMainTimeUpdate}
         onEnded={handleMainEnded}
         aria-label={title}
         className={`w-full h-full object-contain ${phase === 'main' ? 'block' : 'hidden'}`}
       />
+
+      {/* Interactive Main Surface (click to play/pause, double-tap left/right to seek ±10s, stays above bottom control bar) */}
+      {phase === 'main' && (
+        <div
+          role="presentation"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            handleSurfaceInteraction(e.clientX, rect);
+            toggleMainPlayPause();
+          }}
+          onTouchEnd={(e) => {
+            const touch = e.changedTouches?.[0];
+            if (!touch) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            handleSurfaceInteraction(touch.clientX, rect);
+          }}
+          className="absolute inset-x-0 top-0 bottom-16 z-10 flex items-center justify-center cursor-pointer"
+        >
+          {/* Center Play Button Overlay when paused */}
+          {!isPlaying && !seekFeedback && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleMainPlayPause();
+              }}
+              aria-label="Play video"
+              className="w-16 h-16 rounded-full bg-[#ED1670]/95 hover:bg-[#ff2680] text-white flex items-center justify-center shadow-[0_0_32px_rgba(237,22,112,0.65)] transition-transform hover:scale-105 cursor-pointer"
+            >
+              <Play className="w-7 h-7 ml-1 fill-white" />
+            </button>
+          )}
+
+          {/* Double-Tap / Keyboard ±10s Seek HUD Badge */}
+          {seekFeedback && (
+            <div
+              data-testid="seek-feedback-badge"
+              className="px-4 py-2 rounded-full bg-black/80 border border-[#ED1670]/60 text-white text-sm font-bold flex items-center gap-1.5 shadow-xl pointer-events-none"
+            >
+              {seekFeedback === '-10s' ? (
+                <RotateCcw className="w-4 h-4 text-[#FF5FA2]" />
+              ) : (
+                <RotateCw className="w-4 h-4 text-[#FF5FA2]" />
+              )}
+              <span>{seekFeedback}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modern Custom Video Controls Bar (phase === 'main') */}
+      {phase === 'main' && (
+        <div
+          data-testid="video-custom-controls"
+          className={`absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-4 pt-6 pb-2.5 transition-opacity duration-200 ${
+            controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+          }`}
+        >
+          {/* Seekable Progress Scrubber */}
+          <div className="mb-2 flex items-center gap-2">
+            <div className="relative w-full h-2 flex items-center group/scrubber">
+              <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
+                <div
+                  className="h-full bg-[#ED1670] transition-all duration-75"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+              <input
+                type="range"
+                aria-label="Seek video progress"
+                min={0}
+                max={duration > 0 ? duration : 100}
+                step={0.1}
+                value={Math.min(currentTime, duration > 0 ? duration : 100)}
+                onChange={(e) => handleSeekInput(Number(e.target.value))}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-white">
+            {/* Left Controls: Play/Pause, -10s, +10s, Volume, Time */}
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={toggleMainPlayPause}
+                aria-label={isPlaying ? 'Pause' : 'Play'}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-white hover:text-[#FF5FA2] transition-colors cursor-pointer"
+              >
+                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-white" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => seekBySeconds(-10)}
+                aria-label="Rewind 10 seconds"
+                title="Rewind 10s (Left Arrow)"
+                className="px-1.5 py-1 rounded-lg hover:bg-white/10 text-[11px] font-bold text-slate-200 hover:text-[#FF5FA2] inline-flex items-center gap-0.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span className="hidden xs:inline">-10s</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => seekBySeconds(10)}
+                aria-label="Forward 10 seconds"
+                title="Forward 10s (Right Arrow)"
+                className="px-1.5 py-1 rounded-lg hover:bg-white/10 text-[11px] font-bold text-slate-200 hover:text-[#FF5FA2] inline-flex items-center gap-0.5 cursor-pointer"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                <span className="hidden xs:inline">+10s</span>
+              </button>
+
+              {/* Volume */}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  aria-label={muted ? 'Unmute' : 'Mute'}
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-white hover:text-[#FF5FA2] cursor-pointer"
+                >
+                  {muted || volume === 0 ? (
+                    <VolumeX className="w-4 h-4" />
+                  ) : (
+                    <Volume2 className="w-4 h-4" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  aria-label="Volume"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                  className="hidden sm:block w-16 accent-[#ED1670] cursor-pointer"
+                />
+              </div>
+
+              <span className="text-[11px] font-mono text-slate-300 tabular-nums pl-1 truncate">
+                {formatTimeClock(currentTime)} / {formatTimeClock(duration)}
+              </span>
+            </div>
+
+            {/* Right Controls: Playback Speed, PiP (if supported), Fullscreen */}
+            <div className="flex items-center gap-1.5 shrink-0 relative">
+              {allowSpeedControl && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowSpeedMenu((prev) => !prev)}
+                    aria-label="Playback speed"
+                    className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white cursor-pointer tabular-nums"
+                  >
+                    {playbackRate}x
+                  </button>
+                  {showSpeedMenu && (
+                    <div className="absolute bottom-9 right-0 bg-[#111319] border border-[#2A2E3C] rounded-xl p-1 shadow-2xl min-w-[72px] z-30">
+                      {PLAYBACK_RATES.map((rate) => (
+                        <button
+                          key={rate}
+                          type="button"
+                          onClick={() => handleRateChange(rate)}
+                          className={`w-full text-left px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                            playbackRate === rate
+                              ? 'bg-[#ED1670] text-white'
+                              : 'text-slate-300 hover:bg-white/10'
+                          }`}
+                        >
+                          {rate}x
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {pipSupported && (
+                <button
+                  type="button"
+                  onClick={togglePip}
+                  aria-label="Picture in Picture"
+                  title="Picture-in-Picture"
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-white hover:text-[#FF5FA2] cursor-pointer"
+                >
+                  <PictureInPicture2 className="w-4 h-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                title="Fullscreen"
+                className="p-1.5 rounded-lg hover:bg-white/10 text-white hover:text-[#FF5FA2] cursor-pointer"
+              >
+                {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* VAST Ad Loading Overlay */}
       {phase === 'loading_ad' && (

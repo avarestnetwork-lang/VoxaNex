@@ -679,11 +679,19 @@ export interface VideoItem {
   description: string;
   categorySlug: string;
   categoryName?: { en: string; bn: string };
+  tags?: string[];
+  seoTitle?: string;
+  seoMetaDescription?: string;
+  isShort?: boolean;
+  likesCount?: number;
+  dislikesCount?: number;
+  commentsCount?: number;
   videoUrl: string;
   thumbnailUrl: string;
   durationSeconds?: number;
   viewCount: number;
   status: 'pending_review' | 'published' | 'rejected' | 'takedown';
+  visibility?: 'public' | 'unlisted' | 'private';
   isFeatured?: boolean;
   isTrending?: boolean;
   uploaderAttestationAccepted?: boolean;
@@ -696,6 +704,48 @@ export interface VideoCategory {
   name: { en: string; bn: string };
   description: { en: string; bn: string };
   icon?: string;
+}
+
+export interface VideoTag {
+  slug: string;
+  name: { en: string; bn: string };
+  createdAt?: string;
+}
+
+export interface VideoPlatformSettings {
+  playbackSpeedEnabled: boolean;
+  pipEnabled: boolean;
+  keyboardShortcutsEnabled: boolean;
+  doubleTapSeekEnabled: boolean;
+  autoPlayNext: boolean;
+  heroH1: string;
+  heroDescription: string;
+  heroCtaLabel: string;
+  seoTitle: string;
+  seoMetaDescription: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface VideoComment {
+  id: string;
+  videoId: string;
+  authorNickname: string;
+  authorAvatar?: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface VideoEngagementSummary {
+  likesCount: number;
+  dislikesCount: number;
+  favoritesCount: number;
+  commentsCount: number;
+  creatorSubscribersCount: number;
+  viewerReaction: 'like' | 'dislike' | null;
+  viewerFavorited: boolean;
+  viewerSubscribed: boolean;
+  tablesAvailable: boolean;
 }
 
 export interface AdminBroadcastItem extends RoomBroadcast {
@@ -717,5 +767,6 @@ export interface VideoAdSettings {
   skipSeconds: number;
   frequency: string;
 }
+
 
 

@@ -9,6 +9,7 @@ export interface JoinQueueParams {
   regionPool: 'bangladesh' | 'international' | 'any';
   interests: string[];
   is18Verified: boolean;
+  ageDeclarationAccepted?: boolean;
 }
 
 export interface JoinQueueResponse {
@@ -32,9 +33,17 @@ export const matchmakingService = {
    */
   async joinQueue(params: JoinQueueParams): Promise<JoinQueueResponse> {
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      try {
+        const { getAuthToken } = await import('./messagingService');
+        const token = await getAuthToken();
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+      } catch {
+        // Optional token lookup
+      }
       const res = await fetch('/api/matchmaking/join', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(params),
       });
 

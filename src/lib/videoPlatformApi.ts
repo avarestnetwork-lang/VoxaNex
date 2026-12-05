@@ -1,5 +1,13 @@
 import { EXOCLICK_CONFIG } from '../config/adsConfig';
-import type { VideoAdSettings, VideoCategory, VideoItem } from '../types';
+import type {
+  VideoAdSettings,
+  VideoCategory,
+  VideoComment,
+  VideoEngagementSummary,
+  VideoItem,
+  VideoPlatformSettings,
+  VideoTag,
+} from '../types';
 import {
   buildAuditFailureResponse,
   isMissingRelationOrColumnError,
@@ -48,6 +56,8 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const ALLOWED_VIDEO_UPLOAD_MIMES = new Set(['video/mp4', 'video/webm']);
 const ALLOWED_THUMBNAIL_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const ALLOWED_VISIBILITIES = new Set(['public', 'unlisted', 'private']);
+const ALLOWED_VIDEO_STATUSES = new Set(['pending_review', 'published', 'rejected', 'takedown']);
+const VIDEO_PLATFORM_MIGRATION_FILE = 'supabase/migrations/20261205000001_video_platform_redesign_player_seo_tags.sql';
 const ALLOWED_REPORT_REASONS = new Set([
   'inappropriate',
   'non_consensual',
@@ -79,6 +89,21 @@ const ALLOWED_CATEGORY_FALLBACK_SLUGS = new Set([
   'gaming',
   'bangla-vlog',
 ]);
+
+export const DEFAULT_VIDEO_PLATFORM_SETTINGS: VideoPlatformSettings = {
+  playbackSpeedEnabled: true,
+  pipEnabled: true,
+  keyboardShortcutsEnabled: true,
+  doubleTapSeekEnabled: true,
+  autoPlayNext: false,
+  heroH1: 'Free Porn Videos & XXX Movies - Sex Videos Tube',
+  heroDescription:
+    'Explore curated 18+ community uploads, trending HD clips, Shorts, and creator channels on ChatLustora Video Hub.',
+  heroCtaLabel: 'Watch Now',
+  seoTitle: 'Free Porn Videos & XXX Movies - Sex Videos Tube',
+  seoMetaDescription:
+    'Watch Free Porn Videos & XXX Movies - Sex Videos Tube on ChatLustora Video Hub. Stream trending 18+ community clips, categories, shorts, and verified creator channels.',
+};
 
 const DEFAULT_WORKER_MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB ceiling
 const VIEW_COOLDOWN_MS = 60 * 1000;
@@ -112,6 +137,54 @@ function getClientIp(request: Request): string {
 function sanitizeText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
   return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+}
+
+export function normalizeTaxonomySlug(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(/^#+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+export function normalizeTagList(raw: unknown): string[] {
+  const items: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const v of raw) {
+      if (typeof v === 'string') items.push(v);
+    }
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          for (const v of parsed) {
+            if (typeof v === 'string') items.push(v);
+          }
+        }
+      } catch {
+        trimmed.split(',').forEach((part) => items.push(part));
+      }
+    } else if (trimmed) {
+      trimmed.split(',').forEach((part) => items.push(part));
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const slug = normalizeTaxonomySlug(item);
+    if (slug && slug.length >= 2 && !seen.has(slug)) {
+      seen.add(slug);
+      out.push(slug);
+      if (out.length >= 12) break;
+    }
+  }
+  return out;
 }
 
 export function isValidVastUrl(rawUrl: unknown, allowHttpLoopback = false): boolean {
@@ -253,6 +326,63 @@ async function fetchAdSettingsRow(ctx: VideoWorkerContext): Promise<{
   }
 }
 
+function normalizePlatformSettingsRow(row: any): VideoPlatformSettings {
+  return {
+    playbackSpeedEnabled:
+      typeof row?.playback_speed_enabled === 'boolean'
+        ? row.playback_speed_enabled
+        : DEFAULT_VIDEO_PLATFORM_SETTINGS.playbackSpeedEnabled,
+    pipEnabled:
+      typeof row?.pip_enabled === 'boolean' ? row.pip_enabled : DEFAULT_VIDEO_PLATFORM_SETTINGS.pipEnabled,
+    keyboardShortcutsEnabled:
+      typeof row?.keyboard_shortcuts_enabled === 'boolean'
+        ? row.keyboard_shortcuts_enabled
+        : DEFAULT_VIDEO_PLATFORM_SETTINGS.keyboardShortcutsEnabled,
+    doubleTapSeekEnabled:
+      typeof row?.double_tap_seek_enabled === 'boolean'
+        ? row.double_tap_seek_enabled
+        : DEFAULT_VIDEO_PLATFORM_SETTINGS.doubleTapSeekEnabled,
+    autoPlayNext:
+      typeof row?.auto_play_next === 'boolean'
+        ? row.auto_play_next
+        : DEFAULT_VIDEO_PLATFORM_SETTINGS.autoPlayNext,
+    heroH1: sanitizeText(row?.hero_h1, 160) || DEFAULT_VIDEO_PLATFORM_SETTINGS.heroH1,
+    heroDescription: sanitizeText(row?.hero_description, 500) || DEFAULT_VIDEO_PLATFORM_SETTINGS.heroDescription,
+    heroCtaLabel: sanitizeText(row?.hero_cta_label, 48) || DEFAULT_VIDEO_PLATFORM_SETTINGS.heroCtaLabel,
+    seoTitle: sanitizeText(row?.seo_title, 160) || DEFAULT_VIDEO_PLATFORM_SETTINGS.seoTitle,
+    seoMetaDescription:
+      sanitizeText(row?.seo_meta_description, 320) || DEFAULT_VIDEO_PLATFORM_SETTINGS.seoMetaDescription,
+    updatedAt: typeof row?.updated_at === 'string' ? row.updated_at : undefined,
+    updatedBy: typeof row?.updated_by === 'string' ? row.updated_by : undefined,
+  };
+}
+
+async function fetchPlatformSettingsRow(
+  ctx: Pick<VideoWorkerContext, 'baseSupabaseUrl' | 'supabaseServiceKey'>
+): Promise<{ ok: boolean; settings: VideoPlatformSettings; tableMissing?: boolean }> {
+  if (!ctx.baseSupabaseUrl || !ctx.supabaseServiceKey) {
+    return { ok: true, settings: { ...DEFAULT_VIDEO_PLATFORM_SETTINGS }, tableMissing: true };
+  }
+  try {
+    const res = await supabaseServiceFetch(
+      ctx,
+      'video_platform_settings?id=eq.1&select=id,playback_speed_enabled,pip_enabled,keyboard_shortcuts_enabled,double_tap_seek_enabled,auto_play_next,hero_h1,hero_description,hero_cta_label,seo_title,seo_meta_description,updated_by,updated_at'
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      if (isMissingRelationOrColumnError(res.status, txt, 'video_platform_settings')) {
+        return { ok: true, settings: { ...DEFAULT_VIDEO_PLATFORM_SETTINGS }, tableMissing: true };
+      }
+      return { ok: true, settings: { ...DEFAULT_VIDEO_PLATFORM_SETTINGS }, tableMissing: true };
+    }
+    const rows: any = await res.json().catch(() => []);
+    const row = Array.isArray(rows) && rows.length > 0 ? rows[0] : {};
+    return { ok: true, settings: normalizePlatformSettingsRow(row) };
+  } catch {
+    return { ok: true, settings: { ...DEFAULT_VIDEO_PLATFORM_SETTINGS }, tableMissing: true };
+  }
+}
+
 async function mapVideoRow(
   row: any,
   options: {
@@ -329,6 +459,13 @@ async function mapVideoRow(
     title: String(row?.title || 'Untitled Video'),
     description: String(row?.description || ''),
     categorySlug: String(row?.category_slug || 'entertainment'),
+    tags: Array.isArray(row?.tags) ? normalizeTagList(row.tags) : [],
+    seoTitle: row?.seo_title ? String(row.seo_title) : undefined,
+    seoMetaDescription: row?.seo_meta_description ? String(row.seo_meta_description) : undefined,
+    isShort: Boolean(row?.is_short),
+    likesCount: Number(row?.likes_count || 0),
+    dislikesCount: Number(row?.dislikes_count || 0),
+    commentsCount: Number(row?.comments_count || 0),
     videoUrl: playbackUrl,
     thumbnailUrl: resolvedThumbUrl,
     durationSeconds: Number(row?.duration_seconds || 0),
@@ -340,7 +477,7 @@ async function mapVideoRow(
     createdAt: String(row?.created_at || new Date().toISOString()),
     publishedAt: row?.published_at ? String(row.published_at) : undefined,
     playbackExpiresAt,
-    visibility: row?.visibility ? String(row.visibility) : 'public',
+    visibility: (row?.visibility ? String(row.visibility) : 'public') as VideoItem['visibility'],
     mimeType: row?.mime_type ? String(row.mime_type) : undefined,
     fileSizeBytes: row?.file_size_bytes !== undefined && row?.file_size_bytes !== null
       ? Number(row.file_size_bytes)
@@ -366,8 +503,14 @@ function getVideoDbMissingResponse(): Response {
   );
 }
 
+const PUBLIC_VIDEO_SELECT_EXT =
+  'id,uploader_id,uploader_guest_id,uploader_nickname,title,description,category_slug,tags,seo_title,seo_meta_description,is_short,likes_count,dislikes_count,comments_count,thumbnail_url,thumbnail_r2_key,duration_seconds,view_count,status,visibility,is_featured,is_trending,created_at,published_at';
+
 const PUBLIC_VIDEO_SELECT =
   'id,uploader_id,uploader_guest_id,uploader_nickname,title,description,category_slug,thumbnail_url,thumbnail_r2_key,duration_seconds,view_count,status,visibility,is_featured,is_trending,created_at,published_at';
+
+const DETAIL_VIDEO_SELECT_EXT =
+  'id,uploader_id,uploader_guest_id,uploader_nickname,title,description,category_slug,tags,seo_title,seo_meta_description,is_short,likes_count,dislikes_count,comments_count,video_url,r2_object_key,thumbnail_url,thumbnail_r2_key,mime_type,file_size_bytes,duration_seconds,view_count,status,visibility,is_featured,is_trending,uploader_attestation_accepted,created_at,published_at,moderation_reason,moderated_by,moderated_at';
 
 const DETAIL_VIDEO_SELECT =
   'id,uploader_id,uploader_guest_id,uploader_nickname,title,description,category_slug,video_url,r2_object_key,thumbnail_url,thumbnail_r2_key,mime_type,file_size_bytes,duration_seconds,view_count,status,visibility,is_featured,is_trending,uploader_attestation_accepted,created_at,published_at,moderation_reason,moderated_by,moderated_at';
@@ -383,6 +526,47 @@ export async function handlePublicVideoPlatformRoute(
   const path = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
   if (path !== '/api/videos' && !path.startsWith('/api/videos/')) {
     return null;
+  }
+
+  // 0a. GET /api/videos/settings (Video Hub Player & Homepage SEO config)
+  if (path === '/api/videos/settings' && request.method === 'GET') {
+    const result = await fetchPlatformSettingsRow(ctx);
+    return videoJson({
+      success: true,
+      settings: result.settings,
+      tablesAvailable: !result.tableMissing,
+    });
+  }
+
+  // 0b. GET /api/videos/tags (Admin-managed tags)
+  if (path === '/api/videos/tags' && request.method === 'GET') {
+    if (!ctx.baseSupabaseUrl || !ctx.supabaseServiceKey) {
+      return getVideoDbMissingResponse();
+    }
+    try {
+      const res = await supabaseServiceFetch(ctx, 'video_tags?select=slug,name,created_at&order=slug.asc');
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '');
+        if (isMissingRelationOrColumnError(res.status, errTxt, 'video_tags')) {
+          return videoJson({ success: true, tags: [] as VideoTag[], tableMissing: true });
+        }
+        return videoJson({ success: false, error: 'Failed to load video tags.' }, 502);
+      }
+      const rows: any = await res.json().catch(() => []);
+      const tags: VideoTag[] = Array.isArray(rows)
+        ? rows.map((r) => ({
+            slug: normalizeTaxonomySlug(r.slug),
+            name:
+              typeof r.name === 'object' && r.name
+                ? r.name
+                : { en: String(r.slug || ''), bn: String(r.slug || '') },
+            createdAt: typeof r.created_at === 'string' ? r.created_at : undefined,
+          }))
+        : [];
+      return videoJson({ success: true, tags });
+    } catch {
+      return videoJson({ success: false, error: 'Network error fetching video tags.' }, 502);
+    }
   }
 
   // 1. GET /api/videos/categories
@@ -594,6 +778,8 @@ export async function handlePublicVideoPlatformRoute(
 
     const category = sanitizeText(url.searchParams.get('category'), 64).toLowerCase();
     const q = sanitizeText(url.searchParams.get('q'), 100);
+    const tag = normalizeTaxonomySlug(url.searchParams.get('tag'));
+    const shortsOnly = url.searchParams.get('shorts') === 'true' || category === 'shorts';
     const sort = sanitizeText(url.searchParams.get('sort'), 24).toLowerCase() || 'latest';
     const creator = sanitizeText(url.searchParams.get('creator'), 64);
     const rawLimit = Number(url.searchParams.get('limit') || 36);
@@ -601,17 +787,26 @@ export async function handlePublicVideoPlatformRoute(
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(60, Math.round(rawLimit))) : 36;
     const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.round(rawOffset)) : 0;
 
-    const buildQuery = (selectFields: string, includeVisibility: boolean, includeNicknameFilter: boolean): string => {
+    const buildQuery = (
+      selectFields: string,
+      opts: { includeVisibility: boolean; includeNicknameFilter: boolean; includeExtendedFilters: boolean }
+    ): string => {
       const filters: string[] = ['status=eq.published'];
-      if (includeVisibility) filters.push('visibility=eq.public');
-      if (category && category !== 'all') {
+      if (opts.includeVisibility) filters.push('visibility=eq.public');
+      if (category && category !== 'all' && category !== 'popular' && category !== 'newest' && category !== 'latest' && category !== 'shorts' && category !== 'top-rated') {
         if (category === 'trending') {
           filters.push('is_trending=eq.true');
         } else {
           filters.push(`category_slug=eq.${encodeURIComponent(category)}`);
         }
       }
-      if (creator && includeNicknameFilter) {
+      if (shortsOnly && opts.includeExtendedFilters) {
+        filters.push('is_short=eq.true');
+      }
+      if (tag && opts.includeExtendedFilters) {
+        filters.push(`tags=cs.${encodeURIComponent(`{${tag}}`)}`);
+      }
+      if (creator && opts.includeNicknameFilter) {
         filters.push(`uploader_nickname=ilike.${encodeURIComponent(creator)}`);
       }
       if (q) {
@@ -621,7 +816,7 @@ export async function handlePublicVideoPlatformRoute(
             `title.ilike.*${cleanPattern}*`,
             `description.ilike.*${cleanPattern}*`,
           ];
-          if (includeNicknameFilter) {
+          if (opts.includeNicknameFilter) {
             orParts.push(`uploader_nickname.ilike.*${cleanPattern}*`);
           }
           filters.push(`or=(${orParts.map(encodeURIComponent).join(',')})`);
@@ -630,6 +825,12 @@ export async function handlePublicVideoPlatformRoute(
       let order = 'published_at.desc.nullslast,created_at.desc';
       if (sort === 'trending') {
         order = 'is_trending.desc,view_count.desc,created_at.desc';
+      } else if (sort === 'popular') {
+        order = 'view_count.desc,published_at.desc.nullslast,created_at.desc';
+      } else if (sort === 'top_rated' || sort === 'top-rated') {
+        order = opts.includeExtendedFilters
+          ? 'likes_count.desc,view_count.desc,created_at.desc'
+          : 'view_count.desc,created_at.desc';
       } else if (sort === 'featured') {
         order = 'is_featured.desc,view_count.desc,created_at.desc';
       }
@@ -638,7 +839,32 @@ export async function handlePublicVideoPlatformRoute(
 
     const r2Config = resolveVideoR2Config(ctx.env);
     try {
-      let res = await supabaseServiceFetch(ctx, buildQuery(PUBLIC_VIDEO_SELECT, true, true));
+      let res = await supabaseServiceFetch(
+        ctx,
+        buildQuery(PUBLIC_VIDEO_SELECT_EXT, {
+          includeVisibility: true,
+          includeNicknameFilter: true,
+          includeExtendedFilters: true,
+        })
+      );
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '');
+        if (
+          isMissingRelationOrColumnError(res.status, errTxt, 'tags') ||
+          isMissingRelationOrColumnError(res.status, errTxt, 'is_short') ||
+          isMissingRelationOrColumnError(res.status, errTxt, 'likes_count') ||
+          isMissingRelationOrColumnError(res.status, errTxt, 'seo_title')
+        ) {
+          res = await supabaseServiceFetch(
+            ctx,
+            buildQuery(PUBLIC_VIDEO_SELECT, {
+              includeVisibility: true,
+              includeNicknameFilter: true,
+              includeExtendedFilters: false,
+            })
+          );
+        }
+      }
       if (!res.ok) {
         const errTxt = await res.text().catch(() => '');
         if (
@@ -646,18 +872,31 @@ export async function handlePublicVideoPlatformRoute(
           isMissingRelationOrColumnError(res.status, errTxt, 'visibility') ||
           isMissingRelationOrColumnError(res.status, errTxt, 'thumbnail_r2_key')
         ) {
-          res = await supabaseServiceFetch(ctx, buildQuery(LEGACY_VIDEO_SELECT, false, false));
+          res = await supabaseServiceFetch(
+            ctx,
+            buildQuery(LEGACY_VIDEO_SELECT, {
+              includeVisibility: false,
+              includeNicknameFilter: false,
+              includeExtendedFilters: false,
+            })
+          );
         }
       }
       if (!res.ok) {
         return videoJson({ success: false, error: 'Failed to load published videos.' }, 502);
       }
       const rows: any = await res.json().catch(() => []);
-      const videos = Array.isArray(rows)
-        ? await Promise.all(
-            rows.map((r) => mapVideoRow(r, { r2Config, includeSignedPlayback: false }))
-          )
+      let videos = Array.isArray(rows)
+        ? await Promise.all(rows.map((r) => mapVideoRow(r, { r2Config, includeSignedPlayback: false })))
         : [];
+      if (tag) {
+        videos = videos.filter((v) => Array.isArray(v.tags) && v.tags.includes(tag));
+      }
+      if (shortsOnly) {
+        videos = videos.filter(
+          (v) => v.isShort === true || (v.durationSeconds !== undefined && v.durationSeconds > 0 && v.durationSeconds <= 60)
+        );
+      }
       return videoJson({
         success: true,
         videos,
@@ -943,8 +1182,12 @@ export async function handlePublicVideoPlatformRoute(
       }
     }
 
+    const tags = normalizeTagList(formData.get('tags'));
+    const rawIsShort = String(formData.get('isShort') || '').toLowerCase();
+    const isShort = rawIsShort === 'true' || rawIsShort === '1' || (durationSeconds > 0 && durationSeconds <= 60);
+
     // Force initial pending_review status regardless of any spoofed body parameter
-    const insertPayload = {
+    const insertPayload: Record<string, any> = {
       id: videoId,
       uploader_id: authRes.isGuestCaller ? null : authRes.verifiedUserId,
       uploader_guest_id: authRes.isGuestCaller ? authRes.verifiedUserId : null,
@@ -966,9 +1209,11 @@ export async function handlePublicVideoPlatformRoute(
       is_trending: false,
       uploader_attestation_accepted: true,
     };
+    if (tags.length > 0) insertPayload.tags = tags;
+    if (isShort) insertPayload.is_short = true;
 
     try {
-      const dbRes = await supabaseServiceFetch(ctx, 'videos', {
+      let dbRes = await supabaseServiceFetch(ctx, 'videos', {
         method: 'POST',
         headers: { Prefer: 'return=representation' },
         body: JSON.stringify(insertPayload),
@@ -976,18 +1221,33 @@ export async function handlePublicVideoPlatformRoute(
 
       if (!dbRes.ok) {
         const dbErrText = await dbRes.text().catch(() => '');
-        // Roll back R2 objects immediately on DB failure
-        await deleteVideoObjectFromR2({ r2Binding, config: r2Check.config, objectKey: videoObjectKey });
-        if (thumbObjectKey) {
-          await deleteVideoObjectFromR2({ r2Binding, config: r2Check.config, objectKey: thumbObjectKey });
+        if (
+          isMissingRelationOrColumnError(dbRes.status, dbErrText, 'tags') ||
+          isMissingRelationOrColumnError(dbRes.status, dbErrText, 'is_short')
+        ) {
+          delete insertPayload.tags;
+          delete insertPayload.is_short;
+          dbRes = await supabaseServiceFetch(ctx, 'videos', {
+            method: 'POST',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify(insertPayload),
+          });
         }
-        return videoJson(
-          {
-            success: false,
-            error: `Database rejected video metadata persistence: ${dbErrText.slice(0, 140) || `HTTP ${dbRes.status}`}. Uploaded object rolled back.`,
-          },
-          502
-        );
+        if (!dbRes.ok) {
+          const finalErrText = dbErrText || (await dbRes.text().catch(() => ''));
+          // Roll back R2 objects immediately on DB failure
+          await deleteVideoObjectFromR2({ r2Binding, config: r2Check.config, objectKey: videoObjectKey });
+          if (thumbObjectKey) {
+            await deleteVideoObjectFromR2({ r2Binding, config: r2Check.config, objectKey: thumbObjectKey });
+          }
+          return videoJson(
+            {
+              success: false,
+              error: `Database rejected video metadata persistence: ${finalErrText.slice(0, 140) || `HTTP ${dbRes.status}`}. Uploaded object rolled back.`,
+            },
+            502
+          );
+        }
       }
 
       const insertedRows: any = await dbRes.json().catch(() => []);
@@ -1172,6 +1432,474 @@ export async function handlePublicVideoPlatformRoute(
     }
   }
 
+  // 9b. GET /api/videos/:id/engagement (Real DB-backed reaction, favorite, comment & subscriber counts)
+  const engagementMatch = path.match(/^\/api\/videos\/([^/]+)\/engagement$/);
+  if (engagementMatch && request.method === 'GET') {
+    if (!ctx.baseSupabaseUrl || !ctx.supabaseServiceKey) {
+      return getVideoDbMissingResponse();
+    }
+    const videoId = decodeURIComponent(engagementMatch[1]).trim();
+    if (!UUID_REGEX.test(videoId)) {
+      return videoJson({ success: false, error: 'Video not found.' }, 404);
+    }
+
+    let actorKey: string | null = null;
+    if (request.headers.get('Authorization')?.startsWith('Bearer ')) {
+      const authRes = await ctx.authenticateRequest(request, url);
+      if (!('errorResponse' in authRes)) {
+        actorKey = `${authRes.isGuestCaller ? 'guest' : 'user'}:${authRes.verifiedUserId}`;
+      }
+    }
+
+    const summary: VideoEngagementSummary = {
+      likesCount: 0,
+      dislikesCount: 0,
+      favoritesCount: 0,
+      commentsCount: 0,
+      creatorSubscribersCount: 0,
+      viewerReaction: null,
+      viewerFavorited: false,
+      viewerSubscribed: false,
+      tablesAvailable: true,
+    };
+
+    try {
+      const vidRes = await supabaseServiceFetch(
+        ctx,
+        `videos?id=eq.${encodeURIComponent(videoId)}&select=id,uploader_nickname`
+      );
+      const vidRows: any = vidRes.ok ? await vidRes.json().catch(() => []) : [];
+      const creatorNickname = sanitizeText(vidRows?.[0]?.uploader_nickname || '', 64);
+      const creatorKey = creatorNickname.toLowerCase();
+
+      const [reactRes, favRes, commRes, subRes] = await Promise.all([
+        supabaseServiceFetch(ctx, `video_reactions?video_id=eq.${encodeURIComponent(videoId)}&select=actor_key,reaction`),
+        supabaseServiceFetch(ctx, `video_favorites?video_id=eq.${encodeURIComponent(videoId)}&select=actor_key`),
+        supabaseServiceFetch(ctx, `video_comments?video_id=eq.${encodeURIComponent(videoId)}&status=eq.published&select=id`),
+        creatorKey
+          ? supabaseServiceFetch(ctx, `creator_subscriptions?creator_key=eq.${encodeURIComponent(creatorKey)}&select=subscriber_key`)
+          : Promise.resolve(new Response('[]', { status: 200 })),
+      ]);
+
+      for (const r of [reactRes, favRes, commRes, subRes]) {
+        if (!r.ok) {
+          const txt = await r.clone().text().catch(() => '');
+          if (isMissingRelationOrColumnError(r.status, txt, 'video_')) {
+            summary.tablesAvailable = false;
+          }
+        }
+      }
+
+      if (reactRes.ok) {
+        const rows: any = await reactRes.json().catch(() => []);
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            if (row.reaction === 'like') summary.likesCount += 1;
+            else if (row.reaction === 'dislike') summary.dislikesCount += 1;
+            if (actorKey && row.actor_key === actorKey) {
+              summary.viewerReaction = row.reaction === 'like' ? 'like' : row.reaction === 'dislike' ? 'dislike' : null;
+            }
+          }
+        }
+      }
+
+      if (favRes.ok) {
+        const rows: any = await favRes.json().catch(() => []);
+        if (Array.isArray(rows)) {
+          summary.favoritesCount = rows.length;
+          if (actorKey) {
+            summary.viewerFavorited = rows.some((r: any) => r.actor_key === actorKey);
+          }
+        }
+      }
+
+      if (commRes.ok) {
+        const rows: any = await commRes.json().catch(() => []);
+        if (Array.isArray(rows)) summary.commentsCount = rows.length;
+      }
+
+      if (subRes.ok) {
+        const rows: any = await subRes.json().catch(() => []);
+        if (Array.isArray(rows)) {
+          summary.creatorSubscribersCount = rows.length;
+          if (actorKey) {
+            summary.viewerSubscribed = rows.some((r: any) => r.subscriber_key === actorKey);
+          }
+        }
+      }
+
+      return videoJson({ success: true, engagement: summary });
+    } catch {
+      summary.tablesAvailable = false;
+      return videoJson({ success: true, engagement: summary });
+    }
+  }
+
+  // 9c. POST /api/videos/:id/reaction (Like / Dislike toggle)
+  const reactionMatch = path.match(/^\/api\/videos\/([^/]+)\/reaction$/);
+  if (reactionMatch && request.method === 'POST') {
+    const authRes = await ctx.authenticateRequest(request, url);
+    if ('errorResponse' in authRes) return authRes.errorResponse;
+    const standingBlock = await ctx.enforceActiveAccountStanding(authRes.verifiedUserId, authRes.isGuestCaller, 'all');
+    if (standingBlock) return standingBlock;
+    if (!ctx.baseSupabaseUrl || !ctx.supabaseServiceKey) return getVideoDbMissingResponse();
+
+    const videoId = decodeURIComponent(reactionMatch[1]).trim();
+    if (!UUID_REGEX.test(videoId)) return videoJson({ success: false, error: 'Video not found.' }, 404);
+
+    const body: any = await request.json().catch(() => ({}));
+    const action = sanitizeText(body?.reaction, 16).toLowerCase();
+    if (!['like', 'dislike', 'clear'].includes(action)) {
+      return videoJson({ success: false, error: 'Invalid reaction action.' }, 400);
+    }
+
+    const actorKey = `${authRes.isGuestCaller ? 'guest' : 'user'}:${authRes.verifiedUserId}`;
+    try {
+      const existingRes = await supabaseServiceFetch(
+        ctx,
+        `video_reactions?video_id=eq.${encodeURIComponent(videoId)}&actor_key=eq.${encodeURIComponent(actorKey)}&select=id,reaction`
+      );
+      if (!existingRes.ok) {
+        const txt = await existingRes.text().catch(() => '');
+        if (isMissingRelationOrColumnError(existingRes.status, txt, 'video_reactions')) {
+          return videoJson(
+            {
+              success: false,
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+              error: 'Video reactions table not initialized yet.',
+            },
+            503
+          );
+        }
+        return videoJson({ success: false, error: 'Failed to load reaction state.' }, 502);
+      }
+
+      const existingRows: any = await existingRes.json().catch(() => []);
+      const existing = Array.isArray(existingRows) && existingRows[0] ? existingRows[0] : null;
+      let viewerReaction: 'like' | 'dislike' | null = null;
+
+      if (action === 'clear' || (existing && existing.reaction === action)) {
+        await supabaseServiceFetch(
+          ctx,
+          `video_reactions?video_id=eq.${encodeURIComponent(videoId)}&actor_key=eq.${encodeURIComponent(actorKey)}`,
+          { method: 'DELETE' }
+        );
+        viewerReaction = null;
+      } else if (existing) {
+        await supabaseServiceFetch(
+          ctx,
+          `video_reactions?video_id=eq.${encodeURIComponent(videoId)}&actor_key=eq.${encodeURIComponent(actorKey)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ reaction: action, updated_at: new Date().toISOString() }),
+          }
+        );
+        viewerReaction = action as 'like' | 'dislike';
+      } else {
+        await supabaseServiceFetch(ctx, 'video_reactions', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            video_id: videoId,
+            actor_key: actorKey,
+            user_id: authRes.isGuestCaller ? null : authRes.verifiedUserId,
+            guest_id: authRes.isGuestCaller ? authRes.verifiedUserId : null,
+            reaction: action,
+          }),
+        });
+        viewerReaction = action as 'like' | 'dislike';
+      }
+
+      const countRes = await supabaseServiceFetch(
+        ctx,
+        `video_reactions?video_id=eq.${encodeURIComponent(videoId)}&select=reaction`
+      );
+      const countRows: any = countRes.ok ? await countRes.json().catch(() => []) : [];
+      const likesCount = Array.isArray(countRows) ? countRows.filter((r: any) => r.reaction === 'like').length : 0;
+      const dislikesCount = Array.isArray(countRows) ? countRows.filter((r: any) => r.reaction === 'dislike').length : 0;
+
+      await supabaseServiceFetch(ctx, `videos?id=eq.${encodeURIComponent(videoId)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ likes_count: likesCount, dislikes_count: dislikesCount }),
+      }).catch(() => {});
+
+      return videoJson({ success: true, likesCount, dislikesCount, viewerReaction });
+    } catch {
+      return videoJson({ success: false, error: 'Failed to update video reaction.' }, 502);
+    }
+  }
+
+  // 9d. POST /api/videos/:id/favorite (Toggle favorite)
+  const favoriteMatch = path.match(/^\/api\/videos\/([^/]+)\/favorite$/);
+  if (favoriteMatch && request.method === 'POST') {
+    const authRes = await ctx.authenticateRequest(request, url);
+    if ('errorResponse' in authRes) return authRes.errorResponse;
+    const standingBlock = await ctx.enforceActiveAccountStanding(authRes.verifiedUserId, authRes.isGuestCaller, 'all');
+    if (standingBlock) return standingBlock;
+    if (!ctx.baseSupabaseUrl || !ctx.supabaseServiceKey) return getVideoDbMissingResponse();
+
+    const videoId = decodeURIComponent(favoriteMatch[1]).trim();
+    if (!UUID_REGEX.test(videoId)) return videoJson({ success: false, error: 'Video not found.' }, 404);
+
+    const actorKey = `${authRes.isGuestCaller ? 'guest' : 'user'}:${authRes.verifiedUserId}`;
+    try {
+      const checkRes = await supabaseServiceFetch(
+        ctx,
+        `video_favorites?video_id=eq.${encodeURIComponent(videoId)}&actor_key=eq.${encodeURIComponent(actorKey)}&select=id`
+      );
+      if (!checkRes.ok) {
+        const txt = await checkRes.text().catch(() => '');
+        if (isMissingRelationOrColumnError(checkRes.status, txt, 'video_favorites')) {
+          return videoJson(
+            {
+              success: false,
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+              error: 'Video favorites table not initialized yet.',
+            },
+            503
+          );
+        }
+        return videoJson({ success: false, error: 'Failed to check favorites.' }, 502);
+      }
+
+      const existingRows: any = await checkRes.json().catch(() => []);
+      const currentlyFavorited = Array.isArray(existingRows) && existingRows.length > 0;
+      if (currentlyFavorited) {
+        await supabaseServiceFetch(
+          ctx,
+          `video_favorites?video_id=eq.${encodeURIComponent(videoId)}&actor_key=eq.${encodeURIComponent(actorKey)}`,
+          { method: 'DELETE' }
+        );
+      } else {
+        await supabaseServiceFetch(ctx, 'video_favorites', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            video_id: videoId,
+            actor_key: actorKey,
+            user_id: authRes.isGuestCaller ? null : authRes.verifiedUserId,
+            guest_id: authRes.isGuestCaller ? authRes.verifiedUserId : null,
+          }),
+        });
+      }
+
+      const allRes = await supabaseServiceFetch(
+        ctx,
+        `video_favorites?video_id=eq.${encodeURIComponent(videoId)}&select=id`
+      );
+      const allRows: any = allRes.ok ? await allRes.json().catch(() => []) : [];
+      const favoritesCount = Array.isArray(allRows) ? allRows.length : 0;
+
+      return videoJson({
+        success: true,
+        viewerFavorited: !currentlyFavorited,
+        favoritesCount,
+      });
+    } catch {
+      return videoJson({ success: false, error: 'Failed to update favorite state.' }, 502);
+    }
+  }
+
+  // 9e. GET & POST /api/videos/:id/comments
+  const commentsMatch = path.match(/^\/api\/videos\/([^/]+)\/comments$/);
+  if (commentsMatch) {
+    if (!ctx.baseSupabaseUrl || !ctx.supabaseServiceKey) return getVideoDbMissingResponse();
+    const videoId = decodeURIComponent(commentsMatch[1]).trim();
+    if (!UUID_REGEX.test(videoId)) return videoJson({ success: false, error: 'Video not found.' }, 404);
+
+    if (request.method === 'GET') {
+      try {
+        const res = await supabaseServiceFetch(
+          ctx,
+          `video_comments?video_id=eq.${encodeURIComponent(videoId)}&status=eq.published&select=id,video_id,author_nickname,author_avatar,body,created_at&order=created_at.desc&limit=100`
+        );
+        if (!res.ok) {
+          const txt = await res.text().catch(() => '');
+          if (isMissingRelationOrColumnError(res.status, txt, 'video_comments')) {
+            return videoJson({ success: true, comments: [] as VideoComment[], tableMissing: true });
+          }
+          return videoJson({ success: false, error: 'Failed to load comments.' }, 502);
+        }
+        const rows: any = await res.json().catch(() => []);
+        const comments: VideoComment[] = Array.isArray(rows)
+          ? rows.map((r) => ({
+              id: String(r.id),
+              videoId: String(r.video_id || videoId),
+              authorNickname: String(r.author_nickname || 'Member'),
+              authorAvatar: typeof r.author_avatar === 'string' ? r.author_avatar : undefined,
+              body: String(r.body || ''),
+              createdAt: String(r.created_at || new Date().toISOString()),
+            }))
+          : [];
+        return videoJson({ success: true, comments });
+      } catch {
+        return videoJson({ success: false, error: 'Network error loading comments.' }, 502);
+      }
+    }
+
+    if (request.method === 'POST') {
+      const authRes = await ctx.authenticateRequest(request, url);
+      if ('errorResponse' in authRes) return authRes.errorResponse;
+      const standingBlock = await ctx.enforceActiveAccountStanding(authRes.verifiedUserId, authRes.isGuestCaller, 'all');
+      if (standingBlock) return standingBlock;
+
+      const body: any = await request.json().catch(() => null);
+      const commentBody = sanitizeText(body?.body, 800);
+      if (!commentBody || commentBody.length < 2) {
+        return videoJson({ success: false, error: 'Comment must be at least 2 characters.' }, 400);
+      }
+
+      let authorNickname = authRes.guestSession?.nickname || 'Community Member';
+      let authorAvatar = authRes.guestSession?.avatar || '👤';
+      if (!authRes.isGuestCaller) {
+        const profRes = await supabaseServiceFetch(
+          ctx,
+          `profiles?id=eq.${encodeURIComponent(authRes.verifiedUserId)}&select=nickname,avatar_url`
+        );
+        if (profRes.ok) {
+          const rows: any = await profRes.json().catch(() => []);
+          if (Array.isArray(rows) && rows[0]) {
+            authorNickname = sanitizeText(rows[0].nickname, 64) || authorNickname;
+            authorAvatar = typeof rows[0].avatar_url === 'string' && rows[0].avatar_url ? rows[0].avatar_url : authorAvatar;
+          }
+        }
+      }
+
+      const insertRes = await supabaseServiceFetch(ctx, 'video_comments', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          video_id: videoId,
+          author_user_id: authRes.isGuestCaller ? null : authRes.verifiedUserId,
+          author_guest_id: authRes.isGuestCaller ? authRes.verifiedUserId : null,
+          author_nickname: authorNickname,
+          author_avatar: authorAvatar,
+          body: commentBody,
+          status: 'published',
+        }),
+      });
+
+      if (!insertRes.ok) {
+        const txt = await insertRes.text().catch(() => '');
+        if (isMissingRelationOrColumnError(insertRes.status, txt, 'video_comments')) {
+          return videoJson(
+            {
+              success: false,
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+              error: 'Comments table not initialized yet.',
+            },
+            503
+          );
+        }
+        return videoJson({ success: false, error: 'Failed to publish comment.' }, 502);
+      }
+
+      const createdRows: any = await insertRes.json().catch(() => []);
+      const row = Array.isArray(createdRows) && createdRows[0] ? createdRows[0] : {};
+      const countRes = await supabaseServiceFetch(
+        ctx,
+        `video_comments?video_id=eq.${encodeURIComponent(videoId)}&status=eq.published&select=id`
+      );
+      const allComments: any = countRes.ok ? await countRes.json().catch(() => []) : [];
+      const commentsCount = Array.isArray(allComments) ? allComments.length : 1;
+      await supabaseServiceFetch(ctx, `videos?id=eq.${encodeURIComponent(videoId)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ comments_count: commentsCount }),
+      }).catch(() => {});
+
+      return videoJson(
+        {
+          success: true,
+          commentsCount,
+          comment: {
+            id: String(row.id || crypto.randomUUID()),
+            videoId,
+            authorNickname,
+            authorAvatar,
+            body: commentBody,
+            createdAt: String(row.created_at || new Date().toISOString()),
+          } as VideoComment,
+        },
+        201
+      );
+    }
+  }
+
+  // 9f. POST /api/videos/creator/:slug/subscribe (Creator follow/subscribe toggle)
+  const subscribeMatch = path.match(/^\/api\/videos\/creator\/([^/]+)\/subscribe$/);
+  if (subscribeMatch && request.method === 'POST') {
+    const authRes = await ctx.authenticateRequest(request, url);
+    if ('errorResponse' in authRes) return authRes.errorResponse;
+    const standingBlock = await ctx.enforceActiveAccountStanding(authRes.verifiedUserId, authRes.isGuestCaller, 'all');
+    if (standingBlock) return standingBlock;
+    if (!ctx.baseSupabaseUrl || !ctx.supabaseServiceKey) return getVideoDbMissingResponse();
+
+    const creatorNickname = sanitizeText(decodeURIComponent(subscribeMatch[1]), 64);
+    const creatorKey = creatorNickname.toLowerCase();
+    if (!creatorKey) return videoJson({ success: false, error: 'Creator identifier required.' }, 400);
+
+    const subscriberKey = `${authRes.isGuestCaller ? 'guest' : 'user'}:${authRes.verifiedUserId}`;
+    try {
+      const checkRes = await supabaseServiceFetch(
+        ctx,
+        `creator_subscriptions?creator_key=eq.${encodeURIComponent(creatorKey)}&subscriber_key=eq.${encodeURIComponent(subscriberKey)}&select=id`
+      );
+      if (!checkRes.ok) {
+        const txt = await checkRes.text().catch(() => '');
+        if (isMissingRelationOrColumnError(checkRes.status, txt, 'creator_subscriptions')) {
+          return videoJson(
+            {
+              success: false,
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+              error: 'Subscriptions table not initialized yet.',
+            },
+            503
+          );
+        }
+        return videoJson({ success: false, error: 'Failed to update subscription.' }, 502);
+      }
+      const existingRows: any = await checkRes.json().catch(() => []);
+      const isSub = Array.isArray(existingRows) && existingRows.length > 0;
+      if (isSub) {
+        await supabaseServiceFetch(
+          ctx,
+          `creator_subscriptions?creator_key=eq.${encodeURIComponent(creatorKey)}&subscriber_key=eq.${encodeURIComponent(subscriberKey)}`,
+          { method: 'DELETE' }
+        );
+      } else {
+        await supabaseServiceFetch(ctx, 'creator_subscriptions', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            creator_key: creatorKey,
+            creator_nickname: creatorNickname,
+            subscriber_key: subscriberKey,
+            subscriber_user_id: authRes.isGuestCaller ? null : authRes.verifiedUserId,
+            subscriber_guest_id: authRes.isGuestCaller ? authRes.verifiedUserId : null,
+          }),
+        });
+      }
+      const allRes = await supabaseServiceFetch(
+        ctx,
+        `creator_subscriptions?creator_key=eq.${encodeURIComponent(creatorKey)}&select=id`
+      );
+      const allRows: any = allRes.ok ? await allRes.json().catch(() => []) : [];
+      return videoJson({
+        success: true,
+        subscribed: !isSub,
+        subscribersCount: Array.isArray(allRows) ? allRows.length : 0,
+      });
+    } catch {
+      return videoJson({ success: false, error: 'Failed to update creator subscription.' }, 502);
+    }
+  }
+
   // 10. GET /api/videos/:id (Public Published Detail + Short-Lived Signed Playback URL)
   const detailMatch = path.match(/^\/api\/videos\/([^/]+)$/);
   if (detailMatch && request.method === 'GET') {
@@ -1186,8 +1914,22 @@ export async function handlePublicVideoPlatformRoute(
     try {
       let res = await supabaseServiceFetch(
         ctx,
-        `videos?id=eq.${encodeURIComponent(videoId)}&select=${DETAIL_VIDEO_SELECT}`
+        `videos?id=eq.${encodeURIComponent(videoId)}&select=${DETAIL_VIDEO_SELECT_EXT}`
       );
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '');
+        if (
+          isMissingRelationOrColumnError(res.status, errTxt, 'tags') ||
+          isMissingRelationOrColumnError(res.status, errTxt, 'seo_title') ||
+          isMissingRelationOrColumnError(res.status, errTxt, 'is_short') ||
+          isMissingRelationOrColumnError(res.status, errTxt, 'likes_count')
+        ) {
+          res = await supabaseServiceFetch(
+            ctx,
+            `videos?id=eq.${encodeURIComponent(videoId)}&select=${DETAIL_VIDEO_SELECT}`
+          );
+        }
+      }
       if (!res.ok) {
         const errTxt = await res.text().catch(() => '');
         if (
@@ -1846,7 +2588,438 @@ export async function handleAdminVideoPlatformRoute(
     );
   }
 
-  // 8. PATCH /api/admin/videos/:id
+  // 7b. ADMIN PLATFORM SETTINGS (Player Settings + Video Homepage SEO — strictly isolated from Community)
+  if (normalizedAdminPath === '/api/admin/videos/platform-settings') {
+    if (request.method === 'GET') {
+      const result = await fetchPlatformSettingsRow(adminCtx);
+      return videoJson(
+        {
+          success: true,
+          settings: result.settings,
+          migrationRequired: Boolean(result.tableMissing),
+          migrationFile: result.tableMissing ? VIDEO_PLATFORM_MIGRATION_FILE : undefined,
+        },
+        200,
+        adminCtx.noStoreHeaders
+      );
+    }
+
+    if (request.method === 'POST' || request.method === 'PATCH') {
+      const body: any = await request.json().catch(() => null);
+      if (!body || typeof body !== 'object') {
+        return videoJson({ success: false, error: 'Invalid settings payload.' }, 400, adminCtx.noStoreHeaders);
+      }
+
+      const currentRes = await fetchPlatformSettingsRow(adminCtx);
+      const current = currentRes.settings;
+
+      const payload = {
+        id: 1,
+        playback_speed_enabled:
+          body.playbackSpeedEnabled !== undefined ? Boolean(body.playbackSpeedEnabled) : current.playbackSpeedEnabled,
+        pip_enabled: body.pipEnabled !== undefined ? Boolean(body.pipEnabled) : current.pipEnabled,
+        keyboard_shortcuts_enabled:
+          body.keyboardShortcutsEnabled !== undefined
+            ? Boolean(body.keyboardShortcutsEnabled)
+            : current.keyboardShortcutsEnabled,
+        double_tap_seek_enabled:
+          body.doubleTapSeekEnabled !== undefined ? Boolean(body.doubleTapSeekEnabled) : current.doubleTapSeekEnabled,
+        auto_play_next: body.autoPlayNext !== undefined ? Boolean(body.autoPlayNext) : current.autoPlayNext,
+        hero_h1:
+          typeof body.heroH1 === 'string' && body.heroH1.trim().length > 0
+            ? sanitizeText(body.heroH1, 160)
+            : current.heroH1,
+        hero_description:
+          typeof body.heroDescription === 'string' && body.heroDescription.trim().length > 0
+            ? sanitizeText(body.heroDescription, 500)
+            : current.heroDescription,
+        hero_cta_label:
+          typeof body.heroCtaLabel === 'string' && body.heroCtaLabel.trim().length > 0
+            ? sanitizeText(body.heroCtaLabel, 48)
+            : current.heroCtaLabel,
+        seo_title:
+          typeof body.seoTitle === 'string' && body.seoTitle.trim().length > 0
+            ? sanitizeText(body.seoTitle, 160)
+            : current.seoTitle,
+        seo_meta_description:
+          typeof body.seoMetaDescription === 'string' && body.seoMetaDescription.trim().length > 0
+            ? sanitizeText(body.seoMetaDescription, 320)
+            : current.seoMetaDescription,
+        updated_by: adminCtx.verifiedAdminUsername,
+        updated_at: new Date().toISOString(),
+      };
+
+      const saveRes = await supabaseServiceFetch(adminCtx, 'video_platform_settings', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify(payload),
+      });
+
+      if (!saveRes.ok) {
+        const errTxt = await saveRes.text().catch(() => '');
+        if (isMissingRelationOrColumnError(saveRes.status, errTxt, 'video_platform_settings')) {
+          return videoJson(
+            {
+              success: false,
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+              error: `Apply ${VIDEO_PLATFORM_MIGRATION_FILE} before saving Video Platform settings.`,
+            },
+            503,
+            adminCtx.noStoreHeaders
+          );
+        }
+        return videoJson(
+          { success: false, error: `Failed to save Video Platform settings (HTTP ${saveRes.status}).` },
+          502,
+          adminCtx.noStoreHeaders
+        );
+      }
+
+      const auditRes = await recordAudit('update_video_platform_settings', 'video_platform_settings', '1', {
+        playbackSpeedEnabled: payload.playback_speed_enabled,
+        pipEnabled: payload.pip_enabled,
+        keyboardShortcutsEnabled: payload.keyboard_shortcuts_enabled,
+        doubleTapSeekEnabled: payload.double_tap_seek_enabled,
+        autoPlayNext: payload.auto_play_next,
+        seoTitle: payload.seo_title,
+        heroH1: payload.hero_h1,
+      });
+      if (!auditRes.ok) {
+        return buildAuditFailureResponse(auditRes, {
+          rolledBack: false,
+          mutationApplied: true,
+          partialAction: 'Video Platform settings saved but Admin audit log write failed.',
+        });
+      }
+
+      const rows: any = await saveRes.json().catch(() => []);
+      return videoJson(
+        {
+          success: true,
+          auditRecorded: true,
+          settings: normalizePlatformSettingsRow(Array.isArray(rows) && rows[0] ? rows[0] : payload),
+        },
+        200,
+        adminCtx.noStoreHeaders
+      );
+    }
+  }
+
+  // 7c. ADMIN CATEGORY MANAGEMENT CRUD (Safe Deletion Reassigns Videos — NEVER Deletes Videos)
+  if (normalizedAdminPath === '/api/admin/videos/categories') {
+    if (request.method === 'GET') {
+      const res = await supabaseServiceFetch(adminCtx, 'video_categories?select=slug,name,description,icon,created_at&order=slug.asc');
+      if (!res.ok) {
+        return videoJson({ success: false, error: 'Failed to load categories.' }, 502, adminCtx.noStoreHeaders);
+      }
+      const rows: any = await res.json().catch(() => []);
+      return videoJson({ success: true, categories: Array.isArray(rows) ? rows : [] }, 200, adminCtx.noStoreHeaders);
+    }
+
+    if (request.method === 'POST') {
+      const body: any = await request.json().catch(() => null);
+      const nameEn = sanitizeText(body?.nameEn || body?.name?.en || body?.label, 64);
+      const nameBn = sanitizeText(body?.nameBn || body?.name?.bn || nameEn, 64) || nameEn;
+      const descEn = sanitizeText(body?.descriptionEn || body?.description?.en, 240);
+      const descBn = sanitizeText(body?.descriptionBn || body?.description?.bn || descEn, 240);
+      const icon = sanitizeText(body?.icon, 12) || '🎬';
+      const slug = normalizeTaxonomySlug(body?.slug || nameEn);
+
+      if (!slug || slug.length < 2 || !nameEn) {
+        return videoJson({ success: false, error: 'Category slug and English name are required.' }, 400, adminCtx.noStoreHeaders);
+      }
+
+      const dupRes = await supabaseServiceFetch(adminCtx, `video_categories?slug=eq.${encodeURIComponent(slug)}&select=slug`);
+      const dupRows: any = dupRes.ok ? await dupRes.json().catch(() => []) : [];
+      if (Array.isArray(dupRows) && dupRows.length > 0) {
+        return videoJson({ success: false, error: `Category slug "${slug}" already exists.` }, 409, adminCtx.noStoreHeaders);
+      }
+
+      const insertRes = await supabaseServiceFetch(adminCtx, 'video_categories', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          slug,
+          name: { en: nameEn, bn: nameBn },
+          description: { en: descEn || `${nameEn} community videos`, bn: descBn || `${nameBn} ভিডিও` },
+          icon,
+        }),
+      });
+      if (!insertRes.ok) {
+        return videoJson({ success: false, error: 'Failed to create video category.' }, 502, adminCtx.noStoreHeaders);
+      }
+
+      const auditRes = await recordAudit('create_video_category', 'video_category', slug, { nameEn, nameBn, icon });
+      if (!auditRes.ok) {
+        return buildAuditFailureResponse(auditRes, {
+          rolledBack: false,
+          mutationApplied: true,
+          partialAction: 'Video category created but audit log write failed.',
+        });
+      }
+
+      const created: any = await insertRes.json().catch(() => []);
+      return videoJson(
+        { success: true, auditRecorded: true, category: Array.isArray(created) && created[0] ? created[0] : { slug, name: { en: nameEn, bn: nameBn }, description: { en: descEn, bn: descBn }, icon } },
+        201,
+        adminCtx.noStoreHeaders
+      );
+    }
+  }
+
+  const categoryItemMatch = normalizedAdminPath.match(/^\/api\/admin\/videos\/categories\/([^/]+)$/);
+  if (categoryItemMatch) {
+    const slug = normalizeTaxonomySlug(decodeURIComponent(categoryItemMatch[1]));
+    if (!slug) {
+      return videoJson({ success: false, error: 'Invalid category slug.' }, 400, adminCtx.noStoreHeaders);
+    }
+
+    if (request.method === 'PATCH') {
+      const body: any = await request.json().catch(() => ({}));
+      const updates: Record<string, any> = {};
+      if (body.nameEn || body.nameBn || body.name) {
+        const en = sanitizeText(body.nameEn || body.name?.en, 64);
+        const bn = sanitizeText(body.nameBn || body.name?.bn || en, 64) || en;
+        if (en) updates.name = { en, bn };
+      }
+      if (body.descriptionEn !== undefined || body.descriptionBn !== undefined || body.description) {
+        const en = sanitizeText(body.descriptionEn ?? body.description?.en, 240);
+        const bn = sanitizeText(body.descriptionBn ?? body.description?.bn ?? en, 240);
+        updates.description = { en, bn };
+      }
+      if (typeof body.icon === 'string' && body.icon.trim()) {
+        updates.icon = sanitizeText(body.icon, 12);
+      }
+      if (Object.keys(updates).length === 0) {
+        return videoJson({ success: false, error: 'No category changes provided.' }, 400, adminCtx.noStoreHeaders);
+      }
+      const patchRes = await supabaseServiceFetch(adminCtx, `video_categories?slug=eq.${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify(updates),
+      });
+      if (!patchRes.ok) {
+        return videoJson({ success: false, error: 'Failed to update category.' }, 502, adminCtx.noStoreHeaders);
+      }
+      const rows: any = await patchRes.json().catch(() => []);
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return videoJson({ success: false, error: 'Category not found.' }, 404, adminCtx.noStoreHeaders);
+      }
+      const auditRes = await recordAudit('update_video_category', 'video_category', slug, updates);
+      if (!auditRes.ok) {
+        return buildAuditFailureResponse(auditRes, {
+          rolledBack: false,
+          mutationApplied: true,
+          partialAction: 'Category updated but audit log failed.',
+        });
+      }
+      return videoJson({ success: true, auditRecorded: true, category: rows[0] }, 200, adminCtx.noStoreHeaders);
+    }
+
+    if (request.method === 'DELETE') {
+      if (slug === 'entertainment') {
+        return videoJson(
+          { success: false, error: 'The default "entertainment" fallback category cannot be deleted.' },
+          400,
+          adminCtx.noStoreHeaders
+        );
+      }
+      const reassignTo = normalizeTaxonomySlug(url.searchParams.get('reassignTo')) || 'entertainment';
+      if (reassignTo === slug) {
+        return videoJson(
+          { success: false, error: 'Replacement category must be different from deleted category.' },
+          400,
+          adminCtx.noStoreHeaders
+        );
+      }
+
+      // Verify fallback category exists before reassigning
+      const fallbackCheck = await supabaseServiceFetch(adminCtx, `video_categories?slug=eq.${encodeURIComponent(reassignTo)}&select=slug`);
+      const fallbackRows: any = fallbackCheck.ok ? await fallbackCheck.json().catch(() => []) : [];
+      if (!Array.isArray(fallbackRows) || fallbackRows.length === 0) {
+        return videoJson(
+          { success: false, error: `Target fallback category "${reassignTo}" does not exist.` },
+          400,
+          adminCtx.noStoreHeaders
+        );
+      }
+
+      // Safely reassign any associated videos BEFORE deleting the category so ZERO videos are deleted or orphaned
+      const affectedRes = await supabaseServiceFetch(adminCtx, `videos?category_slug=eq.${encodeURIComponent(slug)}&select=id`);
+      const affectedRows: any = affectedRes.ok ? await affectedRes.json().catch(() => []) : [];
+      if (Array.isArray(affectedRows) && affectedRows.length > 0) {
+        const reassignRes = await supabaseServiceFetch(adminCtx, `videos?category_slug=eq.${encodeURIComponent(slug)}`, {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({ category_slug: reassignTo, updated_at: new Date().toISOString() }),
+        });
+        if (!reassignRes.ok) {
+          return videoJson(
+            { success: false, error: 'Failed to reassign videos before deleting category. No videos deleted.' },
+            502,
+            adminCtx.noStoreHeaders
+          );
+        }
+      }
+
+      const delRes = await supabaseServiceFetch(adminCtx, `video_categories?slug=eq.${encodeURIComponent(slug)}`, {
+        method: 'DELETE',
+      });
+      if (!delRes.ok) {
+        return videoJson({ success: false, error: 'Failed to delete category.' }, 502, adminCtx.noStoreHeaders);
+      }
+
+      const auditRes = await recordAudit('delete_video_category', 'video_category', slug, {
+        reassignedTo: reassignTo,
+        reassignedVideosCount: Array.isArray(affectedRows) ? affectedRows.length : 0,
+      });
+      if (!auditRes.ok) {
+        return buildAuditFailureResponse(auditRes, {
+          rolledBack: false,
+          mutationApplied: true,
+          partialAction: 'Category deleted after reassigning videos, but audit log write failed.',
+        });
+      }
+
+      return videoJson(
+        {
+          success: true,
+          auditRecorded: true,
+          deletedSlug: slug,
+          reassignedTo: reassignTo,
+          reassignedVideosCount: Array.isArray(affectedRows) ? affectedRows.length : 0,
+        },
+        200,
+        adminCtx.noStoreHeaders
+      );
+    }
+  }
+
+  // 7d. ADMIN TAG MANAGEMENT CRUD (Safe Deletion Unlinks Tag — NEVER Deletes Videos)
+  if (normalizedAdminPath === '/api/admin/videos/tags') {
+    if (request.method === 'GET') {
+      const res = await supabaseServiceFetch(adminCtx, 'video_tags?select=slug,name,created_by,created_at&order=slug.asc');
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        if (isMissingRelationOrColumnError(res.status, txt, 'video_tags')) {
+          return videoJson(
+            {
+              success: true,
+              tags: [],
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+            },
+            200,
+            adminCtx.noStoreHeaders
+          );
+        }
+        return videoJson({ success: false, error: 'Failed to load tags.' }, 502, adminCtx.noStoreHeaders);
+      }
+      const rows: any = await res.json().catch(() => []);
+      return videoJson({ success: true, tags: Array.isArray(rows) ? rows : [] }, 200, adminCtx.noStoreHeaders);
+    }
+
+    if (request.method === 'POST') {
+      const body: any = await request.json().catch(() => null);
+      const nameEn = sanitizeText(body?.nameEn || body?.name?.en || body?.slug, 48).replace(/^#+/, '');
+      const nameBn = sanitizeText(body?.nameBn || body?.name?.bn || nameEn, 48) || nameEn;
+      const slug = normalizeTaxonomySlug(body?.slug || nameEn);
+      if (!slug || slug.length < 2) {
+        return videoJson({ success: false, error: 'Tag slug must be at least 2 characters.' }, 400, adminCtx.noStoreHeaders);
+      }
+
+      const dupRes = await supabaseServiceFetch(adminCtx, `video_tags?slug=eq.${encodeURIComponent(slug)}&select=slug`);
+      if (!dupRes.ok) {
+        const txt = await dupRes.text().catch(() => '');
+        if (isMissingRelationOrColumnError(dupRes.status, txt, 'video_tags')) {
+          return videoJson(
+            {
+              success: false,
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+              error: `Apply ${VIDEO_PLATFORM_MIGRATION_FILE} before creating tags.`,
+            },
+            503,
+            adminCtx.noStoreHeaders
+          );
+        }
+      }
+      const dupRows: any = dupRes.ok ? await dupRes.json().catch(() => []) : [];
+      if (Array.isArray(dupRows) && dupRows.length > 0) {
+        return videoJson({ success: false, error: `Tag "#${slug}" already exists.` }, 409, adminCtx.noStoreHeaders);
+      }
+
+      const insertRes = await supabaseServiceFetch(adminCtx, 'video_tags', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          slug,
+          name: { en: nameEn || slug, bn: nameBn || nameEn || slug },
+          created_by: adminCtx.verifiedAdminUsername,
+        }),
+      });
+      if (!insertRes.ok) {
+        return videoJson({ success: false, error: 'Failed to create video tag.' }, 502, adminCtx.noStoreHeaders);
+      }
+      const auditRes = await recordAudit('create_video_tag', 'video_tag', slug, { nameEn, nameBn });
+      if (!auditRes.ok) {
+        return buildAuditFailureResponse(auditRes, {
+          rolledBack: false,
+          mutationApplied: true,
+          partialAction: 'Tag created but audit log write failed.',
+        });
+      }
+      const rows: any = await insertRes.json().catch(() => []);
+      return videoJson(
+        { success: true, auditRecorded: true, tag: Array.isArray(rows) && rows[0] ? rows[0] : { slug, name: { en: nameEn || slug, bn: nameBn || slug } } },
+        201,
+        adminCtx.noStoreHeaders
+      );
+    }
+  }
+
+  const tagItemMatch = normalizedAdminPath.match(/^\/api\/admin\/videos\/tags\/([^/]+)$/);
+  if (tagItemMatch && request.method === 'DELETE') {
+    const slug = normalizeTaxonomySlug(decodeURIComponent(tagItemMatch[1]));
+    if (!slug) {
+      return videoJson({ success: false, error: 'Invalid tag slug.' }, 400, adminCtx.noStoreHeaders);
+    }
+
+    // Remove tag reference from existing videos cleanly without deleting videos
+    const taggedRes = await supabaseServiceFetch(adminCtx, `videos?tags=cs.${encodeURIComponent(`{${slug}}`)}&select=id,tags`);
+    if (taggedRes.ok) {
+      const taggedRows: any = await taggedRes.json().catch(() => []);
+      if (Array.isArray(taggedRows)) {
+        for (const v of taggedRows) {
+          const nextTags = normalizeTagList(v.tags).filter((t) => t !== slug);
+          await supabaseServiceFetch(adminCtx, `videos?id=eq.${encodeURIComponent(v.id)}`, {
+            method: 'PATCH',
+            headers: { Prefer: 'return=minimal' },
+            body: JSON.stringify({ tags: nextTags, updated_at: new Date().toISOString() }),
+          }).catch(() => {});
+        }
+      }
+    }
+
+    const delRes = await supabaseServiceFetch(adminCtx, `video_tags?slug=eq.${encodeURIComponent(slug)}`, {
+      method: 'DELETE',
+    });
+    if (!delRes.ok) {
+      return videoJson({ success: false, error: 'Failed to delete tag.' }, 502, adminCtx.noStoreHeaders);
+    }
+    const auditRes = await recordAudit('delete_video_tag', 'video_tag', slug, { action: 'unlinked_and_deleted' });
+    if (!auditRes.ok) {
+      return buildAuditFailureResponse(auditRes, {
+        rolledBack: false,
+        mutationApplied: true,
+        partialAction: 'Tag deleted but audit log write failed.',
+      });
+    }
+    return videoJson({ success: true, auditRecorded: true, deletedSlug: slug }, 200, adminCtx.noStoreHeaders);
+  }
+
+  // 8. PATCH /api/admin/videos/:id (Complete Admin Edit Modal Backend)
   const patchMatch = normalizedAdminPath.match(/^\/api\/admin\/videos\/([^/]+)$/);
   if (patchMatch && request.method === 'PATCH') {
     const videoId = decodeURIComponent(patchMatch[1]).trim();
@@ -1858,11 +3031,24 @@ export async function handleAdminVideoPlatformRoute(
       return videoJson({ success: false, error: 'Invalid update payload.' }, 400, adminCtx.noStoreHeaders);
     }
 
-    const updates: Record<string, any> = { updated_at: new Date().toISOString() };
+    const nowIso = new Date().toISOString();
+    const updates: Record<string, any> = { updated_at: nowIso };
     if (body.isFeatured !== undefined) updates.is_featured = Boolean(body.isFeatured);
     if (body.isTrending !== undefined) updates.is_trending = Boolean(body.isTrending);
+    if (body.isShort !== undefined) updates.is_short = Boolean(body.isShort);
     if (typeof body.visibility === 'string' && ALLOWED_VISIBILITIES.has(body.visibility)) {
       updates.visibility = body.visibility;
+    }
+    if (typeof body.status === 'string' && ALLOWED_VIDEO_STATUSES.has(body.status)) {
+      updates.status = body.status;
+      if (body.status === 'published') {
+        updates.published_at = nowIso;
+        updates.moderated_by = adminCtx.verifiedAdminUsername;
+        updates.moderated_at = nowIso;
+      } else if (body.status === 'takedown') {
+        updates.is_featured = false;
+        updates.is_trending = false;
+      }
     }
     if (typeof body.title === 'string' && body.title.trim().length >= 3) {
       updates.title = sanitizeText(body.title, 128);
@@ -1870,11 +3056,26 @@ export async function handleAdminVideoPlatformRoute(
     if (typeof body.description === 'string') {
       updates.description = sanitizeText(body.description, 2000);
     }
+    if (typeof body.seoTitle === 'string') {
+      updates.seo_title = sanitizeText(body.seoTitle, 160) || null;
+    }
+    if (typeof body.seoMetaDescription === 'string') {
+      updates.seo_meta_description = sanitizeText(body.seoMetaDescription, 320) || null;
+    }
+    if (body.tags !== undefined) {
+      updates.tags = normalizeTagList(body.tags);
+    }
     if (typeof body.categorySlug === 'string' && body.categorySlug.trim().length > 0) {
-      updates.category_slug = sanitizeText(body.categorySlug, 64).toLowerCase();
+      const cleanCat = normalizeTaxonomySlug(body.categorySlug);
+      const catCheck = await supabaseServiceFetch(adminCtx, `video_categories?slug=eq.${encodeURIComponent(cleanCat)}&select=slug`);
+      const catRows: any = catCheck.ok ? await catCheck.json().catch(() => []) : [];
+      if (Array.isArray(catRows) && catRows.length === 0) {
+        return videoJson({ success: false, error: `Selected category "${cleanCat}" does not exist.` }, 400, adminCtx.noStoreHeaders);
+      }
+      updates.category_slug = cleanCat;
     }
 
-    const patchRes = await supabaseServiceFetch(
+    let patchRes = await supabaseServiceFetch(
       adminCtx,
       `videos?id=eq.${encodeURIComponent(videoId)}`,
       {
@@ -1884,8 +3085,33 @@ export async function handleAdminVideoPlatformRoute(
       }
     );
     if (!patchRes.ok) {
+      const errTxt = await patchRes.text().catch(() => '');
+      const extendedEdited =
+        updates.tags !== undefined ||
+        updates.seo_title !== undefined ||
+        updates.seo_meta_description !== undefined ||
+        updates.is_short !== undefined;
+      if (
+        isMissingRelationOrColumnError(patchRes.status, errTxt, 'tags') ||
+        isMissingRelationOrColumnError(patchRes.status, errTxt, 'seo_title') ||
+        isMissingRelationOrColumnError(patchRes.status, errTxt, 'is_short')
+      ) {
+        if (extendedEdited) {
+          return videoJson(
+            {
+              success: false,
+              migrationRequired: true,
+              migrationFile: VIDEO_PLATFORM_MIGRATION_FILE,
+              error: `Apply ${VIDEO_PLATFORM_MIGRATION_FILE} to edit video tags, Shorts flag, and Video SEO fields.`,
+            },
+            503,
+            adminCtx.noStoreHeaders
+          );
+        }
+      }
       return videoJson({ success: false, error: 'Failed to update video metadata.' }, 502, adminCtx.noStoreHeaders);
     }
+
     const rows: any = await patchRes.json().catch(() => []);
     if (!Array.isArray(rows) || rows.length === 0) {
       return videoJson({ success: false, error: 'Video not found.' }, 404, adminCtx.noStoreHeaders);
@@ -1909,4 +3135,150 @@ export async function handleAdminVideoPlatformRoute(
   }
 
   return null;
+}
+
+function escapeXml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+const STATIC_SITE_URLS: Array<{ loc: string; changefreq: string; priority: string }> = [
+  { loc: 'https://chatlustora.com/', changefreq: 'daily', priority: '1.0' },
+  { loc: 'https://chatlustora.com/rooms', changefreq: 'daily', priority: '0.9' },
+  { loc: 'https://chatlustora.com/dating', changefreq: 'weekly', priority: '0.9' },
+  { loc: 'https://chatlustora.com/chat/bangla', changefreq: 'daily', priority: '0.9' },
+  { loc: 'https://chatlustora.com/chat/indian', changefreq: 'weekly', priority: '0.8' },
+  { loc: 'https://chatlustora.com/forum', changefreq: 'daily', priority: '0.8' },
+  { loc: 'https://chatlustora.com/blog', changefreq: 'weekly', priority: '0.7' },
+  { loc: 'https://chatlustora.com/videos', changefreq: 'hourly', priority: '0.9' },
+  { loc: 'https://chatlustora.com/videos/shorts', changefreq: 'hourly', priority: '0.8' },
+  { loc: 'https://chatlustora.com/safety', changefreq: 'monthly', priority: '0.7' },
+  { loc: 'https://chatlustora.com/about', changefreq: 'monthly', priority: '0.6' },
+  { loc: 'https://chatlustora.com/contact', changefreq: 'monthly', priority: '0.6' },
+  { loc: 'https://chatlustora.com/help', changefreq: 'weekly', priority: '0.6' },
+  { loc: 'https://chatlustora.com/faq', changefreq: 'weekly', priority: '0.6' },
+  { loc: 'https://chatlustora.com/privacy', changefreq: 'monthly', priority: '0.5' },
+  { loc: 'https://chatlustora.com/terms', changefreq: 'monthly', priority: '0.5' },
+  { loc: 'https://chatlustora.com/sitemap', changefreq: 'monthly', priority: '0.4' },
+];
+
+export async function handleDynamicSitemapRequest(
+  pathname: string,
+  ctx: { baseSupabaseUrl: string; supabaseServiceKey: string }
+): Promise<Response | null> {
+  const clean = pathname.replace(/\/+$/, '');
+  if (clean !== '/sitemap.xml' && clean !== '/sitemap-videos.xml') {
+    return null;
+  }
+
+  let publishedPublicVideos: Array<{ id: string; lastmod: string; title: string }> = [];
+  let publicCategories: string[] = [];
+
+  if (ctx.baseSupabaseUrl && ctx.supabaseServiceKey) {
+    try {
+      let vidRes = await supabaseServiceFetch(
+        ctx,
+        'videos?status=eq.published&visibility=eq.public&select=id,status,visibility,title,published_at,updated_at,created_at&order=published_at.desc.nullslast,created_at.desc&limit=500'
+      );
+      if (!vidRes.ok) {
+        const txt = await vidRes.text().catch(() => '');
+        if (isMissingRelationOrColumnError(vidRes.status, txt, 'visibility')) {
+          vidRes = await supabaseServiceFetch(
+            ctx,
+            'videos?status=eq.published&select=id,status,title,published_at,updated_at,created_at&order=published_at.desc.nullslast,created_at.desc&limit=500'
+          );
+        }
+      }
+      if (vidRes.ok) {
+        const rows: any = await vidRes.json().catch(() => []);
+        if (Array.isArray(rows)) {
+          publishedPublicVideos = rows
+            .filter(
+              (r) =>
+                r &&
+                UUID_REGEX.test(String(r.id || '')) &&
+                r.status === 'published' &&
+                (!r.visibility || r.visibility === 'public')
+            )
+            .map((r) => {
+              const rawDate = r.updated_at || r.published_at || r.created_at;
+              const iso = rawDate && !Number.isNaN(Date.parse(rawDate)) ? new Date(rawDate).toISOString() : '';
+              return {
+                id: String(r.id),
+                lastmod: iso,
+                title: String(r.title || ''),
+              };
+            });
+        }
+      }
+
+      if (clean === '/sitemap.xml') {
+        const catRes = await supabaseServiceFetch(ctx, 'video_categories?select=slug&order=slug.asc');
+        if (catRes.ok) {
+          const cats: any = await catRes.json().catch(() => []);
+          if (Array.isArray(cats)) {
+            publicCategories = cats
+              .map((c) => normalizeTaxonomySlug(c?.slug))
+              .filter(Boolean);
+          }
+        }
+      }
+    } catch {
+      // Degrade safely to empty dynamic video entries on transient DB error
+    }
+  }
+
+  const lines: string[] = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+  ];
+
+  if (clean === '/sitemap.xml') {
+    for (const item of STATIC_SITE_URLS) {
+      lines.push('  <url>');
+      lines.push(`    <loc>${escapeXml(item.loc)}</loc>`);
+      lines.push(`    <changefreq>${escapeXml(item.changefreq)}</changefreq>`);
+      lines.push(`    <priority>${escapeXml(item.priority)}</priority>`);
+      lines.push('  </url>');
+    }
+    for (const slug of publicCategories) {
+      lines.push('  <url>');
+      lines.push(`    <loc>${escapeXml(`https://chatlustora.com/videos/category/${encodeURIComponent(slug)}`)}</loc>`);
+      lines.push('    <changefreq>daily</changefreq>');
+      lines.push('    <priority>0.7</priority>');
+      lines.push('  </url>');
+    }
+  } else {
+    lines.push('  <url>');
+    lines.push('    <loc>https://chatlustora.com/videos</loc>');
+    lines.push('    <changefreq>hourly</changefreq>');
+    lines.push('    <priority>0.9</priority>');
+    lines.push('  </url>');
+  }
+
+  for (const v of publishedPublicVideos) {
+    lines.push('  <url>');
+    lines.push(`    <loc>${escapeXml(`https://chatlustora.com/videos/watch/${encodeURIComponent(v.id)}`)}</loc>`);
+    if (v.lastmod) {
+      lines.push(`    <lastmod>${escapeXml(v.lastmod)}</lastmod>`);
+    }
+    lines.push('    <changefreq>weekly</changefreq>');
+    lines.push('    <priority>0.8</priority>');
+    lines.push('  </url>');
+  }
+
+  lines.push('</urlset>');
+
+  return new Response(lines.join('\n'), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
