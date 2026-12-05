@@ -33,6 +33,9 @@ export const EXOCLICK_CONFIG = {
   // User-supplied ExoClick in-stream VAST Video zone (Zone ID: 6119832) for Video Platform
   inStreamVastZoneId: '6119832',
   inStreamVastUrl: 'https://s.magsrv.com/v1/vast.php?idz=6119832',
+  // User-supplied ExoClick sidebar ad zones
+  sidebarZoneId1: '6122550',
+  sidebarZoneId2: '6122552',
   scriptUrl: 'https://a.magsrv.com/ad-provider.js',
   verificationFile: '28befc4532cb8837aa59edffca607a5a.html',
   integrationType: 'async' as const,

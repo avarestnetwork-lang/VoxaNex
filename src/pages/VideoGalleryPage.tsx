@@ -32,6 +32,8 @@ import { VideoCard } from '../components/video/VideoCard';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
 import { SEOHead } from '../components/common/SEOHead';
 import { AvatarView } from '../components/common/AvatarView';
+import { CommunityPromoBanner } from '../components/common/CommunityPromoBanner';
+import { AdPlacementBox } from '../components/ads/AdPlacementBox';
 
 import heroBannerImg from '../assets/images/video_hero_banner_1796394819639.jpg';
 import catLiveCamImg from '../assets/images/category_live_cam_1796394819477.jpg';
@@ -161,6 +163,22 @@ export const VideoGalleryPage: React.FC = () => {
 
   const rightSidebar = (
     <>
+      {/* Community Promotional Banner */}
+      <CommunityPromoBanner variant="sidebar" />
+
+      {/* ExoClick Ad Slot 6122550 */}
+      <div className="rounded-2xl overflow-hidden bg-[#111319] border border-[#1F222C] p-3 text-center">
+        <div className="text-[10px] text-[#8E93A4] mb-1.5 uppercase tracking-wider font-semibold">Sponsored Advertisement</div>
+        <AdPlacementBox
+          slotId="homepage-sidebar-6122550"
+          provider="exoclick"
+          adUnitId="6122550"
+          position="right"
+          isVertical={false}
+          className="mx-auto"
+        />
+      </div>
+
       {/* Top Creators Panel */}
       <section className="bg-[#111319] border border-[#1F222C] rounded-2xl p-4">
         <div className="flex items-center justify-between mb-3.5">
@@ -213,6 +231,19 @@ export const VideoGalleryPage: React.FC = () => {
           </div>
         )}
       </section>
+
+      {/* ExoClick Ad Slot 6122552 */}
+      <div className="rounded-2xl overflow-hidden bg-[#111319] border border-[#1F222C] p-3 text-center">
+        <div className="text-[10px] text-[#8E93A4] mb-1.5 uppercase tracking-wider font-semibold">Sponsored Advertisement</div>
+        <AdPlacementBox
+          slotId="homepage-sidebar-6122552"
+          provider="exoclick"
+          adUnitId="6122552"
+          position="right"
+          isVertical={false}
+          className="mx-auto"
+        />
+      </div>
 
       {/* Creator & Supporter Card */}
       <section className="rounded-2xl p-5 bg-gradient-to-br from-[#281122] via-[#17131E] to-[#111319] border border-[#ED1670]/35 shadow-lg">

@@ -1,0 +1,51 @@
+import React from 'react';
+import { Users, ArrowRight, MessageSquare } from 'lucide-react';
+import { useRouter } from '../../context/RouterContext';
+
+export interface CommunityPromoBannerProps {
+  className?: string;
+  variant?: 'sidebar' | 'watch';
+}
+
+export const CommunityPromoBanner: React.FC<CommunityPromoBannerProps> = ({
+  className = '',
+  variant = 'sidebar',
+}) => {
+  const { navigate } = useRouter();
+
+  return (
+    <div
+      onClick={() => navigate('/chat')}
+      className={`relative rounded-2xl overflow-hidden bg-gradient-to-br from-[#1E1225] via-[#14121B] to-[#0D0E13] border border-[#ED1670]/40 p-5 shadow-xl hover:border-[#ED1670] transition-all cursor-pointer group ${className}`}
+    >
+      <div className="absolute top-0 right-0 w-32 h-32 bg-[#ED1670]/10 rounded-full blur-2xl pointer-events-none" />
+      <div className="relative z-10 space-y-3">
+        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#ED1670]/20 text-[#FF5FA2] text-[11px] font-bold tracking-wide uppercase">
+          <MessageSquare className="w-3.5 h-3.5" />
+          <span>View Our Community</span>
+        </div>
+
+        <div>
+          <h3 className="text-base font-bold text-white group-hover:text-[#FF5FA2] transition-colors leading-snug">
+            Connect and make friends on ChatLustora
+          </h3>
+          <p className="text-xs text-[#9CA3B5] mt-1 leading-relaxed">
+            Join live rooms, private messaging, and active public discussions with verified members and guests.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            navigate('/chat');
+          }}
+          className="w-full py-2.5 px-4 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-lg shadow-[#ED1670]/30 cursor-pointer"
+        >
+          <span>Visit ChatLustora</span>
+          <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+        </button>
+      </div>
+    </div>
+  );
+};
