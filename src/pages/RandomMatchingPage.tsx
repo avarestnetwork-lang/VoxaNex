@@ -4,6 +4,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
+import { AvatarView } from '../components/common/AvatarView';
 import { BanglishHelperBar } from '../components/layout/BanglishHelperBar';
 import { formatDhakaTime } from '../utils/date';
 import { matchmakingService } from '../services/matchmakingService';
@@ -667,7 +668,11 @@ export const RandomMatchingPage: React.FC = () => {
           {/* Top Bar with Partner Profile & Controls */}
           <div className="p-3.5 border-b border-slate-800 bg-[#0c1222] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <span className="text-2xl select-none">{partner.avatar}</span>
+              <AvatarView
+                avatar={partner.avatar}
+                nickname={partner.nickname}
+                className="w-9 h-9 rounded-xl text-xl shrink-0"
+              />
               <div>
                 <div className="flex items-center gap-2">
                   <span className="font-bold text-sm text-white">{partner.nickname}</span>

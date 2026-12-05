@@ -11,6 +11,7 @@ import {
 } from '../lib/callingPreferences';
 import { CallSessionData, CallMediaKind, CallSessionStatus } from '../types';
 import { Button } from '../components/ui/Button';
+import { AvatarView } from '../components/common/AvatarView';
 import {
   Phone,
   PhoneCall,
@@ -521,9 +522,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       {incomingCall && (
         <div className="fixed top-6 right-6 z-[80] max-w-sm w-full bg-[#0d1424] border-2 border-cyan-500 rounded-2xl p-5 shadow-2xl shadow-cyan-950/80 animate-bounce duration-1000">
           <div className="flex items-center gap-3 mb-3">
-            <div className="w-12 h-12 rounded-2xl bg-cyan-950 border border-cyan-500 flex items-center justify-center text-2xl shrink-0">
-              {incomingCall.initiator.avatar}
-            </div>
+            <AvatarView
+              avatar={incomingCall.initiator.avatar}
+              nickname={incomingCall.initiator.nickname}
+              className="w-12 h-12 rounded-2xl bg-cyan-950 border border-cyan-500 text-2xl shrink-0"
+            />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 text-xs font-mono text-cyan-400 uppercase tracking-wider">
                 <PhoneIncoming className="w-3.5 h-3.5 animate-pulse" />
@@ -593,9 +596,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           <div className="w-full max-w-4xl bg-[#080d1a] border border-slate-800 rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
             <div className="p-4 bg-[#0d1424] border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center text-xl">
-                  {activeCall.initiator.id === user.id ? activeCall.callee.avatar : activeCall.initiator.avatar}
-                </div>
+                <AvatarView
+                  avatar={activeCall.initiator.id === user.id ? activeCall.callee.avatar : activeCall.initiator.avatar}
+                  nickname={activeCall.initiator.id === user.id ? activeCall.callee.nickname : activeCall.initiator.nickname}
+                  className="w-10 h-10 rounded-xl bg-slate-800 border border-slate-700 text-xl shrink-0"
+                />
                 <div>
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
                     <span>
@@ -691,9 +696,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
               ) : (
                 <div className="text-center space-y-4 py-12">
                   <div className="w-24 h-24 rounded-3xl bg-gradient-to-tr from-violet-600 to-cyan-500 p-1 mx-auto shadow-2xl">
-                    <div className="w-full h-full bg-[#0a0f1d] rounded-2xl flex items-center justify-center text-4xl select-none">
-                      {activeCall.initiator.id === user.id ? activeCall.callee.avatar : activeCall.initiator.avatar}
-                    </div>
+                    <AvatarView
+                      avatar={activeCall.initiator.id === user.id ? activeCall.callee.avatar : activeCall.initiator.avatar}
+                      nickname={activeCall.initiator.id === user.id ? activeCall.callee.nickname : activeCall.initiator.nickname}
+                      className="w-full h-full bg-[#0a0f1d] rounded-2xl text-4xl select-none"
+                    />
                   </div>
                   <div>
                     <h4 className="text-lg font-bold text-white">

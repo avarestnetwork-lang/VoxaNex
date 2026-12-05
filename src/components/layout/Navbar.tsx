@@ -186,7 +186,12 @@ export const Navbar: React.FC = () => {
                 className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
                 title="Member Dashboard"
               >
-                <span className="text-sm select-none" aria-hidden="true">{user.avatar || '⚡'}</span>
+                <AvatarView
+                  avatar={user.avatar}
+                  nickname={user.nickname}
+                  fallback="⚡"
+                  className="w-5 h-5 rounded-full text-xs shrink-0"
+                />
                 <span className="font-bold max-w-[90px] truncate hidden sm:inline text-slate-800 dark:text-slate-200">
                   {user.nickname}
                 </span>

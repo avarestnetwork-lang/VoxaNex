@@ -813,9 +813,7 @@ export const ProfileSettingsPage: React.FC = () => {
                     className="p-3.5 rounded-xl border border-slate-800 bg-[#101729] flex items-center justify-between"
                   >
                     <div className="flex items-center gap-2.5">
-                      <div className="w-8 h-8 rounded-lg bg-slate-800 flex items-center justify-center text-sm">
-                        {item.targetAvatar || '👤'}
-                      </div>
+                      <AvatarView avatar={item.targetAvatar} nickname={item.targetNickname} className="w-8 h-8 rounded-lg text-sm shrink-0" />
                       <div>
                         <div className="text-xs font-bold text-white">{item.targetNickname}</div>
                         <div className="text-[10px] text-slate-400 font-mono">
@@ -869,9 +867,7 @@ export const ProfileSettingsPage: React.FC = () => {
                       className="p-3.5 rounded-xl border border-slate-800 bg-[#101729] flex items-center justify-between"
                     >
                       <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-lg bg-violet-950/60 border border-violet-800/40 flex items-center justify-center text-sm">
-                          {partnerAvatar || '👤'}
-                        </div>
+                        <AvatarView avatar={partnerAvatar} nickname={partnerName} className="w-8 h-8 rounded-lg text-sm shrink-0" />
                         <div>
                           <div className="text-xs font-bold text-white">{partnerName}</div>
                           <div className="text-[10px] text-emerald-400 font-mono">Connected Peer</div>

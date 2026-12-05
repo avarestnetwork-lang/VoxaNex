@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { RealtimePresenceMember } from '../../services/messagingService';
 import { getGenderInfo } from '../../pages/PublicChatPage';
+import { AvatarView } from '../common/AvatarView';
 import { AtSign } from 'lucide-react';
 
 interface MentionAutocompleteProps {
@@ -62,7 +63,11 @@ export const MentionAutocomplete: React.FC<MentionAutocompleteProps> = ({
               }`}
             >
               <div className="flex items-center gap-2 min-w-0">
-                <span className="text-base select-none shrink-0">{member.avatar || '👤'}</span>
+                <AvatarView
+                  avatar={member.avatar}
+                  nickname={member.nickname}
+                  className="w-5 h-5 rounded-full text-xs shrink-0"
+                />
                 <span className={`font-semibold truncate text-xs ${genderInfo.textColor}`}>
                   @{member.nickname}
                 </span>

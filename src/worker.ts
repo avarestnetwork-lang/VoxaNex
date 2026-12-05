@@ -434,13 +434,25 @@ async function verifyGuestToken(
     const tokenHash = await computeTokenHash(token);
     let canonicalRow: any = null;
     try {
-      const queryUrl = `${dbEnv.supabaseUrl}/rest/v1/guest_sessions?session_token_hash=eq.${encodeURIComponent(tokenHash)}&select=id,session_token_hash,is_revoked,expires_at`;
-      const res = await fetch(queryUrl, {
+      const baseQuery = `${dbEnv.supabaseUrl}/rest/v1/guest_sessions?session_token_hash=eq.${encodeURIComponent(tokenHash)}`;
+      let res = await fetch(`${baseQuery}&select=id,session_token_hash,is_revoked,expires_at,avatar,nickname`, {
         headers: {
           'apikey': dbEnv.supabaseServiceKey,
           'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
         },
       });
+
+      if (!res.ok) {
+        const errText = await res.clone().text().catch(() => '');
+        if (isMissingColumnError(res.status, errText, 'avatar') || isMissingColumnError(res.status, errText, 'nickname')) {
+          res = await fetch(`${baseQuery}&select=id,session_token_hash,is_revoked,expires_at`, {
+            headers: {
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+          });
+        }
+      }
 
       if (!res.ok) {
         console.error(`[Worker] Guest session DB verification failed HTTP ${res.status}`);
@@ -497,12 +509,12 @@ async function verifyGuestToken(
       return { valid: false, reason: 'Database error verifying session revocation.' };
     }
 
-    // Construct session using canonical database identity
+    // Construct session using canonical database identity & persisted avatar/nickname
     const session: GuestSession = {
       id: canonicalRow.id,
       token,
-      nickname: p.nick || p.nickname || 'Guest_User',
-      avatar: p.av || p.avatar || '⚡',
+      nickname: canonicalRow.nickname || p.nick || p.nickname || 'Guest_User',
+      avatar: canonicalRow.avatar || p.av || p.avatar || '⚡',
       gender: p.gen || p.gender,
       languagePref: p.lng || p.languagePref || 'en',
       is18Verified: Boolean(canonicalRow.is_18_verified),
@@ -6941,7 +6953,34 @@ async function authorizeConversationAccess(
       }
 
       if (!env?.CHAT_MEDIA) {
-        return jsonResponse({ success: false, error: 'R2 storage binding CHAT_MEDIA is not configured.' }, 503);
+        return jsonResponse({ success: false, error: 'Storage service unavailable.' }, 503);
+      }
+
+      if (!baseSupabaseUrl || !supabaseServiceKey) {
+        return jsonResponse({ success: false, error: 'Server configuration error: Persistence bindings unavailable.' }, 503);
+      }
+
+      const standingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        authResult.isGuestCaller,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (standingBlock) return standingBlock;
+
+      const userId = authResult.verifiedUserId;
+      if (!userId || !/^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
+        return jsonResponse({ success: false, error: 'Invalid authenticated user identifier.' }, 400);
+      }
+
+      // Reject explicit cross-user upload attempts before reading body
+      const requestedTargetUserId =
+        url.searchParams.get('userId') ||
+        url.searchParams.get('targetUserId') ||
+        request.headers.get('x-user-id') ||
+        request.headers.get('x-target-user-id');
+      if (requestedTargetUserId && requestedTargetUserId.trim() !== userId) {
+        return jsonResponse({ success: false, error: 'Forbidden: Cannot modify another user profile picture.' }, 403);
       }
 
       const boundedResult = await readBoundedRequestBody(request, 6 * 1024 * 1024);
@@ -6960,6 +6999,12 @@ async function authorizeConversationAccess(
             headers: { 'Content-Type': request.headers.get('content-type') || contentTypeHeader },
           });
           const formData = await syntheticResponse.formData();
+
+          const formTargetId = formData.get('userId') || formData.get('targetUserId');
+          if (typeof formTargetId === 'string' && formTargetId.trim() && formTargetId.trim() !== userId) {
+            return jsonResponse({ success: false, error: 'Forbidden: Cannot modify another user profile picture.' }, 403);
+          }
+
           const fileField = formData.get('file');
           if (!fileField || typeof fileField === 'string' || typeof (fileField as any).arrayBuffer !== 'function') {
             return jsonResponse({ success: false, error: 'No valid file provided in upload request.' }, 400);
@@ -6970,8 +7015,12 @@ async function authorizeConversationAccess(
           fileBytes = new Uint8Array(await uploadedFile.arrayBuffer());
         } else {
           fileBytes = boundedResult.bytes;
-          fileName = url.searchParams.get('fileName') || request.headers.get('x-file-name') || 'avatar.jpg';
           mimeType = contentTypeHeader || 'image/jpeg';
+          const defaultExtByMime =
+            mimeType.includes('png') ? 'png' :
+            mimeType.includes('webp') ? 'webp' :
+            mimeType.includes('gif') ? 'gif' : 'jpg';
+          fileName = url.searchParams.get('fileName') || request.headers.get('x-file-name') || `avatar.${defaultExtByMime}`;
         }
 
         if (!fileBytes || fileBytes.byteLength === 0) {
@@ -6993,44 +7042,116 @@ async function authorizeConversationAccess(
           return jsonResponse({ success: false, error: binValidation.error || 'Invalid image file or unsupported format.' }, 400);
         }
 
-        const userId = authResult.verifiedUserId;
+        const chatMediaBucket = env.CHAT_MEDIA;
         const objectKey = `avatars/objects/${userId}`;
 
-        await env.CHAT_MEDIA.put(objectKey, fileBytes, {
-          httpMetadata: {
-            contentType: binValidation.canonicalMime,
-            cacheControl: 'public, max-age=86400',
-          },
-          customMetadata: {
-            userId,
-            uploadedAt: new Date().toISOString(),
-            metadataVersion: '1.2',
-          },
-        });
+        // Snapshot previous R2 object so a failed metadata update preserves the existing working avatar
+        let previousSnapshot: { bytes: Uint8Array; httpMetadata: any; customMetadata: any } | null = null;
+        try {
+          const existingObj = await chatMediaBucket.get(objectKey);
+          if (existingObj && existingObj.body) {
+            const existingBytes =
+              existingObj.body instanceof Uint8Array
+                ? new Uint8Array(existingObj.body)
+                : new Uint8Array(await new Response(existingObj.body as unknown as BodyInit).arrayBuffer());
+            if (existingBytes.byteLength > 0) {
+              previousSnapshot = {
+                bytes: existingBytes,
+                httpMetadata: existingObj.httpMetadata || {},
+                customMetadata: existingObj.customMetadata || {},
+              };
+            }
+          }
+        } catch {
+          previousSnapshot = null;
+        }
+
+        try {
+          await chatMediaBucket.put(objectKey, fileBytes, {
+            httpMetadata: {
+              contentType: binValidation.canonicalMime,
+              cacheControl: 'public, max-age=86400',
+            },
+            customMetadata: {
+              userId,
+              uploadedAt: new Date().toISOString(),
+              metadataVersion: '1.3',
+            },
+          });
+        } catch (r2Err) {
+          console.error('[Worker] Avatar R2 put failure:', r2Err);
+          return jsonResponse({ success: false, error: 'Storage service failed to save profile picture.' }, 500);
+        }
+
+        const rollbackR2 = async () => {
+          try {
+            if (previousSnapshot) {
+              await chatMediaBucket.put(objectKey, previousSnapshot.bytes, {
+                httpMetadata: previousSnapshot.httpMetadata,
+                customMetadata: previousSnapshot.customMetadata,
+              });
+            } else {
+              await chatMediaBucket.delete(objectKey);
+            }
+          } catch (rollbackErr) {
+            console.error('[Worker] Avatar R2 rollback failure:', rollbackErr);
+          }
+        };
 
         const avatarUrl = `/api/profile/avatar/${userId}?v=${Date.now()}`;
+        const serviceHeaders = {
+          'Content-Type': 'application/json',
+          'apikey': supabaseServiceKey,
+          'Authorization': `Bearer ${supabaseServiceKey}`,
+          'Prefer': 'return=representation',
+        };
 
-        if (baseSupabaseUrl && supabaseServiceKey) {
+        let persistenceConfirmed = false;
+        try {
           if (authResult.isGuestCaller) {
-            await fetch(`${baseSupabaseUrl}/rest/v1/guest_sessions?id=eq.${encodeURIComponent(userId)}`, {
+            const patchRes = await fetch(`${baseSupabaseUrl}/rest/v1/guest_sessions?id=eq.${encodeURIComponent(userId)}`, {
               method: 'PATCH',
-              headers: {
-                'Content-Type': 'application/json',
-                'apikey': supabaseServiceKey,
-                'Authorization': `Bearer ${supabaseServiceKey}`,
-              },
+              headers: serviceHeaders,
               body: JSON.stringify({ avatar: avatarUrl }),
             });
+            if (patchRes.ok) {
+              const rows: any = await patchRes.json().catch(() => null);
+              if (Array.isArray(rows) && rows.length === 1 && rows[0]?.avatar === avatarUrl) {
+                persistenceConfirmed = true;
+              }
+            } else {
+              console.error(`[Worker] Guest avatar DB PATCH failed HTTP ${patchRes.status}`);
+            }
           } else {
-            await fetch(`${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
+            const patchRes = await fetch(`${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
               method: 'PATCH',
-              headers: {
-                'Content-Type': 'application/json',
-                'apikey': supabaseServiceKey,
-                'Authorization': `Bearer ${supabaseServiceKey}`,
-              },
+              headers: serviceHeaders,
               body: JSON.stringify({ avatar_url: avatarUrl, updated_at: new Date().toISOString() }),
             });
+            if (patchRes.ok) {
+              const rows: any = await patchRes.json().catch(() => null);
+              if (Array.isArray(rows) && rows.length === 1 && rows[0]?.avatar_url === avatarUrl) {
+                persistenceConfirmed = true;
+              }
+            } else {
+              console.error(`[Worker] Member avatar DB PATCH failed HTTP ${patchRes.status}`);
+            }
+          }
+        } catch (dbErr) {
+          console.error('[Worker] Avatar metadata DB persistence exception:', dbErr);
+          persistenceConfirmed = false;
+        }
+
+        if (!persistenceConfirmed) {
+          await rollbackR2();
+          return jsonResponse({ success: false, error: 'Failed to persist profile picture metadata.' }, 500);
+        }
+
+        if (authResult.isGuestCaller) {
+          for (const cachedSession of guestSessions.values()) {
+            if (cachedSession.id === userId) {
+              cachedSession.avatar = avatarUrl;
+            }
           }
         }
 

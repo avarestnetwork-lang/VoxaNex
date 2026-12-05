@@ -3,6 +3,7 @@ import { useRouter } from '../context/RouterContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { SEOHead } from '../components/common/SEOHead';
+import { AvatarView } from '../components/common/AvatarView';
 import {
   MessageSquare,
   Shuffle,
@@ -412,9 +413,12 @@ export const LandingPage: React.FC = () => {
                   {hasActiveSession && !user.isGuest ? (
                     <div className="space-y-4 py-2">
                       <div className="flex items-center gap-4 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
-                        <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-rose-500 to-orange-400 flex items-center justify-center text-3xl font-bold shadow-md">
-                          {user.avatar || '⚡'}
-                        </div>
+                        <AvatarView
+                          avatar={user.avatar}
+                          nickname={user.nickname}
+                          fallback="⚡"
+                          className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-rose-500 to-orange-400 text-3xl font-bold shadow-md shrink-0"
+                        />
                         <div>
                           <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">
                             {language === 'bn' ? 'স্বাগতম' : 'Signed In As'}

@@ -3,6 +3,7 @@ import { usePrivateChat, FloatingChatWindow } from '../../context/PrivateChatCon
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { PrivateChatPane } from './PrivateChatPane';
+import { AvatarView } from '../common/AvatarView';
 import {
   X,
   Maximize2,
@@ -24,7 +25,11 @@ export const FloatingChatWindowView: React.FC<{ window: FloatingChatWindow }> = 
         onClick={() => minimizeChat(win.conversationId)}
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          <span className="text-lg select-none shrink-0">{win.partnerAvatar || '👤'}</span>
+          <AvatarView
+            avatar={win.partnerAvatar}
+            nickname={win.partnerNickname}
+            className="w-6 h-6 rounded-lg text-sm shrink-0"
+          />
           <div className="min-w-0 flex-1">
             <div className="font-bold text-xs truncate flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
@@ -109,7 +114,11 @@ export const FloatingChatManager: React.FC = () => {
       {latestToast && (
         <div className="fixed bottom-20 right-4 z-[70] max-w-sm rounded-2xl bg-[#0d1424] border border-violet-500/50 shadow-2xl p-4 text-white animate-in slide-in-from-bottom-5 duration-200">
           <div className="flex items-start gap-3">
-            <span className="text-2xl select-none shrink-0">{latestToast.avatar}</span>
+            <AvatarView
+              avatar={latestToast.avatar}
+              nickname={latestToast.title}
+              className="w-8 h-8 rounded-xl text-lg shrink-0"
+            />
             <div className="flex-1 min-w-0 cursor-pointer" onClick={() => {
               const targetPartnerId = latestToast.partnerId || (openWindows.find((w) => w.conversationId === latestToast.conversationId)?.partnerId);
               if (targetPartnerId) {

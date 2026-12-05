@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from '../context/RouterContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth, GUEST_AVATARS } from '../context/AuthContext';
@@ -7,6 +7,7 @@ import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
 import { SEOHead } from '../components/common/SEOHead';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
+import { AvatarView } from '../components/common/AvatarView';
 import { BlockedUserEntry, UserConnection } from '../types';
 import {
   User,
@@ -14,16 +15,13 @@ import {
   Shield,
   ShieldCheck,
   ShieldAlert,
-  Bell,
   Save,
   CheckCircle,
-  Sparkles,
   UserX,
   Users,
   Download,
   Trash2,
   Eye,
-  EyeOff,
   Tag,
   AlertCircle,
   Lock,
@@ -32,11 +30,15 @@ import {
   Heart,
   LogOut,
   ArrowRight,
-  Clock,
-  ExternalLink,
   Upload,
+  Camera,
+  Video,
+  Film,
+  RefreshCw,
+  Edit3,
+  Image as ImageIcon,
+  X,
 } from 'lucide-react';
-import { AvatarView } from '../components/common/AvatarView';
 
 const INTERESTS_OPTIONS = [
   'Bangla Chat',
@@ -53,13 +55,32 @@ const INTERESTS_OPTIONS = [
   'Photography',
 ];
 
+const ALLOWED_AVATAR_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+const ALLOWED_AVATAR_EXT_RE = /\.(jpe?g|png|webp|gif)$/i;
+const MAX_AVATAR_FILE_BYTES = 5 * 1024 * 1024;
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export const MemberDashboardPage: React.FC = () => {
   const { navigate } = useRouter();
-  const { language, t } = useLanguage();
+  const { language } = useLanguage();
   const {
     user,
     hasActiveSession,
     is18Verified,
+    ageDeclarationAccepted,
     setAvatar,
     uploadAvatar,
     updatePreferences,
@@ -68,7 +89,7 @@ export const MemberDashboardPage: React.FC = () => {
     hasPermission,
   } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'identity' | 'privacy' | 'blocked' | 'connections' | 'data'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'privacy' | 'blocked' | 'connections' | 'data'>('overview');
 
   // Identity Form State
   const [nicknameInput, setNicknameInput] = useState(user.nickname);
@@ -80,7 +101,9 @@ export const MemberDashboardPage: React.FC = () => {
     user.onlineVisibility || 'online'
   );
   const [allowDiscoverability, setAllowDiscoverability] = useState<boolean>(user.allowDiscoverability !== false);
-  const [dmPolicy, setDmPolicy] = useState<'everyone' | 'connections_only' | 'nobody'>(user.allowDirectMessages || 'everyone');
+  const [dmPolicy, setDmPolicy] = useState<'everyone' | 'connections_only' | 'nobody'>(
+    user.allowDirectMessages || 'everyone'
+  );
   const [safeFilter, setSafeFilter] = useState(user.safeFilterEnabled);
   const [sounds, setSounds] = useState(user.notificationSounds);
   const [audioCallEnabled, setAudioCallEnabled] = useState<boolean>(user.audioCallEnabled !== false);
@@ -91,20 +114,30 @@ export const MemberDashboardPage: React.FC = () => {
   const [hasUnsavedPrivacyChanges, setHasUnsavedPrivacyChanges] = useState(false);
   const lastSyncedUserIdRef = useRef<string>(user.id);
   const saveSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const identityFormRef = useRef<HTMLDivElement>(null);
 
   // Status feedback
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveSuccessMessage, setSaveSuccessMessage] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  // Avatar selection, preview & upload state
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [selectedAvatarFile, setSelectedAvatarFile] = useState<File | null>(null);
+  const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const avatarFileInputRef = useRef<HTMLInputElement>(null);
 
-  // Blocked users & connections
+  // Blocked users & connections with explicit loading/error states
   const [blockedUsers, setBlockedUsers] = useState<BlockedUserEntry[]>([]);
   const [connections, setConnections] = useState<UserConnection[]>([]);
+  const [loadingSocialData, setLoadingSocialData] = useState(false);
+  const [socialDataError, setSocialDataError] = useState<string | null>(null);
   const [newBlockUsername, setNewBlockUsername] = useState('');
   const [blockActionMsg, setBlockActionMsg] = useState<string | null>(null);
+  const [blockSubmitting, setBlockSubmitting] = useState(false);
 
   // Modals
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -115,6 +148,7 @@ export const MemberDashboardPage: React.FC = () => {
   const [terminationError, setTerminationError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
+  // Cleanup timers and object URLs on unmount
   useEffect(() => {
     return () => {
       if (saveSuccessTimerRef.current) {
@@ -122,6 +156,14 @@ export const MemberDashboardPage: React.FC = () => {
       }
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (avatarPreviewUrl && avatarPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(avatarPreviewUrl);
+      }
+    };
+  }, [avatarPreviewUrl]);
 
   useEffect(() => {
     const userChanged = lastSyncedUserIdRef.current !== user.id;
@@ -150,29 +192,80 @@ export const MemberDashboardPage: React.FC = () => {
     }
   }, [user, hasUnsavedIdentityChanges, hasUnsavedPrivacyChanges]);
 
-  useEffect(() => {
-    async function loadBlockedAndConnections() {
-      if (!user.id) return;
-      const blocks = await safetyService.getBlockedUsers(user.id);
-      setBlockedUsers(blocks);
-
-      const conns = await safetyService.getConnections(user.id);
-      setConnections(conns);
+  const loadBlockedAndConnections = useCallback(async () => {
+    if (!user.id || !hasActiveSession) return;
+    setLoadingSocialData(true);
+    setSocialDataError(null);
+    try {
+      const [blocks, conns] = await Promise.all([
+        safetyService.getBlockedUsers(user.id),
+        safetyService.getConnections(user.id),
+      ]);
+      setBlockedUsers(Array.isArray(blocks) ? blocks : []);
+      setConnections(Array.isArray(conns) ? conns : []);
+    } catch {
+      setSocialDataError(
+        language === 'bn'
+          ? 'সংযোগ এবং ব্লক তালিকা লোড করতে সমস্যা হয়েছে।'
+          : 'Unable to load your connections and safety lists right now.'
+      );
+    } finally {
+      setLoadingSocialData(false);
     }
+  }, [user.id, hasActiveSession, language]);
+
+  useEffect(() => {
     loadBlockedAndConnections();
-  }, [user.id]);
+  }, [loadBlockedAndConnections]);
+
+  const triggerSaveSuccess = (customMsg?: string) => {
+    if (saveSuccessTimerRef.current) {
+      clearTimeout(saveSuccessTimerRef.current);
+    }
+    setSaveSuccessMessage(customMsg || null);
+    setSaveSuccess(true);
+    saveSuccessTimerRef.current = setTimeout(() => {
+      setSaveSuccess(false);
+      setSaveSuccessMessage(null);
+    }, 3000);
+  };
+
+  const resetPendingAvatarSelection = () => {
+    if (avatarPreviewUrl && avatarPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(avatarPreviewUrl);
+    }
+    setSelectedAvatarFile(null);
+    setAvatarPreviewUrl(null);
+    setIsDraggingFile(false);
+    if (avatarFileInputRef.current) {
+      avatarFileInputRef.current.value = '';
+    }
+  };
+
+  const openAvatarModal = () => {
+    setAvatarError(null);
+    resetPendingAvatarSelection();
+    setAvatarModalOpen(true);
+  };
+
+  const closeAvatarModal = () => {
+    if (saving || uploadingAvatar) return;
+    resetPendingAvatarSelection();
+    setAvatarError(null);
+    setAvatarModalOpen(false);
+  };
 
   // Auth Protection: If no active session, present clean authentication requirement
   if (!hasActiveSession) {
     return (
       <div className="min-h-[75vh] flex items-center justify-center px-4 py-16">
-      <SEOHead
-        title={user.isGuest ? "Guest Dashboard | ChatLustora" : "Member Dashboard | ChatLustora"}
-        description="Manage your ChatLustora profile, direct messages, privacy settings, and security controls."
-        canonicalPath="/user/dashboard"
-      />
-        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center shadow-xl space-y-6">
-          <div className="w-16 h-16 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/50 flex items-center justify-center mx-auto text-rose-600 dark:text-rose-400 shadow-inner">
+        <SEOHead
+          title={user.isGuest ? 'Guest Dashboard | ChatLustora' : 'Member Dashboard | ChatLustora'}
+          description="Manage your ChatLustora profile, direct messages, privacy settings, and security controls."
+          canonicalPath="/user/dashboard"
+        />
+        <div className="max-w-md w-full bg-white dark:bg-[#0d1322] border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center shadow-xl space-y-6">
+          <div className="w-16 h-16 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/50 flex items-center justify-center mx-auto text-rose-600 dark:text-rose-400">
             <Lock className="w-8 h-8" />
           </div>
 
@@ -213,8 +306,9 @@ export const MemberDashboardPage: React.FC = () => {
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500">
               <span>{language === 'bn' ? 'নিবন্ধন ছাড়াই চ্যাট করতে চান? ' : 'Prefer no account? '}</span>
               <button
+                type="button"
                 onClick={() => navigate('/user/guest-entry')}
-                className="font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                className="font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded"
               >
                 {language === 'bn' ? 'গেস্ট হিসেবে প্রবেশ করুন' : 'Continue as Guest'}
               </button>
@@ -280,8 +374,9 @@ export const MemberDashboardPage: React.FC = () => {
       }
 
       setHasUnsavedIdentityChanges(false);
-      setSaveSuccess(true);
-      saveSuccessTimerRef.current = setTimeout(() => setSaveSuccess(false), 2500);
+      triggerSaveSuccess(
+        language === 'bn' ? 'প্রোফাইল তথ্য সফলভাবে সংরক্ষিত হয়েছে!' : 'Profile identity saved successfully.'
+      );
     } catch {
       setValidationError('Unexpected error while saving profile changes. Please try again.');
     } finally {
@@ -318,8 +413,9 @@ export const MemberDashboardPage: React.FC = () => {
       }
 
       setHasUnsavedPrivacyChanges(false);
-      setSaveSuccess(true);
-      saveSuccessTimerRef.current = setTimeout(() => setSaveSuccess(false), 2500);
+      triggerSaveSuccess(
+        language === 'bn' ? 'গোপনীয়তা সেটিংস সংরক্ষিত হয়েছে!' : 'Privacy and safety preferences saved.'
+      );
     } catch {
       setValidationError('Unexpected error while saving privacy settings. Please try again.');
     } finally {
@@ -328,122 +424,175 @@ export const MemberDashboardPage: React.FC = () => {
   };
 
   const handleSelectAvatar = async (av: string) => {
-    if (saving) return;
+    if (saving || uploadingAvatar) return;
     setSaving(true);
     setAvatarError(null);
     setValidationError(null);
     setSaveSuccess(false);
-    if (saveSuccessTimerRef.current) {
-      clearTimeout(saveSuccessTimerRef.current);
-      saveSuccessTimerRef.current = null;
-    }
 
     try {
       const res = await setAvatar(av);
       if (!res.success) {
         const msg = res.error || 'Failed to update avatar.';
         setAvatarError(msg);
-        setValidationError(msg);
         return;
       }
+      resetPendingAvatarSelection();
       setAvatarModalOpen(false);
-      setSaveSuccess(true);
-      saveSuccessTimerRef.current = setTimeout(() => setSaveSuccess(false), 2500);
+      triggerSaveSuccess(
+        language === 'bn' ? 'অ্যাভাটার সফলভাবে পরিবর্তন হয়েছে!' : 'Avatar updated and saved.'
+      );
     } catch {
-      const msg = 'Unexpected error while updating avatar. Please try again.';
-      setAvatarError(msg);
-      setValidationError(msg);
+      setAvatarError('Unexpected error while updating avatar. Please try again.');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleCustomAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const stageAvatarFile = (file: File | undefined | null) => {
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      setAvatarError('File exceeds 5 MB size limit.');
+    setAvatarError(null);
+
+    const normalizedMime = (file.type || '').toLowerCase().trim();
+    const isMimeValid = normalizedMime ? ALLOWED_AVATAR_MIME_TYPES.has(normalizedMime) : false;
+    const isExtValid = ALLOWED_AVATAR_EXT_RE.test(file.name || '');
+
+    if (normalizedMime === 'image/svg+xml' || /\.svg$/i.test(file.name || '')) {
+      setAvatarError('SVG files are not permitted. Please upload a JPG, PNG, WebP, or GIF image.');
+      resetPendingAvatarSelection();
       return;
     }
+
+    if (!isMimeValid && !isExtValid) {
+      setAvatarError('Unsupported image format. Allowed types: JPG, PNG, WebP, or GIF.');
+      resetPendingAvatarSelection();
+      return;
+    }
+
+    if (file.size <= 0) {
+      setAvatarError('Selected file appears to be empty.');
+      resetPendingAvatarSelection();
+      return;
+    }
+
+    if (file.size > MAX_AVATAR_FILE_BYTES) {
+      setAvatarError('File exceeds the 5 MB size limit. Please choose a smaller photo.');
+      resetPendingAvatarSelection();
+      return;
+    }
+
+    if (avatarPreviewUrl && avatarPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(avatarPreviewUrl);
+    }
+    const objectUrl = URL.createObjectURL(file);
+    setSelectedAvatarFile(file);
+    setAvatarPreviewUrl(objectUrl);
+  };
+
+  const handleAvatarFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    stageAvatarFile(file);
+  };
+
+  const handleSubmitAvatarUpload = async () => {
+    if (!selectedAvatarFile || uploadingAvatar || saving) return;
 
     setUploadingAvatar(true);
     setAvatarError(null);
     setValidationError(null);
     setSaveSuccess(false);
-    if (saveSuccessTimerRef.current) {
-      clearTimeout(saveSuccessTimerRef.current);
-      saveSuccessTimerRef.current = null;
-    }
 
     try {
-      const res = await uploadAvatar(file);
+      const res = await uploadAvatar(selectedAvatarFile);
       if (!res.success) {
-        setAvatarError(res.error || 'Failed to upload profile picture.');
+        setAvatarError(res.error || 'Failed to upload profile picture. Previous picture preserved.');
         return;
       }
+      resetPendingAvatarSelection();
       setAvatarModalOpen(false);
-      setSaveSuccess(true);
-      saveSuccessTimerRef.current = setTimeout(() => setSaveSuccess(false), 2500);
+      triggerSaveSuccess(
+        language === 'bn'
+          ? 'প্রোফাইল ছবি সফলভাবে আপলোড এবং সংরক্ষিত হয়েছে!'
+          : 'Profile picture uploaded and persisted successfully.'
+      );
     } catch {
-      setAvatarError('Unexpected error uploading profile picture. Please try again.');
+      setAvatarError('Unexpected error uploading profile picture. Your previous picture remains unchanged.');
     } finally {
       setUploadingAvatar(false);
-      if (avatarFileInputRef.current) avatarFileInputRef.current.value = '';
     }
   };
 
   const handleUnblock = async (targetId: string) => {
-    await safetyService.toggleBlockUser({
-      blockerId: user.id,
-      targetId,
-      blocked: false,
-    });
-    setBlockedUsers(blockedUsers.filter((b) => b.targetId !== targetId));
-    setBlockActionMsg('User unblocked successfully.');
-    setTimeout(() => setBlockActionMsg(null), 2000);
+    try {
+      await safetyService.toggleBlockUser({
+        blockerId: user.id,
+        targetId,
+        blocked: false,
+      });
+      setBlockedUsers((prev) => prev.filter((b) => b.targetId !== targetId));
+      setBlockActionMsg('User unblocked successfully.');
+      setTimeout(() => setBlockActionMsg(null), 2500);
+    } catch {
+      setValidationError('Unable to unblock user right now. Please try again.');
+    }
   };
 
   const handleAddBlock = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newBlockUsername.trim()) return;
+    const cleaned = newBlockUsername.trim();
+    if (!cleaned || blockSubmitting) return;
 
-    await safetyService.toggleBlockUser({
-      blockerId: user.id,
-      targetId: newBlockUsername.trim().toLowerCase(),
-      targetNickname: newBlockUsername.trim(),
-      blocked: true,
-      reason: 'Manual user block via settings',
-    });
+    setBlockSubmitting(true);
+    try {
+      await safetyService.toggleBlockUser({
+        blockerId: user.id,
+        targetId: cleaned.toLowerCase(),
+        targetNickname: cleaned,
+        blocked: true,
+        reason: 'Manual user block via settings',
+      });
 
-    setBlockedUsers([
-      ...blockedUsers,
-      {
-        targetId: newBlockUsername.trim().toLowerCase(),
-        targetNickname: newBlockUsername.trim(),
-        targetAvatar: '👤',
-        blockedAt: new Date().toISOString(),
-      },
-    ]);
-    setNewBlockUsername('');
-    setBlockActionMsg('User added to block list.');
-    setTimeout(() => setBlockActionMsg(null), 2000);
+      setBlockedUsers((prev) => [
+        ...prev,
+        {
+          targetId: cleaned.toLowerCase(),
+          targetNickname: cleaned,
+          targetAvatar: '👤',
+          blockedAt: new Date().toISOString(),
+        },
+      ]);
+      setNewBlockUsername('');
+      setBlockActionMsg('User added to block list.');
+      setTimeout(() => setBlockActionMsg(null), 2500);
+    } catch {
+      setValidationError('Failed to add user to block list. Please try again.');
+    } finally {
+      setBlockSubmitting(false);
+    }
   };
 
   const handleExportData = async () => {
+    if (exporting) return;
     setExporting(true);
-    const data = await safetyService.exportUserData(user.id);
-    setExporting(false);
-
-    if (data) {
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `chatlustora_member_export_${user.nickname.toLowerCase()}_${Date.now()}.json`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+    try {
+      const data = await safetyService.exportUserData(user.id);
+      if (data) {
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `chatlustora_member_export_${user.nickname.toLowerCase()}_${Date.now()}.json`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+      } else {
+        setValidationError('Could not generate archive at this moment.');
+      }
+    } catch {
+      setValidationError('Failed to export personal archive.');
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -503,38 +652,169 @@ export const MemberDashboardPage: React.FC = () => {
     } catch (err: any) {
       setTerminationError(
         err?.message ||
-          (language === 'bn'
-            ? 'সার্ভারে সংযোগে ত্রুটি।'
-            : 'Network error during session revocation.')
+          (language === 'bn' ? 'সার্ভারে সংযোগে ত্রুটি।' : 'Network error during session revocation.')
       );
     } finally {
       setTerminating(false);
     }
   };
 
+  const ageStatusText = is18Verified && user.verificationMethod === 'third_party_id'
+    ? '18+ Verified'
+    : ageDeclarationAccepted || user.ageDeclarationAccepted
+    ? '18+ Confirmed'
+    : 'Age Confirmation Pending';
+
+  const accountTypeText = user.isGuest ? 'Guest Session' : 'Registered Member';
+  const isMemberOnlyLocked = (perm: 'VOICE_VIDEO' | 'ACCOUNT_SETTINGS') => !hasPermission(perm);
+
+  const visibleTabs = [
+    {
+      id: 'overview' as const,
+      label: language === 'bn' ? 'প্রোফাইল ও সারসংক্ষেপ' : 'Overview & Profile',
+      icon: User,
+      permission: 'PUBLIC_CHAT' as const,
+      count: null as number | null,
+    },
+    {
+      id: 'privacy' as const,
+      label: language === 'bn' ? 'গোপনীয়তা ও দৃশ্যমানতা' : 'Privacy & Calls',
+      icon: Eye,
+      permission: 'ACCOUNT_SETTINGS' as const,
+      count: null as number | null,
+    },
+    {
+      id: 'blocked' as const,
+      label: language === 'bn' ? 'ব্লক তালিকা' : 'Blocked Users',
+      icon: UserX,
+      permission: 'ACCOUNT_SETTINGS' as const,
+      count: blockedUsers.length,
+    },
+    {
+      id: 'connections' as const,
+      label: language === 'bn' ? 'বন্ধু সংযোগ' : 'Connections',
+      icon: Users,
+      permission: 'ACCOUNT_SETTINGS' as const,
+      count: connections.length,
+    },
+    {
+      id: 'data' as const,
+      label: language === 'bn' ? 'ডাটা ও অ্যাকাউন্ট' : 'Data & Account',
+      icon: Download,
+      permission: 'ACCOUNT_SETTINGS' as const,
+      count: null as number | null,
+    },
+  ].filter((tab) => hasPermission(tab.permission as any));
+
+  const scrollToIdentityForm = () => {
+    setActiveTab('overview');
+    setTimeout(() => {
+      identityFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
+
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8 font-sans">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6 font-sans">
       <SEOHead
-        title={user.isGuest ? "Guest Dashboard | ChatLustora" : "Member Dashboard | ChatLustora"}
+        title={user.isGuest ? 'Guest Dashboard | ChatLustora' : 'Member Dashboard | ChatLustora'}
         description="Manage your ChatLustora profile, direct messages, privacy settings, and security controls."
         canonicalPath="/user/dashboard"
       />
 
-      {/* Guest Warning Banner if in Guest mode */}
+      {/* Dashboard Header Bar */}
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-200 dark:border-slate-800/80">
+        <div className="min-w-0 space-y-1">
+          <div className="text-xs font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+            {user.isGuest
+              ? language === 'bn'
+                ? 'গেস্ট হাব'
+                : 'Guest Space'
+              : language === 'bn'
+              ? 'সদস্য ড্যাশবোর্ড'
+              : 'Member Dashboard'}
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight truncate">
+            {language === 'bn' ? `স্বাগতম, ${user.nickname}` : `Welcome back, ${user.nickname}`}
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className={user.isGuest ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-emerald-600 dark:text-emerald-400 font-semibold'}>
+              {accountTypeText}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{ageStatusText}</span>
+            <span aria-hidden="true">·</span>
+            <span className="truncate max-w-[240px]">
+              {user.email ? user.email : `Session ${user.id ? user.id.slice(0, 8) : 'active'}`}
+            </span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => navigate('/messages')}
+            className="cursor-pointer"
+          >
+            <MessageSquare className="w-4 h-4 mr-1.5 text-violet-500" />
+            <span>{language === 'bn' ? 'মেসেজ বক্স' : 'Messages'}</span>
+          </Button>
+
+          {hasPermission('ACCOUNT_SETTINGS') && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setActiveTab('privacy')}
+              className="cursor-pointer"
+            >
+              <Settings className="w-4 h-4 mr-1.5 text-slate-400" />
+              <span>{language === 'bn' ? 'গোপনীয়তা' : 'Privacy'}</span>
+            </Button>
+          )}
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              if (user.isGuest) {
+                setTerminationError(null);
+                setTerminateModalOpen(true);
+              } else {
+                handleLogout();
+              }
+            }}
+            disabled={terminating}
+            className="text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4 mr-1.5" />
+            <span>
+              {user.isGuest
+                ? language === 'bn'
+                  ? 'সেশন সমাপ্ত'
+                  : 'End Session'
+                : language === 'bn'
+                ? 'সাইন আউট'
+                : 'Sign Out'}
+            </span>
+          </Button>
+        </div>
+      </header>
+
+      {/* Guest Session Notice (Only shown for active guests) */}
       {user.isGuest && (
-        <div className="p-4 sm:p-5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-sm animate-in fade-in">
-          <div className="flex items-start gap-3">
-            <div className="p-2 rounded-xl bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300 shrink-0">
+        <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="p-2 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 shrink-0">
               <ShieldAlert className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-sm font-bold text-amber-900 dark:text-amber-200">
                 {language === 'bn' ? 'অস্থায়ী গেস্ট সেশন সক্রিয়' : 'Temporary Guest Session Active'}
               </h2>
-              <p className="text-xs text-amber-700 dark:text-amber-400 mt-0.5 leading-relaxed">
+              <p className="text-xs text-amber-700 dark:text-amber-300/90 mt-0.5 leading-relaxed">
                 {language === 'bn'
-                  ? `আপনি বর্তমানে গেস্ট হিসেবে (${user.nickname}) চ্যাট করছেন। স্থায়ী হ্যান্ডেল সংরক্ষণ ও পূর্ণ সদস্য সুবিধার জন্য নিবন্ধন করুন।`
-                  : `You are currently browsing as guest ${user.nickname}. Create a permanent account to keep your nickname reserved, save conversation history, and access all member tools.`}
+                  ? `আপনি বর্তমানে গেস্ট (${user.nickname}) হিসেবে ব্রাউজ করছেন। স্থায়ী প্রোফাইল ও সম্পূর্ণ সদস্য সুবিধা পেতে অ্যাকাউন্ট তৈরি করুন।`
+                  : `You are currently active as guest ${user.nickname}. Create a permanent account to reserve your nickname, unlock video calls & DMs, and keep your bio synced.`}
               </p>
             </div>
           </div>
@@ -544,358 +824,628 @@ export const MemberDashboardPage: React.FC = () => {
             onClick={() => navigate('/user/register')}
             className="bg-amber-600 hover:bg-amber-700 text-white shrink-0 font-bold"
           >
-            <span>{language === 'bn' ? 'স্থায়ী অ্যাকাউন্ট তৈরি করুন' : 'Create Member Account'}</span>
+            <span>{language === 'bn' ? 'অ্যাকাউন্ট তৈরি করুন' : 'Create Member Account'}</span>
             <ArrowRight className="w-3.5 h-3.5 ml-1.5" />
           </Button>
         </div>
       )}
 
-      {/* Member Profile Header Card */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm">
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-          <div className="flex items-center gap-5">
-            {/* Avatar with click to change */}
-            <div className="relative group">
-              <div
-                onClick={() => {
-                  setAvatarError(null);
-                  setAvatarModalOpen(true);
-                }}
-                className="w-20 h-20 rounded-2xl overflow-hidden flex items-center justify-center text-4xl shadow-md cursor-pointer group-hover:scale-105 transition-transform"
-                title="Click to change avatar"
-              >
-                <AvatarView avatar={user.avatar} nickname={user.nickname} className="w-full h-full text-4xl" />
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setAvatarError(null);
-                  setAvatarModalOpen(true);
-                }}
-                className="absolute -bottom-1 -right-1 p-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 shadow-sm cursor-pointer"
-                title="Change Avatar"
-              >
-                <Sparkles className="w-3 h-3 text-orange-500" />
-              </button>
-            </div>
-
-            {/* Member Details */}
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h1 className="text-2xl font-black text-slate-900 dark:text-white tracking-tight">
-                  {user.nickname}
-                </h1>
-                <span
-                  className={`text-xs font-bold px-2.5 py-0.5 rounded-full border ${
-                    user.isGuest
-                      ? 'bg-amber-100 text-amber-700 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
-                      : 'bg-emerald-100 text-emerald-700 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
-                  }`}
+      {/* Profile Hero Card */}
+      <section className="rounded-3xl bg-white dark:bg-[#0d1322] border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
+        <div className="h-16 sm:h-20 bg-gradient-to-r from-rose-500/15 via-orange-500/10 to-cyan-500/10 dark:from-rose-950/50 dark:via-[#161b33] dark:to-cyan-950/40 border-b border-slate-200/70 dark:border-slate-800/80" />
+        <div className="px-5 sm:px-8 pb-6 -mt-10 sm:-mt-12">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
+            <div className="flex flex-col sm:flex-row sm:items-end gap-4 sm:gap-5 min-w-0">
+              {/* Interactive Profile Avatar */}
+              <div className="relative w-20 h-20 sm:w-24 sm:h-24 shrink-0">
+                <button
+                  type="button"
+                  onClick={openAvatarModal}
+                  className="w-full h-full rounded-2xl overflow-hidden border-4 border-white dark:border-[#0d1322] bg-slate-100 dark:bg-[#131b2e] shadow-md group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 motion-reduce:transition-none"
+                  aria-label="Change profile picture or avatar"
+                  title="Change profile picture or avatar"
                 >
-                  {user.isGuest ? 'Guest Session' : 'Registered Member'}
-                </span>
-
-                {(is18Verified || user.ageDeclarationAccepted) && (
-                  <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-700 border border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800 flex items-center gap-1">
-                    <ShieldCheck className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-                    <span>{user.verificationMethod === 'third_party_id' ? '18+ Verified' : '18+ Confirmed'}</span>
-                  </span>
-                )}
+                  <AvatarView
+                    avatar={user.avatar}
+                    nickname={user.nickname}
+                    fallback={user.isGuest ? '⚡' : '👤'}
+                    className="w-full h-full text-4xl group-hover:scale-105 transition-transform motion-reduce:transition-none"
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={openAvatarModal}
+                  aria-label="Edit avatar"
+                  className="absolute -bottom-1 -right-1 w-8 h-8 rounded-full bg-rose-600 hover:bg-rose-700 text-white border-2 border-white dark:border-[#0d1322] flex items-center justify-center shadow-sm cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                  title="Change Photo"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                </button>
               </div>
 
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {user.email ? user.email : `Temporary ID: ${user.id || 'N/A'}`} ·{' '}
-                <span className="capitalize">{user.gender || 'Not specified'}</span>
-              </p>
+              {/* Member Identity Summary */}
+              <div className="min-w-0 space-y-1.5 pt-1">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight truncate">
+                    {user.nickname}
+                  </h2>
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    <span>{ageStatusText}</span>
+                  </span>
+                </div>
+
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 line-clamp-2 max-w-2xl leading-relaxed">
+                  {user.bio && user.bio.trim().length > 0
+                    ? user.bio
+                    : language === 'bn'
+                    ? 'এখনো কোনো বায়ো যোগ করা হয়নি — আপনার পছন্দ ও আগ্রহ শেয়ার করুন।'
+                    : 'No bio added yet — share your conversation style and interests below.'}
+                </p>
+
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="capitalize">{user.gender || 'Gender not set'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {onlineVisibility === 'stealth_invisible'
+                      ? 'Invisible Presence'
+                      : onlineVisibility === 'away'
+                      ? 'Away Status'
+                      : 'Online Visible'}
+                  </span>
+                  {selectedInterests.length > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate max-w-md text-slate-600 dark:text-slate-300">
+                        {selectedInterests.slice(0, 3).join(', ')}
+                        {selectedInterests.length > 3 ? ` +${selectedInterests.length - 3} more` : ''}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Hero Primary Actions */}
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={openAvatarModal}
+                className="cursor-pointer"
+              >
+                <Camera className="w-4 h-4 mr-1.5 text-cyan-500" />
+                <span>{language === 'bn' ? 'ছবি পরিবর্তন' : 'Change Photo'}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={scrollToIdentityForm}
+                className="cursor-pointer font-semibold"
+              >
+                <Edit3 className="w-4 h-4 mr-1.5" />
+                <span>{language === 'bn' ? 'প্রোফাইল সম্পাদনা' : 'Edit Profile'}</span>
+              </Button>
             </div>
           </div>
 
-          {/* Quick Header Actions */}
-          <div className="flex flex-wrap items-center gap-2.5 self-stretch md:self-auto justify-end">
-            <Button variant="secondary" size="sm" onClick={() => navigate('/messages')} className="cursor-pointer">
-              <MessageSquare className="w-4 h-4 mr-1.5 text-violet-500" />
-              <span>{language === 'bn' ? 'মেসেজ বক্স' : 'Direct Messages'}</span>
-            </Button>
-
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                if (user.isGuest) {
-                  setTerminationError(null);
-                  setTerminateModalOpen(true);
-                } else {
-                  handleLogout();
-                }
-              }}
-              disabled={terminating}
-              className="text-slate-600 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+          {/* Quick Hub Navigation Cards — Strictly verified routes */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-6 mt-6 border-t border-slate-100 dark:border-slate-800/80">
+            <button
+              type="button"
+              onClick={() => navigate('/rooms')}
+              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-orange-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
             >
-              <LogOut className="w-4 h-4 mr-1.5" />
-              <span>
-                {user.isGuest
-                  ? (language === 'bn' ? 'গেস্ট সেশন সমাপ্ত করুন (End Session)' : 'End Guest Session')
-                  : (language === 'bn' ? 'সাইন আউট (Sign Out)' : 'Sign Out')}
-              </span>
-            </Button>
+              <Compass className="w-5 h-5 text-orange-500 mb-2" />
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Public Rooms</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">Join live chat lobbies</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/messages')}
+              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-violet-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+            >
+              <MessageSquare className="w-5 h-5 text-violet-500 mb-2" />
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Private Messages</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">1-on-1 conversations</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => !isMemberOnlyLocked('VOICE_VIDEO') && navigate('/av-chat')}
+              disabled={isMemberOnlyLocked('VOICE_VIDEO')}
+              className={`p-3.5 rounded-2xl border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                !isMemberOnlyLocked('VOICE_VIDEO')
+                  ? 'bg-slate-50 dark:bg-[#131b2e] hover:bg-cyan-50 dark:hover:bg-[#19233c] border-slate-200/80 dark:border-slate-800 cursor-pointer'
+                  : 'bg-slate-100 dark:bg-slate-900/40 border-slate-200/50 dark:border-slate-800/50 opacity-60 cursor-not-allowed'
+              }`}
+              title={isMemberOnlyLocked('VOICE_VIDEO') ? 'Registered member feature' : 'Open Cam & Voice'}
+            >
+              <Video className={`w-5 h-5 mb-2 ${!isMemberOnlyLocked('VOICE_VIDEO') ? 'text-cyan-500' : 'text-slate-400'}`} />
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Cam & Voice</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                {isMemberOnlyLocked('VOICE_VIDEO') ? 'Members only' : 'Live audio & webcam'}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => !isMemberOnlyLocked('VOICE_VIDEO') && navigate('/dating')}
+              disabled={isMemberOnlyLocked('VOICE_VIDEO')}
+              className={`p-3.5 rounded-2xl border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                !isMemberOnlyLocked('VOICE_VIDEO')
+                  ? 'bg-slate-50 dark:bg-[#131b2e] hover:bg-rose-50 dark:hover:bg-[#19233c] border-slate-200/80 dark:border-slate-800 cursor-pointer'
+                  : 'bg-slate-100 dark:bg-slate-900/40 border-slate-200/50 dark:border-slate-800/50 opacity-60 cursor-not-allowed'
+              }`}
+              title={isMemberOnlyLocked('VOICE_VIDEO') ? 'Registered member feature' : 'Open Dating & Flirt'}
+            >
+              <Heart className={`w-5 h-5 mb-2 ${!isMemberOnlyLocked('VOICE_VIDEO') ? 'text-rose-500' : 'text-slate-400'}`} />
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Dating & Flirt</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                {isMemberOnlyLocked('VOICE_VIDEO') ? 'Members only' : '18+ singles matching'}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/videos')}
+              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-amber-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+            >
+              <Film className="w-5 h-5 text-amber-500 mb-2" />
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Video Gallery</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">Browse & upload clips</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/safety')}
+              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-emerald-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+            >
+              <Shield className="w-5 h-5 text-emerald-500 mb-2" />
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Safety Center</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">Guidelines & reporting</div>
+            </button>
           </div>
         </div>
+      </section>
 
-        {/* Quick Hub Navigation Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-6 mt-6 border-t border-slate-100 dark:border-slate-800">
-          <button
-            onClick={() => navigate('/rooms')}
-            className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 hover:bg-orange-50 dark:hover:bg-orange-950/40 border border-slate-200/80 dark:border-slate-700 text-left transition-all group cursor-pointer"
-          >
-            <Compass className="w-5 h-5 text-orange-500 mb-2 group-hover:scale-110 transition-transform" />
-            <div className="text-xs font-bold text-slate-900 dark:text-white">Public Rooms</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Explore 20+ live lobbies</div>
-          </button>
-
-          <button
-            onClick={() => hasPermission('VOICE_VIDEO') && navigate('/dating')}
-            disabled={!hasPermission('VOICE_VIDEO')}
-            className={`p-3.5 rounded-2xl border transition-all group text-left ${
-              hasPermission('VOICE_VIDEO')
-                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-rose-50 dark:hover:bg-rose-950/40 border-slate-200/80 dark:border-slate-700 cursor-pointer'
-                : 'bg-slate-100 dark:bg-slate-900/40 border-slate-200/40 dark:border-slate-800/40 opacity-60 cursor-not-allowed'
-            }`}
-            title={!hasPermission('VOICE_VIDEO') ? 'Member only feature' : ''}
-          >
-            <Heart className={`w-5 h-5 mb-2 transition-transform ${hasPermission('VOICE_VIDEO') ? 'text-rose-500 group-hover:scale-110 fill-rose-500/20' : 'text-slate-400'}`} />
-            <div className={`text-xs font-bold ${hasPermission('VOICE_VIDEO') ? 'text-slate-900 dark:text-white' : 'text-slate-500'}`}>Dating & Flirt</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">18+ Desi adult singles</div>
-          </button>
-
-          <button
-            onClick={() => navigate('/messages')}
-            className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 hover:bg-violet-50 dark:hover:bg-violet-950/40 border border-slate-200/80 dark:border-slate-700 text-left transition-all group cursor-pointer"
-          >
-            <MessageSquare className="w-5 h-5 text-violet-500 mb-2 group-hover:scale-110 transition-transform" />
-            <div className="text-xs font-bold text-slate-900 dark:text-white">Direct Chat</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">End-to-end private DMs</div>
-          </button>
-
-          <button
-            onClick={() => hasPermission('VOICE_VIDEO') && navigate('/voice-webcam')}
-            disabled={!hasPermission('VOICE_VIDEO')}
-            className={`p-3.5 rounded-2xl border transition-all group text-left ${
-              hasPermission('VOICE_VIDEO')
-                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 border-slate-200/80 dark:border-slate-700 cursor-pointer'
-                : 'bg-slate-100 dark:bg-slate-900/40 border-slate-200/40 dark:border-slate-800/40 opacity-60 cursor-not-allowed'
-            }`}
-            title={!hasPermission('VOICE_VIDEO') ? 'Member only feature' : ''}
-          >
-            <Eye className={`w-5 h-5 mb-2 transition-transform ${hasPermission('VOICE_VIDEO') ? 'text-cyan-500 group-hover:scale-110' : 'text-slate-400'}`} />
-            <div className={`text-xs font-bold ${hasPermission('VOICE_VIDEO') ? 'text-slate-900 dark:text-white' : 'text-slate-500'}`}>Cam & Voice</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Live video & audio chat</div>
-          </button>
-
-          <button
-            onClick={() => hasPermission('ACCOUNT_SETTINGS') && navigate('/shop')}
-            disabled={!hasPermission('ACCOUNT_SETTINGS')}
-            className={`p-3.5 rounded-2xl border transition-all group text-left ${
-              hasPermission('ACCOUNT_SETTINGS')
-                ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-slate-200/80 dark:border-slate-700 cursor-pointer'
-                : 'bg-slate-100 dark:bg-slate-900/40 border-slate-200/40 dark:border-slate-800/40 opacity-60 cursor-not-allowed'
-            }`}
-            title={!hasPermission('ACCOUNT_SETTINGS') ? 'Member only feature' : ''}
-          >
-            <Tag className={`w-5 h-5 mb-2 transition-transform ${hasPermission('ACCOUNT_SETTINGS') ? 'text-emerald-500 group-hover:scale-110' : 'text-slate-400'}`} />
-            <div className={`text-xs font-bold ${hasPermission('ACCOUNT_SETTINGS') ? 'text-slate-900 dark:text-white' : 'text-slate-500'}`}>Lustora Shop</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Custom avatars & perks</div>
-          </button>
-
-          <button
-            onClick={() => navigate('/safety')}
-            className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-left transition-all group cursor-pointer"
-          >
-            <Shield className="w-5 h-5 text-slate-500 mb-2 group-hover:scale-110 transition-transform" />
-            <div className="text-xs font-bold text-slate-900 dark:text-white">Safety Center</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Rules, blocks & report</div>
-          </button>
-        </div>
-      </div>
-
-      {/* Tab Navigation */}
-      <div className="flex rounded-2xl bg-slate-100 dark:bg-slate-800/70 p-1 border border-slate-200 dark:border-slate-700 gap-1 overflow-x-auto">
-        {[
-          { id: 'overview', label: language === 'bn' ? 'সারসংক্ষেপ' : 'Overview & Profile', icon: User, permission: 'PUBLIC_CHAT' },
-          { id: 'privacy', label: language === 'bn' ? 'গোপনীয়তা ও দৃশ্যমানতা' : 'Privacy & Visibility', icon: Eye, permission: 'ACCOUNT_SETTINGS' },
-          { id: 'blocked', label: `${language === 'bn' ? 'ব্লক তালিকা' : 'Blocked Users'} (${blockedUsers.length})`, icon: UserX, permission: 'ACCOUNT_SETTINGS' },
-          { id: 'connections', label: `${language === 'bn' ? 'বন্ধু সংযোগ' : 'Connections'} (${connections.length})`, icon: Users, permission: 'ACCOUNT_SETTINGS' },
-          { id: 'data', label: language === 'bn' ? 'ডাটা ও অ্যাকাউন্ট' : 'Data & Governance', icon: Download, permission: 'ACCOUNT_SETTINGS' },
-        ].filter(tab => hasPermission(tab.permission as any)).map((tab) => {
+      {/* Responsive Tab Navigation */}
+      <nav
+        aria-label="Dashboard sections"
+        className="flex rounded-2xl bg-slate-100 dark:bg-[#0d1322] p-1.5 border border-slate-200 dark:border-slate-800 gap-1 overflow-x-auto"
+      >
+        {visibleTabs.map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
           return (
             <button
+              type="button"
               key={tab.id}
-              onClick={() => setActiveTab(tab.id as any)}
-              className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl transition-all cursor-pointer shrink-0 ${
+              onClick={() => setActiveTab(tab.id)}
+              aria-current={isActive ? 'page' : undefined}
+              className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
                 isActive
-                  ? 'bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 shadow-sm'
+                  ? 'bg-white dark:bg-[#19233c] text-rose-600 dark:text-rose-400 shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
+              <Icon className="w-3.5 h-3.5 shrink-0" />
               <span>{tab.label}</span>
+              {tab.count !== null && (
+                <span className="tabular-nums text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
+                  ({tab.count})
+                </span>
+              )}
             </button>
           );
         })}
-      </div>
+      </nav>
 
+      {/* Global Feedback Banners */}
       {saveSuccess && (
-        <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2 animate-in fade-in">
+        <div
+          role="status"
+          className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2"
+        >
           <CheckCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-          <span>{language === 'bn' ? 'সেটিংস সফলভাবে সংরক্ষিত হয়েছে!' : 'Settings updated and saved successfully!'}</span>
+          <span>
+            {saveSuccessMessage ||
+              (language === 'bn' ? 'সেটিংস সফলভাবে সংরক্ষিত হয়েছে!' : 'Settings updated and saved successfully!')}
+          </span>
         </div>
       )}
 
       {validationError && (
-        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-          <span>{validationError}</span>
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+            <span>{validationError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setValidationError(null)}
+            className="text-rose-500 hover:text-rose-700 dark:hover:text-rose-200 p-1 cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
       {terminationError && !terminateModalOpen && (
-        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-center gap-2">
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-center gap-2"
+        >
           <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
           <span>{terminationError}</span>
         </div>
       )}
 
-      {/* Tab 1: Overview & Identity */}
+      {/* Tab 1: Overview & Identity (Clean 2-Column Layout) */}
       {activeTab === 'overview' && (
-        <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
-          <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white">Identity, Pseudonym & Bio</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Customize how other participants see you in public rooms, dating profiles, and private messaging.
-            </p>
-          </div>
-
-          <form onSubmit={handleSaveIdentity} className="space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+        <div ref={identityFormRef} className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Column: Identity, Bio & Interests Form */}
+          <div className="lg:col-span-7 bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-7 shadow-sm space-y-6">
+            <div className="border-b border-slate-100 dark:border-slate-800 pb-4 flex items-start justify-between gap-3">
               <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                  Chat Nickname
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={nicknameInput}
-                  onChange={(e) => {
-                    setNicknameInput(e.target.value);
-                    setHasUnsavedIdentityChanges(true);
-                  }}
-                  placeholder="e.g. Dhaka_Explorer"
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
-                />
-                <span className="text-[11px] text-slate-500 mt-1 block">
-                  Letters, numbers, and underscores only. Max 24 chars.
-                </span>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white">Identity, Pseudonym & Bio</h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Customize how other participants see you in public rooms, profiles, and private messaging.
+                </p>
               </div>
+              {hasUnsavedIdentityChanges && (
+                <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 shrink-0">
+                  Unsaved changes
+                </span>
+              )}
+            </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                  Preferred Avatar
-                </label>
-                <div className="flex items-center gap-3">
-                  <AvatarView avatar={user.avatar} nickname={user.nickname} className="w-10 h-10 rounded-xl text-xl font-bold" />
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setAvatarError(null);
-                      setAvatarModalOpen(true);
-                    }}
+            <form onSubmit={handleSaveIdentity} className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                <div>
+                  <label
+                    htmlFor="dashboard-nickname"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5"
                   >
-                    Change Avatar
-                  </Button>
+                    Chat Nickname
+                  </label>
+                  <input
+                    id="dashboard-nickname"
+                    type="text"
+                    required
+                    value={nicknameInput}
+                    onChange={(e) => {
+                      setNicknameInput(e.target.value);
+                      setHasUnsavedIdentityChanges(true);
+                    }}
+                    placeholder="e.g. Dhaka_Explorer"
+                    className="w-full bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
+                  />
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 block">
+                    Letters, numbers, and underscores only (3–24 chars).
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                    Profile Picture
+                  </span>
+                  <div className="flex items-center gap-3 p-2 rounded-xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700">
+                    <AvatarView
+                      avatar={user.avatar}
+                      nickname={user.nickname}
+                      fallback={user.isGuest ? '⚡' : '👤'}
+                      className="w-10 h-10 rounded-lg text-xl font-bold shrink-0"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                        {user.avatar?.startsWith('/api/profile/avatar/') ? 'Uploaded Photo' : 'Preset Avatar'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        JPG, PNG, WebP, GIF or Emoji
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={openAvatarModal}
+                    >
+                      Change
+                    </Button>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                Bio / About Me
-              </label>
-              <textarea
-                rows={3}
-                value={bioInput}
-                onChange={(e) => {
-                  setBioInput(e.target.value);
-                  setHasUnsavedIdentityChanges(true);
-                }}
-                placeholder="Share your interests, hobbies, and conversation style..."
-                maxLength={250}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
-              />
-              <div className="text-right text-[11px] text-slate-500">{bioInput.length} / 250</div>
-            </div>
-
-            {/* Interests Chips */}
-            <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-2">
-                Interests & Matching Tags (Up to 6)
-              </label>
-              <div className="flex flex-wrap gap-2">
-                {INTERESTS_OPTIONS.map((interest) => {
-                  const selected = selectedInterests.includes(interest);
-                  return (
-                    <button
-                      type="button"
-                      key={interest}
-                      onClick={() => toggleInterest(interest)}
-                      className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
-                        selected
-                          ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-400 text-rose-700 dark:text-rose-300 shadow-xs'
-                          : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-slate-300'
-                      }`}
-                    >
-                      {interest}
-                    </button>
-                  );
-                })}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label
+                    htmlFor="dashboard-bio"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider"
+                  >
+                    Bio / About Me
+                  </label>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {bioInput.length} / 250
+                  </span>
+                </div>
+                <textarea
+                  id="dashboard-bio"
+                  rows={3}
+                  value={bioInput}
+                  onChange={(e) => {
+                    setBioInput(e.target.value);
+                    setHasUnsavedIdentityChanges(true);
+                  }}
+                  placeholder="Share your interests, hobbies, and conversation style..."
+                  maxLength={250}
+                  className="w-full bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
+                />
               </div>
+
+              {/* Interests Chips */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                    Interests & Matching Tags
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {selectedInterests.length} / 6 selected
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {INTERESTS_OPTIONS.map((interest) => {
+                    const selected = selectedInterests.includes(interest);
+                    return (
+                      <button
+                        type="button"
+                        key={interest}
+                        onClick={() => toggleInterest(interest)}
+                        aria-pressed={selected}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                          selected
+                            ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-400 dark:border-rose-700 text-rose-700 dark:text-rose-300'
+                            : 'bg-slate-50 dark:bg-[#131b2e] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-600'
+                        }`}
+                      >
+                        {interest}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-2 flex justify-end">
+                <Button type="submit" variant="primary" size="md" className="font-bold" disabled={saving}>
+                  <Save className="w-4 h-4 mr-1.5" />
+                  <span>{saving ? (language === 'bn' ? 'সংরক্ষণ হচ্ছে...' : 'Saving...') : 'Save Profile Changes'}</span>
+                </Button>
+              </div>
+            </form>
+          </div>
+
+          {/* Right Column: Account Standing & Network Summary */}
+          <div className="lg:col-span-5 space-y-6">
+            {/* Account Summary Card */}
+            <div className="bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 shadow-sm space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">Account & Safety Status</h2>
+                <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+              </div>
+
+              <dl className="space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Account Tier</dt>
+                  <dd className="font-semibold text-slate-900 dark:text-white">{accountTypeText}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">18+ Age Policy</dt>
+                  <dd className="font-semibold text-emerald-600 dark:text-emerald-400">{ageStatusText}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Direct Messages</dt>
+                  <dd className="font-semibold text-slate-900 dark:text-white">
+                    {dmPolicy === 'everyone'
+                      ? 'Everyone'
+                      : dmPolicy === 'connections_only'
+                      ? 'Connections Only'
+                      : 'Disabled'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Content Filter</dt>
+                  <dd className="font-semibold text-slate-900 dark:text-white">
+                    {safeFilter ? 'Active' : 'Off'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Calling</dt>
+                  <dd className="font-semibold text-slate-900 dark:text-white">
+                    {user.isGuest
+                      ? audioCallEnabled
+                        ? 'Audio Only'
+                        : 'Calls Off'
+                      : audioCallEnabled && videoCallEnabled
+                      ? 'Audio & Video'
+                      : audioCallEnabled
+                      ? 'Audio Only'
+                      : videoCallEnabled
+                      ? 'Video Only'
+                      : 'Calls Off'}
+                  </dd>
+                </div>
+              </dl>
+
+              {hasPermission('ACCOUNT_SETTINGS') ? (
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('privacy')}
+                    className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                  >
+                    Configure Privacy & Calls
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/shop')}
+                    className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Tag className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>Lustora Shop</span>
+                  </button>
+                </div>
+              ) : null}
             </div>
 
-            <div className="pt-2 flex justify-end">
-              <Button type="submit" variant="primary" size="md" className="font-bold" disabled={saving}>
-                <Save className="w-4 h-4 mr-1.5" />
-                <span>{saving ? (language === 'bn' ? 'সংরক্ষণ হচ্ছে...' : 'Saving...') : 'Save Profile Changes'}</span>
-              </Button>
-            </div>
-          </form>
+            {/* Connections & Blocked Summary Card */}
+            {hasPermission('ACCOUNT_SETTINGS') && (
+              <div className="bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 shadow-sm space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Network & Safety Lists</h2>
+                  <button
+                    type="button"
+                    onClick={loadBlockedAndConnections}
+                    disabled={loadingSocialData}
+                    className="text-slate-400 hover:text-slate-700 dark:hover:text-white p-1 rounded cursor-pointer disabled:opacity-50"
+                    title="Refresh lists"
+                    aria-label="Refresh connections and blocked list"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingSocialData ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+
+                {loadingSocialData ? (
+                  <div className="space-y-3" aria-label="Loading social summary">
+                    <div className="h-12 rounded-xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+                    <div className="h-12 rounded-xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+                  </div>
+                ) : socialDataError ? (
+                  <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{socialDataError}</span>
+                    </div>
+                    <Button type="button" variant="outline" size="sm" onClick={loadBlockedAndConnections}>
+                      Retry
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('connections')}
+                        className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200/80 dark:border-slate-800 text-left hover:border-slate-300 dark:hover:border-slate-700 transition-colors cursor-pointer"
+                      >
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">Connections</div>
+                        <div className="text-xl font-black text-slate-900 dark:text-white tabular-nums mt-0.5">
+                          {connections.length}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('blocked')}
+                        className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200/80 dark:border-slate-800 text-left hover:border-slate-300 dark:hover:border-slate-700 transition-colors cursor-pointer"
+                      >
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">Blocked Users</div>
+                        <div className="text-xl font-black text-slate-900 dark:text-white tabular-nums mt-0.5">
+                          {blockedUsers.length}
+                        </div>
+                      </button>
+                    </div>
+
+                    {connections.length > 0 ? (
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          Recent Connections
+                        </div>
+                        <div className="space-y-2">
+                          {connections.slice(0, 3).map((c) => {
+                            const partnerName = c.requesterId === user.id ? c.recipientNickname : c.requesterNickname;
+                            const partnerAvatar = c.requesterId === user.id ? c.recipientAvatar : c.requesterAvatar;
+                            const partnerId = c.requesterId === user.id ? c.recipientId : c.requesterId;
+                            return (
+                              <div
+                                key={c.id}
+                                className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200/70 dark:border-slate-800"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <AvatarView
+                                    avatar={partnerAvatar}
+                                    nickname={partnerName}
+                                    className="w-8 h-8 rounded-lg text-sm shrink-0"
+                                  />
+                                  <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                    {partnerName}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => navigate('/messages', { partnerId })}
+                                  className="text-[11px] font-semibold text-violet-600 dark:text-violet-400 hover:underline shrink-0 cursor-pointer"
+                                >
+                                  Message
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        No connections yet — say hello in Public Rooms to connect with members.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       {/* Tab 2: Privacy & Visibility */}
       {activeTab === 'privacy' && (
-        <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
-          <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white">Privacy, Visibility & Direct Messages</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Control your presence visibility in room participant lists and who can initiate private DMs with you.
-            </p>
+        <div className="bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
+          <div className="border-b border-slate-100 dark:border-slate-800 pb-4 flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">Privacy, Visibility & Direct Messages</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Control your presence visibility in room participant lists and who can initiate private DMs with you.
+              </p>
+            </div>
+            {hasUnsavedPrivacyChanges && (
+              <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 shrink-0">
+                Unsaved changes
+              </span>
+            )}
           </div>
 
           <form onSubmit={handleSavePrivacy} className="space-y-6">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
               <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                <label
+                  htmlFor="privacy-visibility"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5"
+                >
                   Online Visibility
                 </label>
                 <select
+                  id="privacy-visibility"
                   value={onlineVisibility}
                   onChange={(e: any) => {
                     setOnlineVisibility(e.target.value);
                     setHasUnsavedPrivacyChanges(true);
                   }}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
+                  className="w-full bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
                 >
                   <option value="online">Online (Visible in rooms & matchmaking)</option>
                   <option value="away">Away (Idle status indicator)</option>
@@ -904,16 +1454,20 @@ export const MemberDashboardPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                <label
+                  htmlFor="privacy-dm-policy"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5"
+                >
                   Private Direct Messages Policy
                 </label>
                 <select
+                  id="privacy-dm-policy"
                   value={dmPolicy}
                   onChange={(e: any) => {
                     setDmPolicy(e.target.value);
                     setHasUnsavedPrivacyChanges(true);
                   }}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
+                  className="w-full bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
                 >
                   <option value="everyone">Allow DMs from Everyone</option>
                   <option value="connections_only">Accepted Connections Only</option>
@@ -998,7 +1552,7 @@ export const MemberDashboardPage: React.FC = () => {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <label className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex items-center justify-between cursor-pointer">
+                <label className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#131b2e] flex items-center justify-between cursor-pointer">
                   <div>
                     <span className="text-xs font-bold text-slate-900 dark:text-white block">
                       {language === 'bn' ? 'অডিও কল (Audio Calling)' : 'Audio Calling'}
@@ -1018,7 +1572,7 @@ export const MemberDashboardPage: React.FC = () => {
                   />
                 </label>
 
-                <label className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex items-center justify-between cursor-pointer">
+                <label className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#131b2e] flex items-center justify-between cursor-pointer">
                   <div>
                     <span className="text-xs font-bold text-slate-900 dark:text-white block">
                       {language === 'bn' ? 'ভিডিও কল (Video Calling)' : 'Video Calling'}
@@ -1055,7 +1609,7 @@ export const MemberDashboardPage: React.FC = () => {
 
       {/* Tab 3: Blocked Users */}
       {activeTab === 'blocked' && (
-        <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
+        <div className="bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
           <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">Blocked Participants</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -1063,17 +1617,17 @@ export const MemberDashboardPage: React.FC = () => {
             </p>
           </div>
 
-          <form onSubmit={handleAddBlock} className="flex gap-2 max-w-md">
+          <form onSubmit={handleAddBlock} className="flex flex-col sm:flex-row gap-2 max-w-md">
             <input
               type="text"
               value={newBlockUsername}
               onChange={(e) => setNewBlockUsername(e.target.value)}
               placeholder="Username to block..."
-              className="flex-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
+              className="flex-1 bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 font-semibold"
             />
-            <Button type="submit" variant="secondary" size="sm">
+            <Button type="submit" variant="secondary" size="sm" disabled={blockSubmitting}>
               <UserX className="w-3.5 h-3.5 mr-1 text-rose-500" />
-              <span>Block</span>
+              <span>{blockSubmitting ? 'Blocking...' : 'Block'}</span>
             </Button>
           </form>
 
@@ -1081,22 +1635,40 @@ export const MemberDashboardPage: React.FC = () => {
             <div className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">{blockActionMsg}</div>
           )}
 
-          {blockedUsers.length === 0 ? (
+          {loadingSocialData ? (
+            <div className="space-y-3">
+              <div className="h-14 rounded-2xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+              <div className="h-14 rounded-2xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+            </div>
+          ) : socialDataError ? (
+            <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+              <span>{socialDataError}</span>
+              <Button type="button" variant="outline" size="sm" onClick={loadBlockedAndConnections}>
+                Retry
+              </Button>
+            </div>
+          ) : blockedUsers.length === 0 ? (
             <div className="text-center py-8 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl">
               <UserX className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto mb-2" />
-              <div className="text-xs font-semibold text-slate-500">Your block list is currently empty.</div>
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                Your block list is currently empty.
+              </div>
             </div>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {blockedUsers.map((b) => (
-                <div key={b.targetId} className="py-3 flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center font-bold text-sm">
-                      {b.targetAvatar || '👤'}
-                    </div>
-                    <div>
-                      <div className="text-xs font-bold text-slate-900 dark:text-white">{b.targetNickname}</div>
-                      <div className="text-[10px] text-slate-400">Blocked on {new Date(b.blockedAt).toLocaleDateString()}</div>
+                <div key={b.targetId} className="py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <AvatarView
+                      avatar={b.targetAvatar}
+                      nickname={b.targetNickname}
+                      className="w-9 h-9 rounded-xl text-sm shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{b.targetNickname}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Blocked on {new Date(b.blockedAt).toLocaleDateString()}
+                      </div>
                     </div>
                   </div>
                   <Button variant="outline" size="sm" onClick={() => handleUnblock(b.targetId)}>
@@ -1111,18 +1683,37 @@ export const MemberDashboardPage: React.FC = () => {
 
       {/* Tab 4: Connections */}
       {activeTab === 'connections' && (
-        <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
-          <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white">Friend & Peer Connections</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Mutually accepted connections can always initiate direct messages and view when you are online.
-            </p>
+        <div className="bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
+          <div className="border-b border-slate-100 dark:border-slate-800 pb-4 flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">Friend & Peer Connections</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Mutually accepted connections can always initiate direct messages and view when you are online.
+              </p>
+            </div>
+            <Button type="button" variant="secondary" size="sm" onClick={() => navigate('/rooms')}>
+              Explore Rooms
+            </Button>
           </div>
 
-          {connections.length === 0 ? (
-            <div className="text-center py-8 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl">
-              <Users className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto mb-2" />
-              <div className="text-xs font-semibold text-slate-500">No connections yet. Meet people in public chat rooms!</div>
+          {loadingSocialData ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="h-16 rounded-2xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+              <div className="h-16 rounded-2xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+            </div>
+          ) : socialDataError ? (
+            <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+              <span>{socialDataError}</span>
+              <Button type="button" variant="outline" size="sm" onClick={loadBlockedAndConnections}>
+                Retry
+              </Button>
+            </div>
+          ) : connections.length === 0 ? (
+            <div className="text-center py-8 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl space-y-2">
+              <Users className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                No connections yet. Meet people in public chat rooms!
+              </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1131,14 +1722,19 @@ export const MemberDashboardPage: React.FC = () => {
                 const partnerAvatar = c.requesterId === user.id ? c.recipientAvatar : c.requesterAvatar;
                 const partnerId = c.requesterId === user.id ? c.recipientId : c.requesterId;
                 return (
-                  <div key={c.id} className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-xl bg-orange-100 dark:bg-orange-950/60 flex items-center justify-center font-bold text-sm">
-                        {partnerAvatar || '👤'}
-                      </div>
-                      <div>
-                        <div className="text-xs font-bold text-slate-900 dark:text-white">{partnerName}</div>
-                        <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold">Connected</div>
+                  <div
+                    key={c.id}
+                    className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <AvatarView
+                        avatar={partnerAvatar}
+                        nickname={partnerName}
+                        className="w-10 h-10 rounded-xl text-base shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{partnerName}</div>
+                        <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">Connected</div>
                       </div>
                     </div>
                     <Button
@@ -1147,7 +1743,7 @@ export const MemberDashboardPage: React.FC = () => {
                       onClick={() => navigate('/messages', { partnerId })}
                     >
                       <MessageSquare className="w-3.5 h-3.5 mr-1" />
-                      Chat
+                      <span>Chat</span>
                     </Button>
                   </div>
                 );
@@ -1157,9 +1753,9 @@ export const MemberDashboardPage: React.FC = () => {
         </div>
       )}
 
-      {/* Tab 5: Data Governance & GDPR */}
+      {/* Tab 5: Data Governance & Account Control */}
       {activeTab === 'data' && (
-        <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
+        <div className="bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
           <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">Data Privacy, Export & Account Deletion</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -1168,7 +1764,7 @@ export const MemberDashboardPage: React.FC = () => {
           </div>
 
           <div className="space-y-4">
-            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
                 <h3 className="text-xs font-bold text-slate-900 dark:text-white">Export Personal Data (JSON)</h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
@@ -1202,64 +1798,160 @@ export const MemberDashboardPage: React.FC = () => {
         </div>
       )}
 
-      {/* Change Avatar Modal */}
+      {/* Enhanced Change Profile Picture & Avatar Modal */}
       {avatarModalOpen && (
         <Modal
           isOpen={avatarModalOpen}
-          onClose={() => !saving && setAvatarModalOpen(false)}
-          title="Choose Your Avatar"
-          subtitle="Select an avatar icon for your profile and messages"
+          onClose={closeAvatarModal}
+          title={language === 'bn' ? 'প্রোফাইল ছবি বাছাই করুন' : 'Update Profile Picture'}
+          subtitle="Upload a photo (JPG, PNG, WebP, GIF) or choose a preset icon"
+          size="lg"
         >
-          {avatarError && (
-            <div className="mt-2 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-              <span>{avatarError}</span>
-            </div>
-          )}
-          {/* Custom Picture Upload */}
-          <div className="pt-2 pb-3 border-b border-slate-200 dark:border-slate-800">
-            <input
-              ref={avatarFileInputRef}
-              type="file"
-              accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif"
-              onChange={handleCustomAvatarUpload}
-              className="hidden"
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="w-full flex items-center justify-center gap-1.5"
-              disabled={uploadingAvatar || saving}
-              onClick={() => avatarFileInputRef.current?.click()}
-            >
-              <Upload className="w-4 h-4 text-cyan-500" />
-              <span>{uploadingAvatar ? 'Uploading Picture...' : 'Upload Profile Picture (JPG, PNG, WebP)'}</span>
-            </Button>
-            <span className="text-[10px] text-slate-500 text-center block mt-1">
-              Maximum file size: 5 MB
-            </span>
-          </div>
+          <div className="space-y-4">
+            {avatarError && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span>{avatarError}</span>
+              </div>
+            )}
 
-          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 pt-3">
-            Or Choose Emoji Avatar
-          </div>
-          <div className="grid grid-cols-4 sm:grid-cols-6 gap-3 py-3">
-            {GUEST_AVATARS.map((av) => (
-              <button
-                type="button"
-                key={av}
-                disabled={saving || uploadingAvatar}
-                onClick={() => handleSelectAvatar(av)}
-                className={`w-14 h-14 rounded-2xl text-2xl flex items-center justify-center transition-all cursor-pointer disabled:opacity-50 ${
-                  user.avatar === av
-                    ? 'bg-rose-100 dark:bg-rose-950 border-2 border-rose-500 scale-105 shadow-md'
-                    : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700'
+            {/* Preview + Dropzone Upload Area */}
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-700/80 space-y-4">
+              <div className="flex flex-col sm:flex-row items-center gap-4">
+                <AvatarView
+                  avatar={avatarPreviewUrl || user.avatar}
+                  nickname={user.nickname}
+                  fallback={user.isGuest ? '⚡' : '👤'}
+                  className="w-20 h-20 rounded-2xl border border-slate-200 dark:border-slate-700 text-4xl shrink-0 shadow-sm"
+                />
+
+                <div className="flex-1 min-w-0 text-center sm:text-left space-y-1">
+                  <div className="text-xs font-bold text-slate-900 dark:text-white">
+                    {selectedAvatarFile ? 'Ready to Upload Preview' : 'Current Profile Picture'}
+                  </div>
+                  {selectedAvatarFile ? (
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+                      <div className="truncate font-medium">{selectedAvatarFile.name}</div>
+                      <div className="tabular-nums text-slate-500 dark:text-slate-400">
+                        {formatBytes(selectedAvatarFile.size)} · {selectedAvatarFile.type || 'Image'}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Select an image up to 5 MB. Animated GIFs, JPG, PNG, and WebP are supported.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <input
+                ref={avatarFileInputRef}
+                type="file"
+                accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif"
+                onChange={handleAvatarFileInputChange}
+                className="hidden"
+              />
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFile(true);
+                }}
+                onDragLeave={() => setIsDraggingFile(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFile(false);
+                  const dropped = e.dataTransfer.files?.[0];
+                  stageAvatarFile(dropped);
+                }}
+                onClick={() => !uploadingAvatar && !saving && avatarFileInputRef.current?.click()}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if ((e.key === 'Enter' || e.key === ' ') && !uploadingAvatar && !saving) {
+                    e.preventDefault();
+                    avatarFileInputRef.current?.click();
+                  }
+                }}
+                className={`rounded-xl border-2 border-dashed p-4 text-center cursor-pointer transition-colors ${
+                  isDraggingFile
+                    ? 'border-cyan-500 bg-cyan-500/10'
+                    : 'border-slate-300 dark:border-slate-700 hover:border-cyan-500/70 dark:hover:border-cyan-500/60'
                 }`}
               >
-                {av}
-              </button>
-            ))}
+                <ImageIcon className="w-6 h-6 text-cyan-500 mx-auto mb-1.5" />
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  {selectedAvatarFile ? 'Choose a different image' : 'Click or drop a photo here'}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Max 5 MB · JPG, PNG, WebP, GIF
+                </div>
+              </div>
+
+              {uploadingAvatar && (
+                <div className="space-y-1.5" aria-live="polite">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-cyan-600 dark:text-cyan-400">
+                    <span>Uploading and saving to your profile...</span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div className="h-full w-2/3 bg-gradient-to-r from-cyan-500 to-rose-500 animate-pulse motion-reduce:animate-none" />
+                  </div>
+                </div>
+              )}
+
+              {selectedAvatarFile && (
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={uploadingAvatar || saving}
+                    onClick={resetPendingAvatarSelection}
+                  >
+                    Clear Selection
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={uploadingAvatar || saving}
+                    onClick={handleSubmitAvatarUpload}
+                    className="font-bold"
+                  >
+                    <Upload className="w-3.5 h-3.5 mr-1.5" />
+                    <span>{uploadingAvatar ? 'Uploading Picture...' : 'Upload Picture'}</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* Preset Emoji Picker */}
+            <div className="space-y-2.5">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Or Choose a Preset Avatar
+              </div>
+              <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5">
+                {GUEST_AVATARS.map((av) => (
+                  <button
+                    type="button"
+                    key={av}
+                    disabled={saving || uploadingAvatar}
+                    onClick={() => handleSelectAvatar(av)}
+                    className={`h-12 rounded-xl text-2xl flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                      user.avatar === av
+                        ? 'bg-rose-100 dark:bg-rose-950/70 border-2 border-rose-500 shadow-sm'
+                        : 'bg-slate-100 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800'
+                    }`}
+                    aria-label={`Select preset avatar ${av}`}
+                  >
+                    {av}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </Modal>
       )}
@@ -1268,7 +1960,7 @@ export const MemberDashboardPage: React.FC = () => {
       {deleteModalOpen && (
         <Modal
           isOpen={deleteModalOpen}
-          onClose={() => setDeleteModalOpen(false)}
+          onClose={() => !deleting && setDeleteModalOpen(false)}
           title="Confirm Permanent Deletion"
           subtitle="This action is irreversible."
         >
@@ -1293,13 +1985,18 @@ export const MemberDashboardPage: React.FC = () => {
           </div>
         </Modal>
       )}
+
       {/* End Guest Session Modal */}
       {terminateModalOpen && (
         <Modal
           isOpen={terminateModalOpen}
           onClose={() => !terminating && setTerminateModalOpen(false)}
           title={language === 'bn' ? 'গেস্ট সেশন সমাপ্ত করুন' : 'End Guest Session'}
-          subtitle={language === 'bn' ? 'আপনার অস্থায়ী সেশন সমাপ্ত এবং প্রত্যাহার করা হবে' : 'This will securely terminate and revoke your guest session.'}
+          subtitle={
+            language === 'bn'
+              ? 'আপনার অস্থায়ী সেশন সমাপ্ত এবং প্রত্যাহার করা হবে'
+              : 'This will securely terminate and revoke your guest session.'
+          }
         >
           <div className="space-y-4 py-2">
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
@@ -1332,8 +2029,12 @@ export const MemberDashboardPage: React.FC = () => {
                 className="bg-rose-600 hover:bg-rose-700 text-white font-bold"
               >
                 {terminating
-                  ? (language === 'bn' ? 'সমাপ্ত হচ্ছে...' : 'Ending Session...')
-                  : (language === 'bn' ? 'হ্যাঁ, সেশন সমাপ্ত করুন' : 'Yes, End Session')}
+                  ? language === 'bn'
+                    ? 'সমাপ্ত হচ্ছে...'
+                    : 'Ending Session...'
+                  : language === 'bn'
+                  ? 'হ্যাঁ, সেশন সমাপ্ত করুন'
+                  : 'Yes, End Session'}
               </Button>
             </div>
           </div>

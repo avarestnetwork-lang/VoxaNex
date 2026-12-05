@@ -3,6 +3,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { useCall } from '../context/CallContext';
 import { Button } from '../components/ui/Button';
+import { AvatarView } from '../components/common/AvatarView';
 import { webrtcService } from '../services/webrtcService';
 import { messagingService } from '../services/messagingService';
 import {
@@ -242,9 +243,11 @@ export const VoiceWebcamPage: React.FC = () => {
             {(!activeMediaStream || !isCameraEnabled) && !remoteStream && (
               <div className="text-center space-y-4 p-6">
                 <div className="w-24 h-24 rounded-full bg-gradient-to-tr from-violet-600 to-cyan-500 p-1 mx-auto shadow-xl">
-                  <div className="w-full h-full bg-[#0a0f1d] rounded-full flex items-center justify-center text-4xl select-none">
-                    {user.avatar || '👤'}
-                  </div>
+                  <AvatarView
+                    avatar={user.avatar}
+                    nickname={user.nickname}
+                    className="w-full h-full bg-[#0a0f1d] rounded-full text-4xl select-none"
+                  />
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-white">{user.nickname || 'Visitor'}</h3>

@@ -462,34 +462,45 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const clean = nickname.trim().slice(0, 24);
     if (!clean) return { success: false, error: 'Nickname cannot be empty.' };
 
+    const current = latestUserRef.current;
     // Registered member updates must always fail closed if persistence fails or Supabase is unavailable
-    if (!user.isGuest) {
-      const res = await authService.updateProfile(user.id, { nickname: clean });
+    if (!current.isGuest) {
+      const res = await authService.updateProfile(current.id, { nickname: clean });
       if (!res.success) {
         return { success: false, error: res.error || 'Failed to update nickname.' };
       }
     }
 
-    setUser((prev) => ({ ...prev, nickname: clean }));
+    setUser((prev) => {
+      const next = { ...prev, nickname: clean };
+      latestUserRef.current = next;
+      return next;
+    });
     return { success: true };
   };
 
   const setAvatar = async (avatar: string): Promise<{ success: boolean; error?: string }> => {
+    const current = latestUserRef.current;
     // Registered member updates must always fail closed if persistence fails or Supabase is unavailable
-    if (!user.isGuest) {
-      const res = await authService.updateProfile(user.id, { avatar });
+    if (!current.isGuest) {
+      const res = await authService.updateProfile(current.id, { avatar });
       if (!res.success) {
         return { success: false, error: res.error || 'Failed to update avatar.' };
       }
     }
 
-    setUser((prev) => ({ ...prev, avatar }));
+    setUser((prev) => {
+      const next = { ...prev, avatar };
+      latestUserRef.current = next;
+      return next;
+    });
     return { success: true };
   };
 
   const uploadAvatar = async (file: File): Promise<{ success: boolean; error?: string }> => {
+    const current = latestUserRef.current;
     let res: { success: boolean; avatarUrl?: string; error?: string };
-    if (user.isGuest) {
+    if (current.isGuest) {
       res = await guestSessionService.uploadAvatar(file);
     } else {
       res = await authService.uploadAvatar(file);
@@ -497,7 +508,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!res.success || !res.avatarUrl) {
       return { success: false, error: res.error || 'Failed to upload profile picture.' };
     }
-    setUser((prev) => ({ ...prev, avatar: res.avatarUrl! }));
+    setUser((prev) => {
+      const next = { ...prev, avatar: res.avatarUrl! };
+      latestUserRef.current = next;
+      return next;
+    });
     return { success: true };
   };
 

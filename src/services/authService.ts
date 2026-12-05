@@ -942,6 +942,17 @@ export const authService = {
    * Upload custom profile picture for authenticated member
    */
   async uploadAvatar(file: File): Promise<{ success: boolean; avatarUrl?: string; error?: string }> {
+    if (!file || typeof file.size !== 'number' || file.size === 0) {
+      return { success: false, error: 'Please select a valid image file.' };
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      return { success: false, error: 'File exceeds 5 MB size limit.' };
+    }
+    const allowedTypes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif']);
+    if (file.type && !allowedTypes.has(file.type.toLowerCase())) {
+      return { success: false, error: 'Unsupported format. Please upload JPG, PNG, WebP, or GIF.' };
+    }
+
     const supabase = getSupabaseClient();
     if (!supabase) {
       return { success: false, error: 'Database service is unavailable.' };
@@ -965,14 +976,18 @@ export const authService = {
         body: formData,
       });
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        return { success: false, error: data.error || 'Failed to upload profile picture.' };
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        avatarUrl?: string;
+        error?: string;
+      };
+      if (!res.ok || !data?.success || typeof data.avatarUrl !== 'string' || !data.avatarUrl.startsWith('/api/profile/avatar/')) {
+        return { success: false, error: data?.error || 'Failed to upload profile picture.' };
       }
 
       return { success: true, avatarUrl: data.avatarUrl };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Network error uploading profile picture.' };
+    } catch {
+      return { success: false, error: 'Network error uploading profile picture. Please try again.' };
     }
   },
 

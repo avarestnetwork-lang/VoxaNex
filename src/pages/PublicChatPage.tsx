@@ -2086,7 +2086,7 @@ export const PublicChatPage: React.FC = () => {
                   onClick={() => setActiveMainTab(win.conversationId)}
                   className="flex items-center gap-1.5 min-w-0 cursor-pointer"
                 >
-                  <span className="text-sm select-none">{win.partnerAvatar || '👤'}</span>
+                  <AvatarView avatar={win.partnerAvatar} nickname={win.partnerNickname} className="w-5 h-5 rounded-full text-xs shrink-0" />
                   <span className="truncate max-w-[100px] sm:max-w-[140px]">{win.partnerNickname}</span>
                   {win.unreadCount > 0 && (
                     <span className="w-4 h-4 rounded-full bg-rose-600 text-white text-[9px] font-bold flex items-center justify-center shrink-0">
@@ -2499,7 +2499,12 @@ export const PublicChatPage: React.FC = () => {
                           className="p-3 my-2 rounded-xl bg-[#111728]/90 border border-emerald-800/50 text-xs text-slate-200 flex items-center justify-between gap-2.5 max-w-xl mx-auto shadow-sm"
                         >
                           <div className="flex items-start gap-2.5 min-w-0">
-                            <span className="text-lg select-none shrink-0">{ann.broadcasterAvatar || '📡'}</span>
+                            <AvatarView
+                              avatar={ann.broadcasterAvatar}
+                              nickname="ChatLustora Live"
+                              fallback="📡"
+                              className="w-7 h-7 rounded-lg text-sm shrink-0"
+                            />
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 mb-0.5">
                                 <span className="font-semibold text-emerald-300 text-[11px]">
@@ -3175,7 +3180,11 @@ export const PublicChatPage: React.FC = () => {
                           className="p-3 rounded-xl bg-[#101729] border border-slate-800/80 hover:border-violet-500/50 transition-all flex items-center justify-between gap-2"
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
-                            <span className="text-xl select-none shrink-0">{bcast.broadcasterAvatar || '👤'}</span>
+                            <AvatarView
+                              avatar={bcast.broadcasterAvatar}
+                              nickname={bcast.broadcasterNickname}
+                              className="w-8 h-8 rounded-xl text-base shrink-0"
+                            />
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
                                 <span className="font-bold text-xs text-white truncate">{bcast.broadcasterNickname}</span>

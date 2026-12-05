@@ -8,6 +8,7 @@ import { Modal } from '../components/ui/Modal';
 import { AppLanguage, Room, UserGender } from '../types';
 import { User, Shuffle, ArrowRight, Check, Lock, Mail, ShieldAlert, AlertTriangle, Sparkles, CheckCircle2, Globe, Github } from 'lucide-react';
 import { SEOHead } from '../components/common/SEOHead';
+import { AvatarView } from '../components/common/AvatarView';
 
 export const GuestEntryPage: React.FC = () => {
   const { navigate, params, currentRoute } = useRouter();
@@ -462,7 +463,11 @@ export const GuestEntryPage: React.FC = () => {
 
           <div className="flex items-center justify-between p-3.5 rounded-xl bg-[#101728] border border-slate-800 text-xs">
             <div className="flex items-center gap-2.5">
-              <span className="text-lg select-none">{user.avatar || '👤'}</span>
+              <AvatarView
+                avatar={user.avatar}
+                nickname={user.nickname}
+                className="w-7 h-7 rounded-lg text-sm shrink-0"
+              />
               <div>
                 <div className="font-bold text-white">{user.nickname}</div>
                 <div className="text-[11px] text-emerald-400">
