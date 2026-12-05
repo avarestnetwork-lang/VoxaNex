@@ -1,5 +1,5 @@
 import React from 'react';
-import { Users, ArrowRight, MessageSquare } from 'lucide-react';
+import { ArrowRight, MessageSquare } from 'lucide-react';
 import { useRouter } from '../../context/RouterContext';
 
 export interface CommunityPromoBannerProps {
@@ -12,6 +12,42 @@ export const CommunityPromoBanner: React.FC<CommunityPromoBannerProps> = ({
   variant = 'sidebar',
 }) => {
   const { navigate } = useRouter();
+
+  if (variant === 'watch') {
+    return (
+      <div
+        onClick={() => navigate('/chat')}
+        className={`relative rounded-2xl overflow-hidden bg-gradient-to-r from-[#1E1225] via-[#14121B] to-[#111319] border border-[#ED1670]/40 p-5 sm:p-6 shadow-xl hover:border-[#ED1670] transition-all cursor-pointer group ${className}`}
+      >
+        <div className="absolute -right-10 -bottom-10 w-48 h-48 bg-[#ED1670]/10 rounded-full blur-3xl pointer-events-none" />
+        <div className="relative z-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="space-y-2 max-w-xl">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#ED1670]/20 text-[#FF5FA2] text-[11px] font-bold tracking-wide uppercase">
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>View Our Community</span>
+            </div>
+            <h3 className="text-base sm:text-lg font-bold text-white group-hover:text-[#FF5FA2] transition-colors leading-snug">
+              Connect and make friends on ChatLustora
+            </h3>
+            <p className="text-xs sm:text-sm text-[#9CA3B5] leading-relaxed">
+              Join live rooms, private messaging, and active public discussions with verified members and guests.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate('/chat');
+            }}
+            className="py-3 px-6 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs sm:text-sm font-bold transition-colors flex items-center justify-center gap-2 shadow-lg shadow-[#ED1670]/30 shrink-0 cursor-pointer"
+          >
+            <span>Visit ChatLustora</span>
+            <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

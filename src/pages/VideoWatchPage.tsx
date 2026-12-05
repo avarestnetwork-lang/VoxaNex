@@ -35,6 +35,7 @@ import { InStreamVastVideoPlayer } from '../components/ads/InStreamVastVideoPlay
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
 import { SEOHead } from '../components/common/SEOHead';
 import { AvatarView } from '../components/common/AvatarView';
+import { CommunityPromoBanner } from '../components/common/CommunityPromoBanner';
 
 function toIsoDuration(seconds?: number): string | undefined {
   if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return undefined;
@@ -744,6 +745,9 @@ export const VideoWatchPage: React.FC = () => {
               )}
 
               <HorizontalVastVideoAd />
+
+              {/* Community Promotional Banner (Watch Variant) */}
+              <CommunityPromoBanner variant="watch" />
             </div>
 
             {/* Related Videos Sidebar */}

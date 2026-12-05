@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Crown,
+  Eye,
   Flame,
   FolderOpen,
   Play,
@@ -78,6 +81,8 @@ export const VideoGalleryPage: React.FC = () => {
   const [ageNoticeMessage, setAgeNoticeMessage] = useState<string | null>(null);
 
   const feedSectionRef = useRef<HTMLDivElement | null>(null);
+
+
 
   useEffect(() => {
     let active = true;
@@ -159,6 +164,46 @@ export const VideoGalleryPage: React.FC = () => {
   const seoTitle = platformSettings.seoTitle || DEFAULT_VIDEO_HERO_TITLE;
   const seoMetaDesc = platformSettings.seoMetaDescription || DEFAULT_VIDEO_HERO_DESC;
 
+  const featuredVideos = React.useMemo(() => {
+    const map = new Map<string, VideoItem>();
+    for (const v of trendingVideos) {
+      if (v && v.id) map.set(v.id, v);
+    }
+    for (const v of newestVideos) {
+      if (v && v.id && !map.has(v.id)) map.set(v.id, v);
+    }
+    return Array.from(map.values()).slice(0, 5);
+  }, [trendingVideos, newestVideos]);
+
+  const [currentSlideIndex, setCurrentSlideIndex] = useState(0);
+  const [isHeroPaused, setIsHeroPaused] = useState(false);
+
+  useEffect(() => {
+    if (currentSlideIndex >= featuredVideos.length && featuredVideos.length > 0) {
+      setCurrentSlideIndex(0);
+    }
+  }, [featuredVideos.length, currentSlideIndex]);
+
+  useEffect(() => {
+    if (featuredVideos.length <= 1 || isHeroPaused) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (mq.matches) return;
+
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      setCurrentSlideIndex((prev) => (prev + 1) % featuredVideos.length);
+    }, 6000);
+
+    return () => clearInterval(interval);
+  }, [featuredVideos.length, isHeroPaused]);
+
+  const activeSlide = featuredVideos[currentSlideIndex] || null;
+  const heroBg = activeSlide?.thumbnailUrl || heroBannerImg;
+  const displayTitle = activeSlide?.title || heroTitle;
+  const displayDesc = activeSlide
+    ? `Uploaded by ${activeSlide.uploaderNickname} · ${activeSlide.viewCount} views`
+    : heroDesc;
+
   const displayedFeedVideos = feedMode === 'popular' ? popularVideos : newestVideos;
 
   const rightSidebar = (
@@ -173,7 +218,7 @@ export const VideoGalleryPage: React.FC = () => {
           slotId="homepage-sidebar-6122550"
           provider="exoclick"
           adUnitId="6122550"
-          position="right"
+          position="sidebar-horizontal"
           isVertical={false}
           className="mx-auto"
         />
@@ -239,7 +284,7 @@ export const VideoGalleryPage: React.FC = () => {
           slotId="homepage-sidebar-6122552"
           provider="exoclick"
           adUnitId="6122552"
-          position="right"
+          position="sidebar-horizontal"
           isVertical={false}
           className="mx-auto"
         />
@@ -331,36 +376,93 @@ export const VideoGalleryPage: React.FC = () => {
       />
 
       <div className="space-y-8">
-        {/* Hero Banner (Admin-editable H1, description, CTA) */}
-        <section className="relative rounded-2xl overflow-hidden border border-[#1F222C] bg-[#111319] min-h-[240px] sm:min-h-[270px] flex items-center shadow-2xl">
+        {/* Hero Banner (Dynamic Video Carousel) */}
+        <section
+          onMouseEnter={() => setIsHeroPaused(true)}
+          onMouseLeave={() => setIsHeroPaused(false)}
+          className="relative rounded-2xl overflow-hidden border border-[#1F222C] bg-[#111319] min-h-[260px] sm:min-h-[300px] flex items-center shadow-2xl group"
+        >
           <img
-            src={heroBannerImg}
-            alt="ChatLustora 18+ Video Tube"
-            className="absolute inset-0 w-full h-full object-cover opacity-55"
+            src={heroBg}
+            alt={displayTitle}
+            className="absolute inset-0 w-full h-full object-cover opacity-60 transition-all duration-700 group-hover:scale-105"
           />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#090A0D] via-[#090A0D]/88 to-transparent" />
-          <div className="relative z-10 p-6 sm:p-10 max-w-2xl space-y-4">
-            <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white leading-tight">
-              {heroTitle}
+          <div className="absolute inset-0 bg-gradient-to-r from-[#090A0D] via-[#090A0D]/90 to-transparent" />
+          <div className="relative z-10 p-6 sm:p-10 max-w-2xl space-y-4 w-full">
+            <div className="flex items-center gap-2">
+              <span className="px-2.5 py-1 rounded-lg bg-[#ED1670]/20 text-[#FF5FA2] text-[10px] font-bold tracking-wider uppercase">
+                {activeSlide ? 'Featured Video' : 'Featured Hub'}
+              </span>
+              {activeSlide?.viewCount !== undefined && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#C5C9D6]">
+                  <Eye className="w-3.5 h-3.5 text-[#ED1670]" />
+                  <span>{activeSlide.viewCount} views</span>
+                </span>
+              )}
+            </div>
+
+            <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white leading-tight line-clamp-2">
+              {displayTitle}
             </h1>
-            <p className="text-sm text-[#C5C9D6] leading-relaxed">{heroDesc}</p>
+            <p className="text-sm text-[#C5C9D6] leading-relaxed line-clamp-2">{displayDesc}</p>
+
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
                 type="button"
-                onClick={() => feedSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
-                className="px-5 py-2.5 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs sm:text-sm font-bold shadow-lg shadow-[#ED1670]/30 transition-colors cursor-pointer"
+                onClick={() => {
+                  if (activeSlide) {
+                    navigate(`/videos/watch/${activeSlide.id}`);
+                  } else {
+                    feedSectionRef.current?.scrollIntoView({ behavior: 'smooth' });
+                  }
+                }}
+                className="px-6 py-3 rounded-xl bg-[#ED1670] hover:bg-[#ff2680] text-white text-xs sm:text-sm font-bold shadow-lg shadow-[#ED1670]/30 transition-colors cursor-pointer flex items-center gap-2"
               >
-                {heroCta}
+                <Play className="w-4 h-4 fill-white" />
+                <span>{activeSlide ? 'Watch Now' : heroCta}</span>
               </button>
-              <button
-                type="button"
-                onClick={() => navigate('/videos/upload')}
-                className="px-4 py-2.5 rounded-xl bg-[#1A1D27]/90 hover:bg-[#242836] border border-[#2C3140] text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-2"
-              >
-                <Upload className="w-4 h-4 text-[#ED1670]" />
-                <span>Upload Video</span>
-              </button>
+
+              {featuredVideos.length > 1 && (
+                <div className="flex items-center gap-1.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCurrentSlideIndex((prev) => (prev - 1 + featuredVideos.length) % featuredVideos.length)
+                    }
+                    aria-label="Previous slide"
+                    className="p-2 rounded-xl bg-[#1A1D27]/90 hover:bg-[#242836] border border-[#2C3140] text-white transition-colors cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentSlideIndex((prev) => (prev + 1) % featuredVideos.length)}
+                    aria-label="Next slide"
+                    className="p-2 rounded-xl bg-[#1A1D27]/90 hover:bg-[#242836] border border-[#2C3140] text-white transition-colors cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
             </div>
+
+            {/* Slide Indicators */}
+            {featuredVideos.length > 1 && (
+              <div className="flex items-center gap-1.5 pt-1">
+                {featuredVideos.map((vid, idx) => (
+                  <button
+                    key={vid.id}
+                    type="button"
+                    onClick={() => setCurrentSlideIndex(idx)}
+                    aria-label={`Go to slide ${idx + 1}`}
+                    className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                      idx === currentSlideIndex ? 'w-6 bg-[#ED1670]' : 'w-2 bg-[#3A3F50]'
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
+
             <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px] text-[#9CA3B5]">
               {hasAdultDeclaration ? (
                 <span className="inline-flex items-center gap-1.5 text-emerald-400 font-semibold">
