@@ -44,6 +44,8 @@ export interface PresenceMember {
   isGuest: boolean;
   lastSeen: number;
   gender?: string;
+  country?: string;
+  showCountry?: boolean;
 }
 
 // In-memory data stores
@@ -757,4 +759,32 @@ export function searchGifs(query = ''): typeof CURATED_GIFS {
   return CURATED_GIFS.filter(
     (g) => g.title.toLowerCase().includes(q) || g.tags.some((t) => t.includes(q))
   );
+}
+
+export function updateMemberAcrossRoomPresence(
+  userId: string,
+  patch: { nickname?: string; avatar?: string; country?: string; showCountry?: boolean }
+): void {
+  if (!userId) return;
+  for (const [, membersMap] of roomPresence.entries()) {
+    const existing = membersMap.get(userId);
+    if (!existing) continue;
+    if (patch.nickname) existing.nickname = patch.nickname;
+    if (patch.avatar) existing.avatar = patch.avatar;
+    if (patch.showCountry !== undefined) {
+      existing.showCountry = patch.showCountry;
+      if (patch.showCountry === false) {
+        delete existing.country;
+      } else if (patch.country !== undefined) {
+        if (patch.country) existing.country = patch.country;
+        else delete existing.country;
+      }
+    } else if (patch.country !== undefined) {
+      if (existing.showCountry !== false && patch.country) {
+        existing.country = patch.country;
+      } else if (!patch.country) {
+        delete existing.country;
+      }
+    }
+  }
 }

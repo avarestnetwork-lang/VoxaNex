@@ -6,6 +6,7 @@ export interface ValidatedGuestSession {
   nickname: string;
   avatar: string;
   gender?: string;
+  country?: string;
   languagePref: AppLanguage;
   is18Verified: boolean;
   ageDeclarationAccepted?: boolean;
@@ -22,6 +23,7 @@ export const guestSessionService = {
     nickname: string;
     avatar: string;
     gender?: string;
+    country?: string;
     languagePref: AppLanguage;
     is18Verified?: boolean;
     ageDeclarationAccepted?: boolean;
@@ -54,6 +56,7 @@ export const guestSessionService = {
           nickname: params.nickname,
           avatar: params.avatar,
           gender: params.gender,
+          ...(params.country ? { country: params.country } : {}),
           languagePref: params.languagePref,
           is18Verified: false,
           ageDeclarationAccepted: Boolean(params.ageDeclarationAccepted ?? params.is18Verified),

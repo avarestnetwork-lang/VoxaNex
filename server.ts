@@ -29,6 +29,7 @@ import {
   updateRoomPresence,
   removeRoomPresence,
   getRoomPresence,
+  updateMemberAcrossRoomPresence,
   setRoomTyping,
   registerConversationMembers,
   getConversationMessages,
@@ -136,6 +137,10 @@ import {
   deleteDurableConnection,
   getSanitizedProfilePreview,
 } from './src/utils/connectionsPersistence';
+import {
+  detectApproxCountryFromRequestHeaders,
+  normalizeCountryCode,
+} from './src/utils/profilePrivacy';
 
 dotenv.config();
 
@@ -157,7 +162,7 @@ export async function authenticateRequest(
   req: express.Request,
   dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string; supabaseAnonKey?: string },
   bodyToken?: string
-): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: any; memberGender?: string } | { errorCode: number; error: string }> {
+): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: any; memberGender?: string; memberCountry?: string; memberShowCountry?: boolean } | { errorCode: number; error: string }> {
   const authHeader = req.headers['authorization'];
   const bearerToken = authHeader && authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
@@ -175,6 +180,8 @@ export async function authenticateRequest(
 
     let verifiedUserId: string | null = null;
     let memberGender: string | undefined;
+    let memberCountry: string | undefined;
+    let memberShowCountry = true;
     try {
       const userRes = await fetch(`${dbEnv.supabaseUrl}/auth/v1/user`, {
         headers: {
@@ -190,6 +197,10 @@ export async function authenticateRequest(
           if (['male', 'female', 'couple', 'other', 'non_binary', 'prefer_not_to_say'].includes(rawGender)) {
             memberGender = rawGender;
           }
+          memberCountry = normalizeCountryCode(userData?.user_metadata?.country);
+          memberShowCountry =
+            userData?.user_metadata?.showCountry !== false &&
+            userData?.user_metadata?.show_country !== false;
         }
       }
     } catch {
@@ -197,7 +208,7 @@ export async function authenticateRequest(
     }
 
     if (verifiedUserId) {
-      return { verifiedUserId, isGuestCaller: false, memberGender };
+      return { verifiedUserId, isGuestCaller: false, memberGender, memberCountry, memberShowCountry };
     }
     
     // Explicit rejection if JWT provided but invalid (prevent silent downgrade)
@@ -459,11 +470,22 @@ export function createExpressApp(dbEnvOverride?: {
     });
   });
 
+  // Approximate ISO-3166 alpha-2 country lookup from edge headers (never exposes IP/coordinates)
+  app.get('/api/geo/country', (req, res) => {
+    const detected = detectApproxCountryFromRequestHeaders(undefined, req.headers);
+    res.json({
+      success: true,
+      countryCode: detected?.countryCode || null,
+      countryName: detected?.countryName || null,
+      flag: detected?.flag || null,
+    });
+  });
+
   // ---------------------------------------------------------------------------
   // GUEST SESSION ENDPOINTS
   // ---------------------------------------------------------------------------
   app.post('/api/guest/session', async (req, res) => {
-    const { nickname, avatar, languagePref, is18Verified, gender, ageDeclarationAccepted } = req.body || {};
+    const { nickname, avatar, languagePref, is18Verified, gender, ageDeclarationAccepted, country: bodyCountry } = req.body || {};
 
     if (!nickname || typeof nickname !== 'string' || nickname.trim().length < 2) {
       return res.status(400).json({
@@ -477,6 +499,10 @@ export function createExpressApp(dbEnvOverride?: {
       req.socket.remoteAddress ||
       '127.0.0.1';
 
+    const resolvedCountry =
+      normalizeCountryCode(bodyCountry) ||
+      detectApproxCountryFromRequestHeaders(undefined, req.headers)?.countryCode;
+
     const result = createGuestSession({
       nickname: nickname.trim(),
       avatar: avatar || '⚡',
@@ -486,6 +512,7 @@ export function createExpressApp(dbEnvOverride?: {
       ageDeclarationAccepted: Boolean(ageDeclarationAccepted ?? is18Verified),
       ipAddress,
       gender: gender || 'prefer_not_to_say',
+      country: resolvedCountry,
     });
 
     if (!result.success || !result.session) {
@@ -542,6 +569,7 @@ export function createExpressApp(dbEnvOverride?: {
         nickname: result.session.nickname,
         avatar: result.session.avatar,
         gender: result.session.gender,
+        ...(result.session.country ? { country: result.session.country } : {}),
         languagePref: result.session.languagePref,
         is18Verified: result.session.is18Verified,
         ageDeclarationAccepted: result.session.ageDeclarationAccepted,
@@ -616,6 +644,7 @@ export function createExpressApp(dbEnvOverride?: {
         nickname: rotated.session.nickname,
         avatar: rotated.session.avatar,
         gender: rotated.session.gender,
+        ...(rotated.session.country ? { country: rotated.session.country } : {}),
         languagePref: rotated.session.languagePref,
         is18Verified: rotated.session.is18Verified,
         ageDeclarationAccepted: rotated.session.ageDeclarationAccepted,
@@ -853,16 +882,23 @@ export function createExpressApp(dbEnvOverride?: {
     let verifiedNickname: string;
     let verifiedAvatar: string;
     let verifiedGender: string | undefined;
+    let verifiedCountry: string | undefined;
+    let verifiedShowCountry = true;
 
     if (authResult.isGuestCaller && authResult.guestSession) {
       verifiedNickname = authResult.guestSession.nickname || 'Guest';
       verifiedAvatar = authResult.guestSession.avatar || '⚡';
       verifiedGender = authResult.guestSession.gender;
+      verifiedCountry = normalizeCountryCode(authResult.guestSession.country);
     } else {
       const profile = await fetchMemberProfile(authResult.verifiedUserId, dbEnv);
       verifiedNickname = profile.nickname;
       verifiedAvatar = profile.avatar;
       verifiedGender = authResult.memberGender;
+      verifiedShowCountry = authResult.memberShowCountry !== false;
+      verifiedCountry = verifiedShowCountry
+        ? normalizeCountryCode(authResult.memberCountry)
+        : undefined;
     }
 
     updateRoomPresence(roomId, {
@@ -871,6 +907,8 @@ export function createExpressApp(dbEnvOverride?: {
       avatar: verifiedAvatar,
       isGuest: authResult.isGuestCaller,
       gender: verifiedGender,
+      ...(verifiedCountry ? { country: verifiedCountry } : {}),
+      ...(verifiedShowCountry === false ? { showCountry: false } : {}),
       lastSeen: Date.now(),
     });
 
@@ -2979,21 +3017,98 @@ export function createExpressApp(dbEnvOverride?: {
         }
       }
 
-      if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
-        const patchRes = await fetch(`${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authResult.verifiedUserId)}`, {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            'apikey': dbEnv.supabaseServiceKey,
-            'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
-            'Prefer': 'return=representation',
-          },
-          body: JSON.stringify(allowedUpdates),
-        });
-        if (!patchRes.ok) {
-          return res.status(500).json({ success: false, error: `Profile update failed (HTTP ${patchRes.status}).` });
+      const metadataUpdates: Record<string, unknown> = {};
+      let hasMetadataUpdates = false;
+      if (updates.country !== undefined) {
+        if (updates.country === null || updates.country === '') {
+          metadataUpdates.country = null;
+          hasMetadataUpdates = true;
+        } else if (typeof updates.country === 'string') {
+          const normalizedCty = normalizeCountryCode(updates.country);
+          if (!normalizedCty) {
+            return res.status(400).json({ success: false, error: 'Bad Request: Invalid country code.' });
+          }
+          metadataUpdates.country = normalizedCty;
+          hasMetadataUpdates = true;
+        } else {
+          return res.status(400).json({ success: false, error: 'Bad Request: Invalid country format.' });
         }
       }
+      if (updates.showCountry !== undefined) {
+        if (typeof updates.showCountry !== 'boolean') {
+          return res.status(400).json({ success: false, error: 'Bad Request: showCountry must be boolean.' });
+        }
+        metadataUpdates.showCountry = updates.showCountry;
+        hasMetadataUpdates = true;
+      }
+
+      if (Object.keys(allowedUpdates).length <= 1 && !hasMetadataUpdates) {
+        return res.status(400).json({ success: false, error: 'Bad Request: No valid profile fields provided.' });
+      }
+
+      if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
+        if (Object.keys(allowedUpdates).length > 1) {
+          const patchRes = await fetch(`${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authResult.verifiedUserId)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+              'Prefer': 'return=representation',
+            },
+            body: JSON.stringify(allowedUpdates),
+          });
+          if (!patchRes.ok) {
+            return res.status(500).json({ success: false, error: `Profile update failed (HTTP ${patchRes.status}).` });
+          }
+        }
+
+        if (hasMetadataUpdates) {
+          const adminUserUrl = `${dbEnv.supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(authResult.verifiedUserId)}`;
+          const existingRes = await fetch(adminUserUrl, {
+            headers: {
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+          });
+          const existingUser: any = existingRes.ok ? await existingRes.json().catch(() => null) : null;
+          const existingMeta =
+            existingUser?.user_metadata && typeof existingUser.user_metadata === 'object'
+              ? existingUser.user_metadata
+              : {};
+          const mergedMeta: Record<string, unknown> = { ...existingMeta };
+          for (const [k, v] of Object.entries(metadataUpdates)) {
+            if (v === null) {
+              delete mergedMeta[k];
+            } else {
+              mergedMeta[k] = v;
+            }
+          }
+          const metaRes = await fetch(adminUserUrl, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+            body: JSON.stringify({ user_metadata: mergedMeta }),
+          });
+          if (!metaRes.ok) {
+            return res.status(500).json({ success: false, error: `Profile metadata update failed (HTTP ${metaRes.status}).` });
+          }
+        }
+      }
+
+      updateMemberAcrossRoomPresence(authResult.verifiedUserId, {
+        ...(typeof allowedUpdates.nickname === 'string' ? { nickname: allowedUpdates.nickname } : {}),
+        ...(typeof allowedUpdates.avatar_url === 'string' ? { avatar: allowedUpdates.avatar_url } : {}),
+        ...(typeof metadataUpdates.showCountry === 'boolean' ? { showCountry: metadataUpdates.showCountry } : {}),
+        ...(metadataUpdates.country === null
+          ? { country: '' }
+          : typeof metadataUpdates.country === 'string'
+          ? { country: metadataUpdates.country }
+          : {}),
+      });
 
       return res.json({ success: true, message: 'Profile updated successfully.' });
     } catch (err: any) {

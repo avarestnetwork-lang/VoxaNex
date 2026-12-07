@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { normalizeCountryCode } from '../utils/profilePrivacy';
 
 export interface ServerGuestSession {
   id: string;
@@ -10,6 +11,7 @@ export interface ServerGuestSession {
   is18Verified: boolean;
   ageDeclarationAccepted: boolean;
   gender: string;
+  country?: string;
   issuedAt: number;
   expiresAt: number;
   isRevoked: boolean;
@@ -47,6 +49,7 @@ export function createGuestSession(params: {
   ageDeclarationAccepted?: boolean;
   ipAddress: string;
   gender?: string;
+  country?: string;
 }): { success: boolean; session?: ServerGuestSession; error?: string } {
   const cleanIp = params.ipAddress || '127.0.0.1';
   const ipHash = crypto.createHash('sha256').update(cleanIp).digest('hex');
@@ -76,6 +79,7 @@ export function createGuestSession(params: {
   const issuedAt = now;
   const expiresAt = now + SESSION_TTL_MS;
   const hasDeclared = Boolean(params.ageDeclarationAccepted ?? params.is18Verified);
+  const normalizedCountry = normalizeCountryCode(params.country);
 
   const rawPayload = JSON.stringify({
     sid: sessionId,
@@ -85,6 +89,7 @@ export function createGuestSession(params: {
     v18: false,
     dec18: hasDeclared,
     gen: params.gender || 'prefer_not_to_say',
+    ...(normalizedCountry ? { cty: normalizedCountry } : {}),
     iat: issuedAt,
     exp: expiresAt,
   });
@@ -104,6 +109,7 @@ export function createGuestSession(params: {
     is18Verified: false,
     ageDeclarationAccepted: hasDeclared,
     gender: params.gender || 'prefer_not_to_say',
+    ...(normalizedCountry ? { country: normalizedCountry } : {}),
     issuedAt,
     expiresAt,
     isRevoked: false,
@@ -154,6 +160,7 @@ export function validateGuestToken(token: string): {
     }
 
     // Fallback to payload if not in activeSessions Map
+    const payloadCountry = normalizeCountryCode(payload.cty ?? payload.country);
     const session = activeSessions.get(payload.sid) || {
         id: payload.sid,
         token,
@@ -164,6 +171,7 @@ export function validateGuestToken(token: string): {
         is18Verified: Boolean(payload.v18),
         ageDeclarationAccepted: Boolean(payload.dec18),
         gender: payload.gen,
+        ...(payloadCountry ? { country: payloadCountry } : {}),
         issuedAt: payload.iat,
         expiresAt: payload.exp,
         isRevoked: false,
@@ -192,6 +200,7 @@ export function updateGuestAgeDeclaration(
   }
   const existing = check.session;
   const oldTokenHash = hashToken(token);
+  const existingCountry = normalizeCountryCode(existing.country);
   const rawPayload = JSON.stringify({
     sid: existing.id,
     nick: existing.nickname,
@@ -200,6 +209,7 @@ export function updateGuestAgeDeclaration(
     v18: false,
     dec18: accepted,
     gen: existing.gender || 'prefer_not_to_say',
+    ...(existingCountry ? { cty: existingCountry } : {}),
     iat: existing.issuedAt,
     exp: existing.expiresAt,
   });

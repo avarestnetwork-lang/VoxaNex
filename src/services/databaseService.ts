@@ -1,6 +1,7 @@
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 import { ROOMS_CONFIG } from '../config/voxanexConfig';
 import { Room, ChatMessage, DirectConversation, SafetyReport, ForumTopic, BlogArticle } from '../types';
+import { normalizeCountryCode } from '../utils/profilePrivacy';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -23,6 +24,8 @@ export interface RoomPresenceMember {
   avatar: string;
   isGuest: boolean;
   gender?: string;
+  country?: string;
+  showCountry?: boolean;
   onlineVisibility?: 'online' | 'away' | 'stealth_invisible';
   lastSeen: number;
 }
@@ -35,6 +38,8 @@ export interface TrackedPresencePayload {
   avatar: string;
   isGuest: boolean;
   gender?: string;
+  country?: string;
+  showCountry?: boolean;
   onlineVisibility?: 'online' | 'away' | 'stealth_invisible';
 }
 
@@ -159,12 +164,16 @@ export function extractActivePresenceMembers(
 
       const existing = deduped.get(rawId);
       if (!existing || lastSeen >= existing.lastSeen) {
+        const showCountry = p.showCountry !== false;
+        const countryCode = showCountry ? normalizeCountryCode(p.country) : undefined;
         deduped.set(rawId, {
           id: rawId,
           nickname: typeof p.nickname === 'string' && p.nickname.trim() ? p.nickname : 'User',
           avatar: typeof p.avatar === 'string' && p.avatar ? p.avatar : '👤',
           isGuest: Boolean(p.isGuest),
           gender: p.gender,
+          ...(countryCode ? { country: countryCode } : {}),
+          ...(showCountry === false ? { showCountry: false } : {}),
           onlineVisibility: p.onlineVisibility,
           lastSeen,
         });
@@ -1181,12 +1190,18 @@ export const databaseService = {
             newEntry.statusListeners.forEach((sl) => sl('synced'));
             if (newEntry.trackedMember && typeof channel.track === 'function') {
               try {
+                const trackedCountry =
+                  newEntry.trackedMember.showCountry !== false
+                    ? normalizeCountryCode(newEntry.trackedMember.country)
+                    : undefined;
                 await channel.track({
                   id: newEntry.trackedMember.id,
                   nickname: newEntry.trackedMember.nickname,
                   avatar: newEntry.trackedMember.avatar,
                   isGuest: newEntry.trackedMember.isGuest,
                   gender: newEntry.trackedMember.gender,
+                  ...(trackedCountry ? { country: trackedCountry } : {}),
+                  ...(newEntry.trackedMember.showCountry === false ? { showCountry: false } : {}),
                   onlineVisibility: newEntry.trackedMember.onlineVisibility,
                   lastSeen: Date.now(),
                 });
@@ -1204,6 +1219,8 @@ export const databaseService = {
     } else if (!isStealth) {
       rosterEntry.trackedMember = member;
       if (rosterEntry.syncStatus === 'synced' && typeof rosterEntry.channel.track === 'function') {
+        const trackedCountry =
+          member.showCountry !== false ? normalizeCountryCode(member.country) : undefined;
         Promise.resolve(
           rosterEntry.channel.track({
             id: member.id,
@@ -1211,6 +1228,8 @@ export const databaseService = {
             avatar: member.avatar,
             isGuest: member.isGuest,
             gender: member.gender,
+            ...(trackedCountry ? { country: trackedCountry } : {}),
+            ...(member.showCountry === false ? { showCountry: false } : {}),
             onlineVisibility: member.onlineVisibility,
             lastSeen: Date.now(),
           })
@@ -1376,6 +1395,8 @@ export const databaseService = {
 
     rosterEntry.trackedMember = member;
     if (rosterEntry.syncStatus === 'synced' && typeof rosterEntry.channel.track === 'function') {
+      const trackedCountry =
+        member.showCountry !== false ? normalizeCountryCode(member.country) : undefined;
       Promise.resolve(
         rosterEntry.channel.track({
           id: member.id,
@@ -1383,6 +1404,8 @@ export const databaseService = {
           avatar: member.avatar,
           isGuest: member.isGuest,
           gender: member.gender,
+          ...(trackedCountry ? { country: trackedCountry } : {}),
+          ...(member.showCountry === false ? { showCountry: false } : {}),
           onlineVisibility: member.onlineVisibility,
           lastSeen: Date.now(),
         })

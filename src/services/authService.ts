@@ -1,5 +1,6 @@
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 import { UserProfile, AppLanguage } from '../types';
+import { normalizeCountryCode } from '../utils/profilePrivacy';
 
 export interface AuthResponse {
   success: boolean;
@@ -228,7 +229,33 @@ export function clearPersistedMemberAgeDeclaration(userId?: string): void {
   }
 }
 
+async function detectApproxCountryViaGeoApi(): Promise<string | undefined> {
+  if (typeof fetch !== 'function') return undefined;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+  try {
+    const res = await fetch('/api/geo/country', {
+      method: 'GET',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) return undefined;
+    const data = (await res.json().catch(() => null)) as { countryCode?: string | null } | null;
+    return normalizeCountryCode(data?.countryCode);
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export const authService = {
+  /**
+   * Detect approximate ISO-3166 alpha-2 country from server/edge endpoint.
+   */
+  detectApproxCountry(): Promise<string | undefined> {
+    return detectApproxCountryViaGeoApi();
+  },
+
   /**
    * Register a new user with Supabase Auth.
    * Profile record initialization is handled authoritatively and idempotently
@@ -240,11 +267,13 @@ export const authService = {
     nickname: string,
     gender: string = 'prefer_not_to_say',
     languagePref: AppLanguage = 'en',
-    ageDeclarationAccepted: boolean = false
+    ageDeclarationAccepted: boolean = false,
+    preferredCountry?: string
   ): Promise<AuthResponse> {
     const supabase = getSupabaseClient();
     const sanitizedNick = nickname.trim().slice(0, 32) || email.split('@')[0] || 'User';
     const hasAccepted18 = Boolean(ageDeclarationAccepted);
+    const initialCountry = normalizeCountryCode(preferredCountry) || (await detectApproxCountryViaGeoApi());
 
     if (!supabase) {
       // Offline / Local Simulation Mode fallback
@@ -253,6 +282,7 @@ export const authService = {
         email,
         nickname: sanitizedNick,
         gender: gender as any,
+        ...(initialCountry ? { country: initialCountry, showCountry: true } : {}),
         isGuest: false,
         is18Verified: false,
         ageDeclarationAccepted: hasAccepted18,
@@ -279,6 +309,7 @@ export const authService = {
             nickname: sanitizedNick,
             avatar_url: '🛡️',
             gender,
+            ...(initialCountry ? { country: initialCountry, showCountry: true } : {}),
             ...(hasAccepted18 ? { ageDeclarationAccepted: true } : {}),
           },
         },
@@ -303,15 +334,19 @@ export const authService = {
         };
       }
 
-      const authUserWithDeclaration = hasAccepted18
-        ? {
-            ...data.user,
-            user_metadata: {
-              ...(data.user.user_metadata || {}),
-              ageDeclarationAccepted: true,
-            },
-          }
-        : data.user;
+      const authUserWithDeclaration =
+        hasAccepted18 || initialCountry
+          ? {
+              ...data.user,
+              user_metadata: {
+                ...(data.user.user_metadata || {}),
+                ...(hasAccepted18 ? { ageDeclarationAccepted: true } : {}),
+                ...(initialCountry && !data.user.user_metadata?.country
+                  ? { country: initialCountry, showCountry: true }
+                  : {}),
+              },
+            }
+          : data.user;
 
       // Fetch actual database record strictly without presentation fallback (requireDatabaseRecord = true)
       const profile = await this.getProfile(data.user.id, authUserWithDeclaration, true);
@@ -704,7 +739,10 @@ export const authService = {
       // Get metadata from authUser if provided, or try to fetch current authenticated user
       let metadata = authUser?.user_metadata || {};
       if (
-        (!metadata?.gender || metadata?.ageDeclarationAccepted === undefined) &&
+        (!metadata?.gender ||
+          metadata?.ageDeclarationAccepted === undefined ||
+          metadata?.country === undefined ||
+          metadata?.showCountry === undefined) &&
         typeof supabase.auth?.getUser === 'function'
       ) {
         try {
@@ -749,11 +787,16 @@ export const authService = {
         if (status === 404) {
           const { data: { user } } = await supabase.auth.getUser();
           if (user && user.id === userId) {
+             const fallbackCountry = normalizeCountryCode(user.user_metadata?.country ?? user.user_metadata?.cty);
+             const fallbackShowCountry =
+               user.user_metadata?.showCountry !== false && user.user_metadata?.show_country !== false;
              return {
                id: user.id,
                nickname: user.user_metadata?.nickname || user.email?.split('@')[0] || 'User',
                avatar: user.user_metadata?.avatar_url || '🛡️',
                gender: user.user_metadata?.gender,
+               ...(fallbackCountry ? { country: fallbackCountry } : {}),
+               showCountry: fallbackShowCountry,
                isGuest: false,
                is18Verified: false,
                ageDeclarationAccepted: restoredAgeDeclaration,
@@ -790,11 +833,29 @@ export const authService = {
       }
 
       const isDb18Verified = Boolean(data.is_18_verified);
+      const resolvedCountry = normalizeCountryCode(metadata?.country ?? metadata?.cty ?? data.country);
+      const resolvedShowCountry =
+        metadata?.showCountry !== false &&
+        metadata?.show_country !== false &&
+        data.show_country !== false;
+      const resolvedShowGender =
+        metadata?.showGender !== false &&
+        metadata?.show_gender !== false &&
+        data.show_gender !== false;
+      const resolvedShowAge =
+        metadata?.showAge !== false &&
+        metadata?.show_age !== false &&
+        data.show_age !== false;
+
       return {
         id: data.id,
         nickname: data.nickname,
         avatar: data.avatar_url || '🛡️',
         gender: metadata.gender,
+        ...(resolvedCountry ? { country: resolvedCountry } : {}),
+        showCountry: resolvedShowCountry,
+        showGender: resolvedShowGender,
+        showAge: resolvedShowAge,
         bio: data.bio || '',
         isGuest: false,
         is18Verified: isDb18Verified,
@@ -864,6 +925,20 @@ export const authService = {
       if (updates.notificationSounds !== undefined) supportedUpdates.notificationSounds = updates.notificationSounds;
       if (typeof updates.audioCallEnabled === 'boolean') supportedUpdates.audioCallEnabled = updates.audioCallEnabled;
       if (typeof updates.videoCallEnabled === 'boolean') supportedUpdates.videoCallEnabled = updates.videoCallEnabled;
+      if (updates.country !== undefined) {
+        if (updates.country === '' || updates.country === null) {
+          supportedUpdates.country = '';
+        } else {
+          const normalized = normalizeCountryCode(updates.country);
+          if (!normalized) {
+            return { success: false, error: 'Invalid country selection.' };
+          }
+          supportedUpdates.country = normalized;
+        }
+      }
+      if (typeof updates.showCountry === 'boolean') {
+        supportedUpdates.showCountry = updates.showCountry;
+      }
 
       // Route via authoritative Worker audit layer
       const res = await fetch('/api/auth/profile/update', {
@@ -926,6 +1001,20 @@ export const authService = {
           success: false,
           error: 'Server did not confirm that profile changes were saved.',
         };
+      }
+
+      if (
+        (supportedUpdates.country !== undefined || supportedUpdates.showCountry !== undefined) &&
+        typeof supabase.auth?.updateUser === 'function'
+      ) {
+        await supabase.auth
+          .updateUser({
+            data: {
+              ...(supportedUpdates.country !== undefined ? { country: supportedUpdates.country || null } : {}),
+              ...(supportedUpdates.showCountry !== undefined ? { showCountry: supportedUpdates.showCountry } : {}),
+            },
+          })
+          .catch(() => {});
       }
 
       return { success: true };

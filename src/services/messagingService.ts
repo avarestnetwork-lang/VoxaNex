@@ -10,6 +10,8 @@ export interface RealtimePresenceMember {
   isGuest: boolean;
   lastSeen: number;
   gender?: string;
+  country?: string;
+  showCountry?: boolean;
 }
 
 export interface LinkPreviewData {
@@ -595,7 +597,15 @@ export const messagingService = {
    */
   async sendPresence(
     roomId: string,
-    member: { id: string; nickname: string; avatar: string; isGuest: boolean; gender?: string }
+    member: {
+      id: string;
+      nickname: string;
+      avatar: string;
+      isGuest: boolean;
+      gender?: string;
+      country?: string;
+      showCountry?: boolean;
+    }
   ): Promise<RealtimePresenceMember[]> {
     try {
       const headers = await this.getIdentityHeaders();

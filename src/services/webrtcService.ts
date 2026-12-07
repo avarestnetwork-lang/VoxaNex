@@ -29,6 +29,7 @@ export class WebRTCService {
   private onConnectionStateCallbacks: Set<(state: RTCPeerConnectionState) => void> = new Set();
   private onCallStatusCallbacks: Set<(call: CallSessionData) => void> = new Set();
   private onIncomingCallCallbacks: Set<(call: CallSessionData) => void> = new Set();
+  private onClearIncomingCallbacks: Set<() => void> = new Set();
   private onSignalCallbacks: Set<(signal: WebRTCSignal) => void> = new Set();
   private onErrorCallbacks: Set<(err: string) => void> = new Set();
 
@@ -218,7 +219,16 @@ export class WebRTCService {
               },
               userId
             );
+          } else {
+            // Session no longer exists on server (404/deleted) -> clear local call & incoming notification cleanly
+            const staleCallId = this.currentCall.callId;
+            this.currentCall = null;
+            this.markTerminalCall(staleCallId);
+            this.cleanupPeerConnection();
+            this.onClearIncomingCallbacks.forEach((cb) => cb());
           }
+        } else if (!this.currentCall) {
+          this.onClearIncomingCallbacks.forEach((cb) => cb());
         }
         return;
       }
@@ -421,6 +431,16 @@ export class WebRTCService {
       this.unsubscribeSupabaseEvents = null;
     }
     this.stopRecoveryLoop();
+    this.clearRingTimeoutTimer();
+    if (this.activeUserId && this.activeUserId !== userId) {
+      this.currentCall = null;
+      this.terminalCallIds.clear();
+      this.processedLifecycleEvents.clear();
+      this.processedSignalIds.clear();
+      this.inFlightCallHydrations.clear();
+      this.cleanupPeerConnection();
+      this.onClearIncomingCallbacks.forEach((cb) => cb());
+    }
     this.activeUserId = userId;
     this.activeIsGuest = isGuest;
 
@@ -913,6 +933,11 @@ export class WebRTCService {
   public onIncomingCall(cb: (call: CallSessionData) => void): () => void {
     this.onIncomingCallCallbacks.add(cb);
     return () => this.onIncomingCallCallbacks.delete(cb);
+  }
+
+  public onClearIncoming(cb: () => void): () => void {
+    this.onClearIncomingCallbacks.add(cb);
+    return () => this.onClearIncomingCallbacks.delete(cb);
   }
 
   public onSignal(cb: (signal: WebRTCSignal) => void): () => void {

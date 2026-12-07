@@ -35,6 +35,24 @@ const KNOWN_COUNTRIES: Record<string, string> = {
   KR: 'South Korea',
   NP: 'Nepal',
   LK: 'Sri Lanka',
+  BR: 'Brazil',
+  ID: 'Indonesia',
+  PH: 'Philippines',
+  TH: 'Thailand',
+  VN: 'Vietnam',
+  TR: 'Turkey',
+  EG: 'Egypt',
+  NG: 'Nigeria',
+  ZA: 'South Africa',
+  MX: 'Mexico',
+  PL: 'Poland',
+  SE: 'Sweden',
+  NO: 'Norway',
+  DK: 'Denmark',
+  CH: 'Switzerland',
+  IE: 'Ireland',
+  NZ: 'New Zealand',
+  PT: 'Portugal',
 };
 
 const NAME_TO_ISO: Record<string, string> = Object.fromEntries(
@@ -105,6 +123,80 @@ export function getCountryDisplay(rawCountry?: string | null): CountryDisplayInf
       name: KNOWN_COUNTRIES[matchedCode],
       flag: isoToFlagEmoji(matchedCode),
     };
+  }
+
+  return null;
+}
+
+/**
+ * Normalize a raw country code or known name strictly to uppercase ISO-3166 alpha-2.
+ * Returns undefined for invalid, private, Tor (`T1`), or unknown placeholders (`XX`/`ZZ`).
+ */
+export function normalizeCountryCode(rawCountry?: string | null): string | undefined {
+  const info = getCountryDisplay(rawCountry);
+  return info ? info.code : undefined;
+}
+
+export const COUNTRY_OPTIONS: CountryDisplayInfo[] = Object.entries(KNOWN_COUNTRIES)
+  .filter(([code]) => code !== 'UK')
+  .map(([code, name]) => ({
+    code,
+    name,
+    flag: isoToFlagEmoji(code),
+  }))
+  .sort((a, b) => a.name.localeCompare(b.name));
+
+function readHeaderCaseInsensitive(
+  headers: Headers | Record<string, string | string[] | undefined> | undefined,
+  headerName: string
+): string | undefined {
+  if (!headers) return undefined;
+  if (typeof (headers as Headers).get === 'function') {
+    const val = (headers as Headers).get(headerName);
+    return typeof val === 'string' && val.trim() ? val.trim() : undefined;
+  }
+  const targetLower = headerName.toLowerCase();
+  for (const [k, v] of Object.entries(headers as Record<string, string | string[] | undefined>)) {
+    if (k.toLowerCase() === targetLower) {
+      if (Array.isArray(v)) {
+        const first = v[0];
+        return typeof first === 'string' && first.trim() ? first.trim() : undefined;
+      }
+      return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Detect approximate ISO-3166 alpha-2 country from Cloudflare / reverse-proxy country headers.
+ * Never reads or returns IP addresses or fine-grained coordinates.
+ */
+export function detectApproxCountryFromRequestHeaders(
+  cfCountry?: unknown,
+  headers?: Headers | Record<string, string | string[] | undefined>
+): { countryCode: string; countryName: string; flag: string } | null {
+  const candidates: (string | undefined)[] = [
+    typeof cfCountry === 'string' ? cfCountry.trim() : undefined,
+    readHeaderCaseInsensitive(headers, 'cf-ipcountry'),
+    readHeaderCaseInsensitive(headers, 'x-vercel-ip-country'),
+    readHeaderCaseInsensitive(headers, 'cloudfront-viewer-country'),
+    readHeaderCaseInsensitive(headers, 'x-country-code'),
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const upper = candidate.toUpperCase();
+    // Explicitly ignore Tor / unknown placeholders before region lookup
+    if (upper === 'XX' || upper === 'ZZ' || upper === 'T1' || upper === 'AA') continue;
+    const display = getCountryDisplay(upper);
+    if (display) {
+      return {
+        countryCode: display.code,
+        countryName: display.name,
+        flag: display.flag,
+      };
+    }
   }
 
   return null;

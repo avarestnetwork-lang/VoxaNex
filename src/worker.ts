@@ -59,6 +59,10 @@ import {
   deleteDurableConnection,
   getSanitizedProfilePreview,
 } from './utils/connectionsPersistence';
+import {
+  detectApproxCountryFromRequestHeaders,
+  normalizeCountryCode,
+} from './utils/profilePrivacy';
 
 /**
  * ChatLustora Cloudflare Workers Edge Entrypoint
@@ -96,6 +100,8 @@ interface PresenceMember {
   isGuest: boolean;
   lastSeen: number;
   gender?: string;
+  country?: string;
+  showCountry?: boolean;
 }
 
 interface GuestSession {
@@ -104,6 +110,7 @@ interface GuestSession {
   nickname: string;
   avatar: string;
   gender?: string;
+  country?: string;
   languagePref?: string;
   is18Verified?: boolean;
   ageDeclarationAccepted?: boolean;
@@ -518,12 +525,14 @@ async function verifyGuestToken(
     }
 
     // Construct session using canonical database identity & persisted avatar/nickname
+    const payloadCountry = normalizeCountryCode(p.cty ?? p.country);
     const session: GuestSession = {
       id: canonicalRow.id,
       token,
       nickname: canonicalRow.nickname || p.nick || p.nickname || 'Guest_User',
       avatar: canonicalRow.avatar || p.av || p.avatar || '⚡',
       gender: p.gen || p.gender,
+      ...(payloadCountry ? { country: payloadCountry } : {}),
       languagePref: p.lng || p.languagePref || 'en',
       is18Verified: Boolean(canonicalRow.is_18_verified),
       ageDeclarationAccepted: Boolean(p.dec18 ?? p.ageDeclarationAccepted),
@@ -807,7 +816,7 @@ async function authenticateRequest(
   supabaseClient?: any,
   env?: any,
   bodyToken?: string
-): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession; memberGender?: string; memberAgeDeclarationAccepted?: boolean; memberIs18Verified?: boolean } | { errorResponse: Response }> {
+): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession; memberGender?: string; memberCountry?: string; memberShowCountry?: boolean; memberAgeDeclarationAccepted?: boolean; memberIs18Verified?: boolean } | { errorResponse: Response }> {
   const authHeader = request.headers.get('Authorization');
   const bearerToken = authHeader && authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
@@ -830,6 +839,8 @@ async function authenticateRequest(
 
     let verifiedUserId: string | null = null;
     let verifiedMemberGender: string | undefined;
+    let verifiedMemberCountry: string | undefined;
+    let verifiedMemberShowCountry = true;
     let memberAgeDeclarationAccepted = false;
     let memberIs18Verified = false;
 
@@ -846,6 +857,10 @@ async function authenticateRequest(
           if (userData && userData.id) {
             verifiedUserId = userData.id;
             verifiedMemberGender = normalizeVerifiedGender(userData?.user_metadata?.gender);
+            verifiedMemberCountry = normalizeCountryCode(userData?.user_metadata?.country);
+            verifiedMemberShowCountry =
+              userData?.user_metadata?.showCountry !== false &&
+              userData?.user_metadata?.show_country !== false;
             memberAgeDeclarationAccepted = Boolean(
               userData?.user_metadata?.ageDeclarationAccepted === true ||
               userData?.user_metadata?.age_declaration_accepted === true
@@ -888,6 +903,10 @@ async function authenticateRequest(
         if (!userErr && userData?.user?.id) {
           verifiedUserId = userData.user.id;
           verifiedMemberGender = normalizeVerifiedGender(userData.user?.user_metadata?.gender);
+          verifiedMemberCountry = normalizeCountryCode(userData.user?.user_metadata?.country);
+          verifiedMemberShowCountry =
+            userData.user?.user_metadata?.showCountry !== false &&
+            userData.user?.user_metadata?.show_country !== false;
           memberAgeDeclarationAccepted = Boolean(
             userData.user?.user_metadata?.ageDeclarationAccepted === true ||
             userData.user?.user_metadata?.age_declaration_accepted === true
@@ -910,6 +929,8 @@ async function authenticateRequest(
         verifiedUserId,
         isGuestCaller: false,
         memberGender: verifiedMemberGender,
+        memberCountry: verifiedMemberCountry,
+        memberShowCountry: verifiedMemberShowCountry,
         memberAgeDeclarationAccepted,
         memberIs18Verified,
       };
@@ -1388,6 +1409,7 @@ function isWorkerNativeEndpoint(pathname: string): boolean {
   const normalized = pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
   if (
     normalized === '/api/health' ||
+    normalized === '/api/geo/country' ||
     normalized === '/api/admin' ||
     normalized.startsWith('/api/admin/') ||
     normalized === '/api/media/upload' ||
@@ -4282,6 +4304,17 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
       });
     }
 
+    // Approximate ISO-3166 alpha-2 country lookup from CDN headers (never exposes IP/coordinates)
+    if (url.pathname === '/api/geo/country' && request.method === 'GET') {
+      const detected = detectApproxCountryFromRequestHeaders((request as any).cf?.country, request.headers);
+      return jsonResponse({
+        success: true,
+        countryCode: detected?.countryCode || null,
+        countryName: detected?.countryName || null,
+        flag: detected?.flag || null,
+      });
+    }
+
     // -------------------------------------------------------------------------
     // 1. SSE LIVE EVENT STREAM: USER DM EVENTS
     // -------------------------------------------------------------------------
@@ -4863,11 +4896,14 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           let verifiedNickname: string;
           let verifiedAvatar: string;
           let verifiedGender: string | undefined;
+          let verifiedCountry: string | undefined;
+          let verifiedShowCountry = true;
 
           if (authResult.isGuestCaller && authResult.guestSession) {
             verifiedNickname = authResult.guestSession.nickname || 'Guest';
             verifiedAvatar = authResult.guestSession.avatar || '⚡';
             verifiedGender = normalizeVerifiedGender(authResult.guestSession.gender);
+            verifiedCountry = normalizeCountryCode(authResult.guestSession.country);
           } else {
             const profile = await fetchMemberProfile(authResult.verifiedUserId, {
               supabaseUrl: baseSupabaseUrl,
@@ -4876,6 +4912,10 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             verifiedNickname = profile.nickname;
             verifiedAvatar = profile.avatar;
             verifiedGender = authResult.memberGender; // Authoritative Supabase user_metadata gender; undefined if unavailable (never fabricated)
+            verifiedShowCountry = authResult.memberShowCountry !== false;
+            verifiedCountry = verifiedShowCountry
+              ? normalizeCountryCode(authResult.memberCountry)
+              : undefined;
           }
 
           membersMap.set(authResult.verifiedUserId, {
@@ -4884,6 +4924,8 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             avatar: verifiedAvatar,
             isGuest: authResult.isGuestCaller,
             gender: verifiedGender,
+            ...(verifiedCountry ? { country: verifiedCountry } : {}),
+            ...(verifiedShowCountry === false ? { showCountry: false } : {}),
             lastSeen: Date.now(),
           });
 
@@ -6486,7 +6528,7 @@ async function authorizeConversationAccess(
     if (url.pathname === '/api/guest/session' && request.method === 'POST') {
       try {
         const body: any = await request.json();
-        const { nickname, avatar, gender, languagePref, is18Verified, ageDeclarationAccepted } = body || {};
+        const { nickname, avatar, gender, languagePref, is18Verified, ageDeclarationAccepted, country: bodyCountry } = body || {};
 
         const sessionId = crypto.randomUUID();
         const issuedAt = Date.now();
@@ -6495,12 +6537,16 @@ async function authorizeConversationAccess(
         // User explicit 18+ declaration & consent.
         // Recorded as a signed token claim (dec18), but NEVER as trusted verification (v18 / is_18_verified).
         const hasDeclared = Boolean(ageDeclarationAccepted ?? is18Verified);
+        const resolvedCountry =
+          normalizeCountryCode(bodyCountry) ||
+          detectApproxCountryFromRequestHeaders((request as any).cf?.country, request.headers)?.countryCode;
 
         const payload = {
           sid: sessionId,
           nick: (nickname || 'Guest_User').slice(0, 24),
           av: avatar || '⚡',
           gen: gender || 'prefer_not_to_say',
+          ...(resolvedCountry ? { cty: resolvedCountry } : {}),
           lng: languagePref || 'en',
           v18: false,
           dec18: hasDeclared,
@@ -6609,6 +6655,7 @@ async function authorizeConversationAccess(
           nickname: payload.nick,
           avatar: payload.av,
           gender: payload.gen,
+          ...(resolvedCountry ? { country: resolvedCountry } : {}),
           languagePref: payload.lng,
           is18Verified: false,
           ageDeclarationAccepted: payload.dec18,
@@ -6673,11 +6720,13 @@ async function authorizeConversationAccess(
 
         const existing = authCheck.session;
         const oldTokenHash = await computeTokenHash(rawToken);
+        const existingCountry = normalizeCountryCode(existing.country);
         const newPayload = {
           sid: existing.id,
           nick: existing.nickname,
           av: existing.avatar,
           gen: existing.gender || 'prefer_not_to_say',
+          ...(existingCountry ? { cty: existingCountry } : {}),
           lng: existing.languagePref || 'en',
           v18: false,
           dec18: rawAccepted,
@@ -6727,6 +6776,7 @@ async function authorizeConversationAccess(
           nickname: existing.nickname,
           avatar: existing.avatar,
           gender: existing.gender,
+          ...(existingCountry ? { country: existingCountry } : {}),
           languagePref: existing.languagePref,
           is18Verified: false,
           ageDeclarationAccepted: rawAccepted,
@@ -7484,45 +7534,137 @@ async function authorizeConversationAccess(
           allowedUpdates.video_call_enabled = updates.videoCallEnabled;
         }
 
-        if (Object.keys(allowedUpdates).length <= 1) {
+        const metadataUpdates: Record<string, unknown> = {};
+        let hasMetadataUpdates = false;
+        if (updates.country !== undefined) {
+          if (updates.country === null || updates.country === '') {
+            metadataUpdates.country = null;
+            hasMetadataUpdates = true;
+          } else if (typeof updates.country === 'string') {
+            const normalizedCty = normalizeCountryCode(updates.country);
+            if (!normalizedCty) {
+              return jsonResponse({ success: false, error: 'Bad Request: Invalid country code.' }, 400);
+            }
+            metadataUpdates.country = normalizedCty;
+            hasMetadataUpdates = true;
+          } else {
+            return jsonResponse({ success: false, error: 'Bad Request: Invalid country format.' }, 400);
+          }
+        }
+        if (updates.showCountry !== undefined) {
+          if (typeof updates.showCountry !== 'boolean') {
+            return jsonResponse({ success: false, error: 'Bad Request: showCountry must be boolean.' }, 400);
+          }
+          metadataUpdates.showCountry = updates.showCountry;
+          hasMetadataUpdates = true;
+        }
+
+        if (Object.keys(allowedUpdates).length <= 1 && !hasMetadataUpdates) {
           return jsonResponse({ success: false, error: 'Bad Request: No valid profile fields provided.' }, 400);
         }
 
-        // Perform authoritative update strictly scoped to the verifiedUserId.
-        // Use 'Prefer: return=representation' to verify the target row was actually affected.
-        const res = await fetch(`${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authResult.verifiedUserId)}`, {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            'apikey': supabaseServiceKey,
-            'Authorization': `Bearer ${supabaseServiceKey}`,
-            'Prefer': 'return=representation',
-          },
-          body: JSON.stringify(allowedUpdates),
-        });
+        let updatedRow: any = null;
+        if (Object.keys(allowedUpdates).length > 1) {
+          // Perform authoritative update strictly scoped to the verifiedUserId.
+          // Use 'Prefer: return=representation' to verify the target row was actually affected.
+          const res = await fetch(`${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authResult.verifiedUserId)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': supabaseServiceKey,
+              'Authorization': `Bearer ${supabaseServiceKey}`,
+              'Prefer': 'return=representation',
+            },
+            body: JSON.stringify(allowedUpdates),
+          });
 
-        if (!res.ok) {
-          const errText = await res.text().catch(() => '');
-          console.error(`[Worker] Profile update failed HTTP ${res.status}:`, errText);
-          return jsonResponse({ success: false, error: `Profile update failed (HTTP ${res.status}).` }, 500);
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            console.error(`[Worker] Profile update failed HTTP ${res.status}:`, errText);
+            return jsonResponse({ success: false, error: `Profile update failed (HTTP ${res.status}).` }, 500);
+          }
+
+          const updatedRows: any = await res.json().catch(() => []);
+          if (!Array.isArray(updatedRows) || updatedRows.length !== 1) {
+            console.warn(`[Worker] Profile update for ${authResult.verifiedUserId} affected ${Array.isArray(updatedRows) ? updatedRows.length : 0} rows.`);
+            return jsonResponse({
+              success: false,
+              error: 'Profile update failed: Identity record not found or inaccessible.',
+            }, 404);
+          }
+          updatedRow = updatedRows[0];
         }
 
-        const updatedRows: any = await res.json().catch(() => []);
-        if (!Array.isArray(updatedRows) || updatedRows.length !== 1) {
-          console.warn(`[Worker] Profile update for ${authResult.verifiedUserId} affected ${Array.isArray(updatedRows) ? updatedRows.length : 0} rows.`);
-          return jsonResponse({
-            success: false,
-            error: 'Profile update failed: Identity record not found or inaccessible.',
-          }, 404);
+        if (hasMetadataUpdates) {
+          try {
+            const adminUserUrl = `${baseSupabaseUrl}/auth/v1/admin/users/${encodeURIComponent(authResult.verifiedUserId)}`;
+            const existingRes = await fetch(adminUserUrl, {
+              headers: {
+                'apikey': supabaseServiceKey,
+                'Authorization': `Bearer ${supabaseServiceKey}`,
+              },
+            });
+            const existingUser: any = existingRes.ok ? await existingRes.json().catch(() => null) : null;
+            const existingMeta =
+              existingUser?.user_metadata && typeof existingUser.user_metadata === 'object'
+                ? existingUser.user_metadata
+                : {};
+            const mergedMeta: Record<string, unknown> = { ...existingMeta };
+            for (const [k, v] of Object.entries(metadataUpdates)) {
+              if (v === null) {
+                delete mergedMeta[k];
+              } else {
+                mergedMeta[k] = v;
+              }
+            }
+            const metaRes = await fetch(adminUserUrl, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                'apikey': supabaseServiceKey,
+                'Authorization': `Bearer ${supabaseServiceKey}`,
+              },
+              body: JSON.stringify({ user_metadata: mergedMeta }),
+            });
+            if (!metaRes.ok) {
+              return jsonResponse({ success: false, error: `Profile metadata update failed (HTTP ${metaRes.status}).` }, 500);
+            }
+          } catch {
+            return jsonResponse({ success: false, error: 'Profile metadata update failed.' }, 500);
+          }
+        }
+
+        // Keep live roomPresence cache in sync immediately across rooms
+        for (const membersMap of roomPresence.values()) {
+          const existingMember = membersMap.get(authResult.verifiedUserId);
+          if (existingMember) {
+            if (typeof allowedUpdates.nickname === 'string') existingMember.nickname = allowedUpdates.nickname;
+            if (typeof allowedUpdates.avatar_url === 'string') existingMember.avatar = allowedUpdates.avatar_url;
+            if (typeof metadataUpdates.showCountry === 'boolean') {
+              existingMember.showCountry = metadataUpdates.showCountry;
+              if (metadataUpdates.showCountry === false) {
+                delete existingMember.country;
+              }
+            }
+            if (metadataUpdates.country === null) {
+              delete existingMember.country;
+            } else if (typeof metadataUpdates.country === 'string' && existingMember.showCountry !== false) {
+              existingMember.country = metadataUpdates.country;
+            }
+          }
         }
 
         return jsonResponse({
           success: true,
           message: 'Profile updated successfully.',
-          preferences: {
-            audioCallEnabled: updatedRows[0].audio_call_enabled !== false,
-            videoCallEnabled: updatedRows[0].video_call_enabled !== false,
-          },
+          ...(updatedRow
+            ? {
+                preferences: {
+                  audioCallEnabled: updatedRow.audio_call_enabled !== false,
+                  videoCallEnabled: updatedRow.video_call_enabled !== false,
+                },
+              }
+            : {}),
         });
       } catch (err: any) {
         return jsonResponse({ success: false, error: 'Malformed profile update request.' }, 400);

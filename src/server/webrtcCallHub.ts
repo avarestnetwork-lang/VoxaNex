@@ -169,20 +169,40 @@ export function initiateCall(params: {
     return { success: false, error: rate.reason };
   }
 
-  // Prevent duplicate concurrent calls
+  // Reap expired ringing calls and prevent duplicate concurrent calls
   const existingInitCall = userActiveCall.get(initiatorId);
   if (existingInitCall) {
     const existing = activeCalls.get(existingInitCall);
-    if (existing && (existing.status === 'ringing' || existing.status === 'active' || existing.status === 'connecting')) {
+    if (existing && existing.status === 'ringing' && Date.now() - (existing.startedAt ?? Date.now()) >= 45_000) {
+      handleCallTimeout(existingInitCall);
+    } else if (
+      existing &&
+      (existing.status === 'ringing' || existing.status === 'active' || existing.status === 'connecting')
+    ) {
       return { success: false, error: 'You are already in an active or pending call.' };
+    } else {
+      userActiveCall.delete(initiatorId);
     }
   }
 
   const existingCalleeCall = userActiveCall.get(calleeId);
   if (existingCalleeCall) {
     const existing = activeCalls.get(existingCalleeCall);
-    if (existing && existing.status === 'active') {
-      return { success: false, error: 'Participant is currently busy on another call.' };
+    if (existing && existing.status === 'ringing' && Date.now() - (existing.startedAt ?? Date.now()) >= 45_000) {
+      handleCallTimeout(existingCalleeCall);
+    } else if (
+      existing &&
+      (existing.status === 'ringing' || existing.status === 'active' || existing.status === 'connecting')
+    ) {
+      return {
+        success: false,
+        error:
+          existing.status === 'active' || existing.status === 'connecting'
+            ? 'Participant is connected to another call.'
+            : 'Participant is currently busy on another call.',
+      };
+    } else {
+      userActiveCall.delete(calleeId);
     }
   }
 

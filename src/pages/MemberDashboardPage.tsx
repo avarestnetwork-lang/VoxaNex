@@ -963,17 +963,19 @@ export const MemberDashboardPage: React.FC = () => {
       )}
 
       {/* Profile Hero Card */}
-      <section className="rounded-3xl bg-white dark:bg-[#0d1322] border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
-        <div className="h-16 sm:h-20 bg-gradient-to-r from-rose-500/15 via-orange-500/10 to-cyan-500/10 dark:from-rose-950/50 dark:via-[#161b33] dark:to-cyan-950/40 border-b border-slate-200/70 dark:border-slate-800/80" />
-        <div className="px-5 sm:px-8 pb-6 -mt-10 sm:-mt-12">
-          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
-            <div className="flex flex-col sm:flex-row sm:items-end gap-4 sm:gap-5 min-w-0">
+      <section className="rounded-3xl bg-white dark:bg-[#0d1322] border border-slate-200 dark:border-slate-800/80 overflow-hidden shadow-xl shadow-slate-950/5 dark:shadow-black/40">
+        <div className="h-24 sm:h-28 bg-gradient-to-r from-rose-600/20 via-violet-600/15 to-cyan-500/20 dark:from-rose-950/60 dark:via-[#161b33] dark:to-cyan-950/50 border-b border-slate-200/70 dark:border-slate-800/80 relative">
+          <div className="absolute inset-0 bg-[radial-gradient(circle_at_30%_30%,rgba(244,63,94,0.1),transparent_50%)]" />
+        </div>
+        <div className="px-6 sm:px-8 pb-6 -mt-12 sm:-mt-14 relative z-10">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+            <div className="flex flex-col sm:flex-row sm:items-end gap-5 sm:gap-6 min-w-0">
               {/* Interactive Profile Avatar */}
-              <div className="relative w-20 h-20 sm:w-24 sm:h-24 shrink-0">
+              <div className="relative w-24 h-24 sm:w-28 sm:h-28 shrink-0">
                 <button
                   type="button"
                   onClick={openAvatarModal}
-                  className="w-full h-full rounded-2xl overflow-hidden border-4 border-white dark:border-[#0d1322] bg-slate-100 dark:bg-[#131b2e] shadow-md group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 motion-reduce:transition-none"
+                  className="w-full h-full rounded-3xl overflow-hidden border-4 border-white dark:border-[#0d1322] bg-slate-100 dark:bg-[#131b2e] shadow-xl group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 motion-reduce:transition-none"
                   aria-label="Change profile picture or avatar"
                   title="Change profile picture or avatar"
                 >
@@ -981,27 +983,27 @@ export const MemberDashboardPage: React.FC = () => {
                     avatar={user.avatar}
                     nickname={user.nickname}
                     fallback={user.isGuest ? '⚡' : '👤'}
-                    className="w-full h-full text-4xl group-hover:scale-105 transition-transform motion-reduce:transition-none"
+                    className="w-full h-full text-5xl group-hover:scale-105 transition-transform duration-300 motion-reduce:transition-none"
                   />
                 </button>
                 <button
                   type="button"
                   onClick={openAvatarModal}
                   aria-label="Edit avatar"
-                  className="absolute -bottom-1 -right-1 w-8 h-8 rounded-full bg-rose-600 hover:bg-rose-700 text-white border-2 border-white dark:border-[#0d1322] flex items-center justify-center shadow-sm cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                  className="absolute -bottom-1 -right-1 w-9 h-9 rounded-2xl bg-gradient-to-r from-rose-600 to-orange-500 hover:from-rose-700 hover:to-orange-600 text-white border-2 border-white dark:border-[#0d1322] flex items-center justify-center shadow-lg cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 transition-transform hover:scale-110"
                   title="Change Photo"
                 >
-                  <Camera className="w-3.5 h-3.5" />
+                  <Camera className="w-4 h-4" />
                 </button>
               </div>
 
               {/* Member Identity Summary */}
-              <div className="min-w-0 space-y-1.5 pt-1">
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                  <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight truncate">
+              <div className="min-w-0 space-y-2 pt-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                  <h2 className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white tracking-tight truncate">
                     {user.nickname}
                   </h2>
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                  <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/80 text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 shadow-xs">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                     <span>{ageStatusText}</span>
                   </span>
@@ -1015,10 +1017,12 @@ export const MemberDashboardPage: React.FC = () => {
                     : 'No bio added yet — share your conversation style and interests below.'}
                 </p>
 
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="capitalize">{user.gender || 'Gender not set'}</span>
+                <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-medium">
+                  <span className="capitalize px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-[#131b2e] border border-slate-200/80 dark:border-slate-800">
+                    {user.gender || 'Gender not set'}
+                  </span>
                   <span aria-hidden="true">·</span>
-                  <span>
+                  <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-[#131b2e] border border-slate-200/80 dark:border-slate-800 text-cyan-600 dark:text-cyan-400 font-semibold">
                     {onlineVisibility === 'stealth_invisible'
                       ? 'Invisible Presence'
                       : onlineVisibility === 'away'
@@ -1039,13 +1043,13 @@ export const MemberDashboardPage: React.FC = () => {
             </div>
 
             {/* Hero Primary Actions */}
-            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
               <Button
                 type="button"
                 variant="secondary"
                 size="sm"
                 onClick={openAvatarModal}
-                className="cursor-pointer"
+                className="cursor-pointer font-semibold shadow-xs"
               >
                 <Camera className="w-4 h-4 mr-1.5 text-cyan-500" />
                 <span>{language === 'bn' ? 'ছবি পরিবর্তন' : 'Change Photo'}</span>
@@ -1055,7 +1059,7 @@ export const MemberDashboardPage: React.FC = () => {
                 variant="primary"
                 size="sm"
                 onClick={scrollToIdentityForm}
-                className="cursor-pointer font-semibold"
+                className="cursor-pointer font-bold bg-gradient-to-r from-rose-600 to-orange-500 hover:from-rose-700 hover:to-orange-600 shadow-md shadow-rose-950/20"
               >
                 <Edit3 className="w-4 h-4 mr-1.5" />
                 <span>{language === 'bn' ? 'প্রোফাইল সম্পাদনা' : 'Edit Profile'}</span>
@@ -1064,13 +1068,15 @@ export const MemberDashboardPage: React.FC = () => {
           </div>
 
           {/* Quick Hub Navigation Cards — Strictly verified routes */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-6 mt-6 border-t border-slate-100 dark:border-slate-800/80">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5 pt-6 mt-6 border-t border-slate-100 dark:border-slate-800/80">
             <button
               type="button"
               onClick={() => navigate('/rooms')}
-              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-orange-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
+              className="p-4 rounded-2xl bg-gradient-to-br from-slate-50 to-orange-50/40 dark:from-[#131b2e] dark:to-[#19233c]/60 hover:border-orange-500/50 border border-slate-200/80 dark:border-slate-800 text-left transition-all group cursor-pointer shadow-sm hover:shadow-md"
             >
-              <Compass className="w-5 h-5 text-orange-500 mb-2" />
+              <div className="w-9 h-9 rounded-xl bg-orange-100 dark:bg-orange-950/60 border border-orange-200 dark:border-orange-900/60 flex items-center justify-center text-orange-600 dark:text-orange-400 mb-2.5 group-hover:scale-110 transition-transform">
+                <Compass className="w-5 h-5" />
+              </div>
               <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Public Rooms</div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">Join live chat lobbies</div>
             </button>
@@ -1078,9 +1084,11 @@ export const MemberDashboardPage: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate('/messages')}
-              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-violet-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+              className="p-4 rounded-2xl bg-gradient-to-br from-slate-50 to-violet-50/40 dark:from-[#131b2e] dark:to-[#19233c]/60 hover:border-violet-500/50 border border-slate-200/80 dark:border-slate-800 text-left transition-all group cursor-pointer shadow-sm hover:shadow-md"
             >
-              <MessageSquare className="w-5 h-5 text-violet-500 mb-2" />
+              <div className="w-9 h-9 rounded-xl bg-violet-100 dark:bg-violet-950/60 border border-violet-200 dark:border-violet-900/60 flex items-center justify-center text-violet-600 dark:text-violet-400 mb-2.5 group-hover:scale-110 transition-transform">
+                <MessageSquare className="w-5 h-5" />
+              </div>
               <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Private Messages</div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">1-on-1 conversations</div>
             </button>
@@ -1089,14 +1097,16 @@ export const MemberDashboardPage: React.FC = () => {
               type="button"
               onClick={() => !isMemberOnlyLocked('VOICE_VIDEO') && navigate('/av-chat')}
               disabled={isMemberOnlyLocked('VOICE_VIDEO')}
-              className={`p-3.5 rounded-2xl border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+              className={`p-4 rounded-2xl border text-left transition-all group ${
                 !isMemberOnlyLocked('VOICE_VIDEO')
-                  ? 'bg-slate-50 dark:bg-[#131b2e] hover:bg-cyan-50 dark:hover:bg-[#19233c] border-slate-200/80 dark:border-slate-800 cursor-pointer'
+                  ? 'bg-gradient-to-br from-slate-50 to-cyan-50/40 dark:from-[#131b2e] dark:to-[#19233c]/60 hover:border-cyan-500/50 border-slate-200/80 dark:border-slate-800 cursor-pointer shadow-sm hover:shadow-md'
                   : 'bg-slate-100 dark:bg-slate-900/40 border-slate-200/50 dark:border-slate-800/50 opacity-60 cursor-not-allowed'
               }`}
               title={isMemberOnlyLocked('VOICE_VIDEO') ? 'Registered member feature' : 'Open Cam & Voice'}
             >
-              <Video className={`w-5 h-5 mb-2 ${!isMemberOnlyLocked('VOICE_VIDEO') ? 'text-cyan-500' : 'text-slate-400'}`} />
+              <div className={`w-9 h-9 rounded-xl flex items-center justify-center mb-2.5 transition-transform ${!isMemberOnlyLocked('VOICE_VIDEO') ? 'bg-cyan-100 dark:bg-cyan-950/60 border border-cyan-200 dark:border-cyan-900/65 text-cyan-600 dark:text-cyan-400 group-hover:scale-110' : 'bg-slate-200 dark:bg-slate-800 text-slate-400'}`}>
+                <Video className="w-5 h-5" />
+              </div>
               <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Cam & Voice</div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                 {isMemberOnlyLocked('VOICE_VIDEO') ? 'Members only' : 'Live audio & webcam'}
@@ -1107,14 +1117,16 @@ export const MemberDashboardPage: React.FC = () => {
               type="button"
               onClick={() => !isMemberOnlyLocked('VOICE_VIDEO') && navigate('/dating')}
               disabled={isMemberOnlyLocked('VOICE_VIDEO')}
-              className={`p-3.5 rounded-2xl border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+              className={`p-4 rounded-2xl border text-left transition-all group ${
                 !isMemberOnlyLocked('VOICE_VIDEO')
-                  ? 'bg-slate-50 dark:bg-[#131b2e] hover:bg-rose-50 dark:hover:bg-[#19233c] border-slate-200/80 dark:border-slate-800 cursor-pointer'
+                  ? 'bg-gradient-to-br from-slate-50 to-rose-50/40 dark:from-[#131b2e] dark:to-[#19233c]/60 hover:border-rose-500/50 border-slate-200/80 dark:border-slate-800 cursor-pointer shadow-sm hover:shadow-md'
                   : 'bg-slate-100 dark:bg-slate-900/40 border-slate-200/50 dark:border-slate-800/50 opacity-60 cursor-not-allowed'
               }`}
               title={isMemberOnlyLocked('VOICE_VIDEO') ? 'Registered member feature' : 'Open Dating & Flirt'}
             >
-              <Heart className={`w-5 h-5 mb-2 ${!isMemberOnlyLocked('VOICE_VIDEO') ? 'text-rose-500' : 'text-slate-400'}`} />
+              <div className={`w-9 h-9 rounded-xl flex items-center justify-center mb-2.5 transition-transform ${!isMemberOnlyLocked('VOICE_VIDEO') ? 'bg-rose-100 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 group-hover:scale-110' : 'bg-slate-200 dark:bg-slate-800 text-slate-400'}`}>
+                <Heart className="w-5 h-5" />
+              </div>
               <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Dating & Flirt</div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                 {isMemberOnlyLocked('VOICE_VIDEO') ? 'Members only' : '18+ singles matching'}
@@ -1124,9 +1136,11 @@ export const MemberDashboardPage: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate('/videos')}
-              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-amber-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+              className="p-4 rounded-2xl bg-gradient-to-br from-slate-50 to-amber-50/40 dark:from-[#131b2e] dark:to-[#19233c]/60 hover:border-amber-500/50 border border-slate-200/80 dark:border-slate-800 text-left transition-all group cursor-pointer shadow-sm hover:shadow-md"
             >
-              <Film className="w-5 h-5 text-amber-500 mb-2" />
+              <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900/60 flex items-center justify-center text-amber-600 dark:text-amber-400 mb-2.5 group-hover:scale-110 transition-transform">
+                <Film className="w-5 h-5" />
+              </div>
               <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Video Gallery</div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">Browse & upload clips</div>
             </button>
@@ -1134,9 +1148,11 @@ export const MemberDashboardPage: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate('/safety')}
-              className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] hover:bg-emerald-50 dark:hover:bg-[#19233c] border border-slate-200/80 dark:border-slate-800 text-left transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+              className="p-4 rounded-2xl bg-gradient-to-br from-slate-50 to-emerald-50/40 dark:from-[#131b2e] dark:to-[#19233c]/60 hover:border-emerald-500/50 border border-slate-200/80 dark:border-slate-800 text-left transition-all group cursor-pointer shadow-sm hover:shadow-md"
             >
-              <Shield className="w-5 h-5 text-emerald-500 mb-2" />
+              <div className="w-9 h-9 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-900/60 flex items-center justify-center text-emerald-600 dark:text-emerald-400 mb-2.5 group-hover:scale-110 transition-transform">
+                <Shield className="w-5 h-5" />
+              </div>
               <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Safety Center</div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">Guidelines & reporting</div>
             </button>

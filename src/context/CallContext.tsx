@@ -97,7 +97,19 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const unsubIncoming = webrtcService.onIncomingCall((call) => {
+      if (
+        !call ||
+        call.callee?.id !== user.id ||
+        call.status !== 'ringing' ||
+        (typeof call.startedAt === 'number' && Date.now() - call.startedAt >= 45_000)
+      ) {
+        return;
+      }
       setIncomingCall(call);
+    });
+
+    const unsubClearIncoming = webrtcService.onClearIncoming(() => {
+      setIncomingCall(null);
     });
 
     const unsubStatus = webrtcService.onCallStatus((call) => {
@@ -185,6 +197,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       unsubscribe();
       unsubIncoming();
+      unsubClearIncoming();
       unsubStatus();
       unsubRemote();
       unsubConnState();
