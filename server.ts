@@ -10,6 +10,7 @@ import {
   createGuestSession,
   validateGuestToken,
   updateGuestAgeDeclaration,
+  updateGuestAvatar,
   revokeGuestSession,
   cleanupExpiredSessions,
 } from './src/server/guestSessionManager';
@@ -38,6 +39,7 @@ import {
   setUserBlock,
   fetchSafeLinkPreview,
   searchGifs,
+  broadcastToUser,
 } from './src/server/realtimeHub';
 import {
   joinMatchmakingQueue,
@@ -227,13 +229,21 @@ export async function authenticateRequest(
     if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
       try {
         const tokenHash = await computeTokenHash(finalGuestToken);
-        const queryUrl = `${dbEnv.supabaseUrl}/rest/v1/guest_sessions?session_token_hash=eq.${encodeURIComponent(tokenHash)}&select=id,is_revoked,expires_at`;
-        const res = await fetch(queryUrl, {
+        const baseGuestUrl = `${dbEnv.supabaseUrl}/rest/v1/guest_sessions?session_token_hash=eq.${encodeURIComponent(tokenHash)}`;
+        let res = await fetch(`${baseGuestUrl}&select=id,is_revoked,expires_at,avatar,nickname`, {
           headers: {
             'apikey': dbEnv.supabaseServiceKey,
             'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
           },
         });
+        if (!res.ok) {
+          res = await fetch(`${baseGuestUrl}&select=id,is_revoked,expires_at`, {
+            headers: {
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+          });
+        }
         if (!res.ok) {
           return { errorCode: 401, error: 'Unauthorized: Durable session verification failed.' };
         }
@@ -255,6 +265,12 @@ export async function authenticateRequest(
         }
         if (Date.now() >= Date.parse(row.expires_at)) {
           return { errorCode: 401, error: 'Unauthorized: Guest session has expired in database.' };
+        }
+        if (row.avatar) {
+          authCheck.session.avatar = row.avatar;
+        }
+        if (row.nickname) {
+          authCheck.session.nickname = row.nickname;
         }
       } catch {
         return { errorCode: 401, error: 'Unauthorized: Durable session verification network error.' };
@@ -296,6 +312,107 @@ async function fetchMemberProfile(
     console.error('[Server] Error fetching member profile:', err);
   }
   return fallback;
+}
+
+const EXPRESS_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isExpressPlaceholderAvatar(avatar?: string | null): boolean {
+  const trimmed = (avatar || '').trim();
+  return !trimmed || trimmed === '👤' || trimmed === '⚡' || trimmed === '🤖' || trimmed === '👻';
+}
+
+async function enrichMessagesWithLiveAvatarsInExpress<
+  T extends { senderId?: string; senderAvatar?: string; senderNickname?: string; isSystem?: boolean }
+>(
+  messages: T[],
+  dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string },
+  roomId?: string
+): Promise<T[]> {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+
+  const liveMap = new Map<string, { avatar?: string; nickname?: string }>();
+  if (roomId) {
+    for (const member of getRoomPresence(roomId)) {
+      if (member?.id) {
+        liveMap.set(member.id, { avatar: member.avatar, nickname: member.nickname });
+      }
+    }
+  }
+
+  const userIds = new Set<string>();
+  const guestIds = new Set<string>();
+  for (const m of messages) {
+    if (!m.senderId || m.isSystem) continue;
+    if (EXPRESS_UUID_REGEX.test(m.senderId)) {
+      userIds.add(m.senderId);
+    } else if (m.senderId.startsWith('guest_')) {
+      guestIds.add(m.senderId);
+    }
+  }
+
+  if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
+    const headers = {
+      apikey: dbEnv.supabaseServiceKey,
+      Authorization: `Bearer ${dbEnv.supabaseServiceKey}`,
+    };
+    const fetches: Promise<void>[] = [];
+    if (userIds.size > 0) {
+      const encoded = Array.from(userIds).slice(0, 100).map((id) => encodeURIComponent(id)).join(',');
+      fetches.push(
+        fetch(`${dbEnv.supabaseUrl}/rest/v1/profiles?id=in.(${encoded})&select=id,nickname,avatar_url`, { headers })
+          .then(async (res) => {
+            if (!res.ok) return;
+            const rows: any = await res.json().catch(() => []);
+            if (Array.isArray(rows)) {
+              for (const r of rows) {
+                if (r?.id) {
+                  liveMap.set(r.id, { avatar: r.avatar_url || undefined, nickname: r.nickname || undefined });
+                }
+              }
+            }
+          })
+          .catch(() => {})
+      );
+    }
+    if (guestIds.size > 0) {
+      const encoded = Array.from(guestIds).slice(0, 100).map((id) => encodeURIComponent(id)).join(',');
+      fetches.push(
+        fetch(`${dbEnv.supabaseUrl}/rest/v1/guest_sessions?id=in.(${encoded})&select=id,nickname,avatar`, { headers })
+          .then(async (res) => {
+            if (!res.ok) return;
+            const rows: any = await res.json().catch(() => []);
+            if (Array.isArray(rows)) {
+              for (const r of rows) {
+                if (r?.id) {
+                  liveMap.set(r.id, { avatar: r.avatar || undefined, nickname: r.nickname || undefined });
+                }
+              }
+            }
+          })
+          .catch(() => {})
+      );
+    }
+    if (fetches.length > 0) {
+      await Promise.all(fetches);
+    }
+  }
+
+  return messages.map((msg) => {
+    if (msg.isSystem || !msg.senderId) return msg;
+    const live = liveMap.get(msg.senderId);
+    const hasDevUpload = devAvatarStore.has(msg.senderId);
+    const liveAvatar = live?.avatar;
+    const resolvedAvatar = !isExpressPlaceholderAvatar(liveAvatar)
+      ? liveAvatar!
+      : hasDevUpload
+      ? `/api/profile/avatar/${msg.senderId}`
+      : (msg.senderAvatar || liveAvatar || '👤');
+    return {
+      ...msg,
+      senderNickname: live?.nickname || msg.senderNickname,
+      senderAvatar: resolvedAvatar,
+    };
+  });
 }
 
 export function createExpressApp(dbEnvOverride?: {
@@ -520,13 +637,21 @@ export function createExpressApp(dbEnvOverride?: {
     if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {
       try {
         const tokenHash = await computeTokenHash(token);
-        const queryUrl = `${dbEnv.supabaseUrl}/rest/v1/guest_sessions?session_token_hash=eq.${encodeURIComponent(tokenHash)}&select=id,is_revoked,expires_at`;
-        const dbRes = await fetch(queryUrl, {
+        const baseGuestUrl = `${dbEnv.supabaseUrl}/rest/v1/guest_sessions?session_token_hash=eq.${encodeURIComponent(tokenHash)}`;
+        let dbRes = await fetch(`${baseGuestUrl}&select=id,is_revoked,expires_at,avatar,nickname`, {
           headers: {
             'apikey': dbEnv.supabaseServiceKey,
             'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
           },
         });
+        if (!dbRes.ok) {
+          dbRes = await fetch(`${baseGuestUrl}&select=id,is_revoked,expires_at`, {
+            headers: {
+              'apikey': dbEnv.supabaseServiceKey,
+              'Authorization': `Bearer ${dbEnv.supabaseServiceKey}`,
+            },
+          });
+        }
         if (dbRes.ok) {
           const rows: any = await dbRes.json();
           if (Array.isArray(rows) && rows.length > 0) {
@@ -536,6 +661,12 @@ export function createExpressApp(dbEnvOverride?: {
             }
             if (row.expires_at && Date.now() >= Date.parse(row.expires_at)) {
               return res.json({ valid: false, reason: 'Guest session has expired in database' });
+            }
+            if (row.avatar) {
+              result.session.avatar = row.avatar;
+            }
+            if (row.nickname) {
+              result.session.nickname = row.nickname;
             }
           } else {
             return res.json({ valid: false, reason: 'Guest session not recognized by durable store' });
@@ -610,12 +741,13 @@ export function createExpressApp(dbEnvOverride?: {
   });
 
   // Get message history with pagination
-  app.get('/api/chat/rooms/:roomId/messages', (req, res) => {
+  app.get('/api/chat/rooms/:roomId/messages', async (req, res) => {
     const { roomId } = req.params;
     const limit = Math.min(parseInt((req.query.limit as string) || '50', 10), 100);
     const before = req.query.before as string | undefined;
 
-    const messages = getRoomMessages(roomId, limit, before);
+    const rawMessages = getRoomMessages(roomId, limit, before);
+    const messages = await enrichMessagesWithLiveAvatarsInExpress(rawMessages, dbEnv, roomId);
     res.json({ success: true, messages });
   });
 
@@ -871,7 +1003,8 @@ export function createExpressApp(dbEnvOverride?: {
       return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
     }
 
-    const messages = await getConversationMessages(id, authResult.verifiedUserId);
+    const rawMessages = await getConversationMessages(id, authResult.verifiedUserId);
+    const messages = await enrichMessagesWithLiveAvatarsInExpress(rawMessages, dbEnv);
     res.json({ success: true, messages });
   });
 
@@ -1526,6 +1659,11 @@ export function createExpressApp(dbEnvOverride?: {
       return res.status(403).json({ success: false, error: 'Forbidden: Requester identity mismatch.' });
     }
     const result = await createDurableConnectionRequest(authResult.verifiedUserId, recipientId, dbEnv);
+    if (result.status === 200 && result.body?.success && result.body?.connection) {
+      broadcastToUser(result.body.connection.recipientId, 'friend_request_received', {
+        connection: result.body.connection,
+      });
+    }
     return res.status(result.status).json(result.body);
   });
 
@@ -1561,6 +1699,12 @@ export function createExpressApp(dbEnvOverride?: {
       parsedAccept,
       dbEnv
     );
+    if (result.status === 200 && result.body?.success && result.body?.connection) {
+      const conn = result.body.connection;
+      const payload = { connection: conn, status: conn.status };
+      broadcastToUser(conn.requesterId, 'friend_request_updated', payload);
+      broadcastToUser(conn.recipientId, 'friend_request_updated', payload);
+    }
     return res.status(result.status).json(result.body);
   });
 
@@ -1576,6 +1720,12 @@ export function createExpressApp(dbEnvOverride?: {
       });
     }
     const result = await deleteDurableConnection(authResult.verifiedUserId, req.params.id, dbEnv);
+    if (result.status === 200 && result.body?.success) {
+      const nextStatus = result.body.previousStatus === 'pending' ? 'cancelled' : 'removed';
+      const payload = { removedId: req.params.id, status: nextStatus };
+      if (result.body.requesterId) broadcastToUser(result.body.requesterId, 'friend_request_updated', payload);
+      if (result.body.recipientId) broadcastToUser(result.body.recipientId, 'friend_request_updated', payload);
+    }
     return res.status(result.status).json(result.body);
   });
 
@@ -1591,6 +1741,12 @@ export function createExpressApp(dbEnvOverride?: {
       });
     }
     const result = await deleteDurableConnection(authResult.verifiedUserId, req.params.id, dbEnv);
+    if (result.status === 200 && result.body?.success) {
+      const nextStatus = result.body.previousStatus === 'pending' ? 'cancelled' : 'removed';
+      const payload = { removedId: req.params.id, status: nextStatus };
+      if (result.body.requesterId) broadcastToUser(result.body.requesterId, 'friend_request_updated', payload);
+      if (result.body.recipientId) broadcastToUser(result.body.recipientId, 'friend_request_updated', payload);
+    }
     return res.status(result.status).json(result.body);
   });
 
@@ -2710,6 +2866,9 @@ export function createExpressApp(dbEnvOverride?: {
       });
 
       const avatarUrl = `/api/profile/avatar/${userId}?v=${Date.now()}`;
+      if (authResult.isGuestCaller) {
+        updateGuestAvatar(userId, avatarUrl);
+      }
 
       // Update Supabase if configured
       if (dbEnv.supabaseUrl && dbEnv.supabaseServiceKey) {

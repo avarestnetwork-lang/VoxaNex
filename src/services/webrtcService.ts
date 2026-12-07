@@ -2,6 +2,8 @@ import { CallSessionData, WebRTCSignal, IceServerConfig, CallMediaKind } from '.
 import { getAuthToken, connectCustomSSE } from './messagingService';
 import { databaseService } from './databaseService';
 
+export const CALL_RING_TIMEOUT_MS = 45_000;
+
 export class WebRTCService {
   private peerConnection: RTCPeerConnection | null = null;
   private localStream: MediaStream | null = null;
@@ -15,8 +17,10 @@ export class WebRTCService {
   private pendingIceCandidates: RTCIceCandidateInit[] = [];
   private processedSignalIds = new Set<string>();
   private processedLifecycleEvents = new Set<string>();
+  private terminalCallIds = new Set<string>();
   private inFlightCallHydrations = new Set<string>();
   private recoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private ringTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private activeUserId: string | null = null;
   private activeIsGuest: boolean | undefined = undefined;
 
@@ -27,6 +31,60 @@ export class WebRTCService {
   private onIncomingCallCallbacks: Set<(call: CallSessionData) => void> = new Set();
   private onSignalCallbacks: Set<(signal: WebRTCSignal) => void> = new Set();
   private onErrorCallbacks: Set<(err: string) => void> = new Set();
+
+  private isCallExpired(call: { startedAt?: number; status?: string } | null | undefined, nowMs = Date.now()): boolean {
+    if (!call || call.status !== 'ringing') return false;
+    if (typeof call.startedAt !== 'number' || !Number.isFinite(call.startedAt)) return false;
+    return nowMs - call.startedAt >= CALL_RING_TIMEOUT_MS;
+  }
+
+  private markTerminalCall(callId?: string) {
+    if (!callId) return;
+    this.terminalCallIds.add(callId);
+    if (this.terminalCallIds.size > 200) {
+      const oldest = this.terminalCallIds.values().next().value;
+      if (oldest) this.terminalCallIds.delete(oldest);
+    }
+    this.clearRingTimeoutTimer();
+    this.stopRecoveryLoop();
+  }
+
+  private clearRingTimeoutTimer() {
+    if (this.ringTimeoutTimer) {
+      clearTimeout(this.ringTimeoutTimer);
+      this.ringTimeoutTimer = null;
+    }
+  }
+
+  private scheduleRingTimeout(call: CallSessionData, userId: string) {
+    this.clearRingTimeoutTimer();
+    if (!call || call.status !== 'ringing') return;
+    const startedAt = typeof call.startedAt === 'number' && Number.isFinite(call.startedAt) ? call.startedAt : Date.now();
+    const elapsed = Math.max(0, Date.now() - startedAt);
+    const delayMs = Math.max(0, CALL_RING_TIMEOUT_MS - elapsed) + 300;
+    const targetCallId = call.callId;
+
+    this.ringTimeoutTimer = setTimeout(() => {
+      this.ringTimeoutTimer = null;
+      if (!this.currentCall || this.currentCall.callId !== targetCallId || this.currentCall.status !== 'ringing') {
+        return;
+      }
+      void (async () => {
+        await this.syncActiveCall(userId);
+        if (this.currentCall && this.currentCall.callId === targetCallId && this.currentCall.status === 'ringing') {
+          this.handleIncomingEvent(
+            'call_timeout',
+            {
+              callId: targetCallId,
+              reason: 'No answer (timed out)',
+              outcome: 'no_answer',
+            },
+            userId
+          );
+        }
+      })();
+    }, delayMs);
+  }
 
   private markLifecycleEventOnce(eventName: string, callId?: string): boolean {
     if (!callId) return true;
@@ -150,13 +208,34 @@ export class WebRTCService {
                 userId
               );
             }
+          } else if (this.isCallExpired(this.currentCall)) {
+            this.handleIncomingEvent(
+              'call_timeout',
+              {
+                callId: this.currentCall.callId,
+                reason: 'No answer (timed out)',
+                outcome: 'no_answer',
+              },
+              userId
+            );
           }
         }
         return;
       }
 
-      if (serverCall.status === 'ringing' && serverCall.callee?.id === userId) {
-        this.handleIncomingEvent('incoming_call', serverCall, userId);
+      if (this.terminalCallIds.has(serverCall.callId)) {
+        return;
+      }
+
+      if (serverCall.status === 'ringing') {
+        if (this.isCallExpired(serverCall)) {
+          return;
+        }
+        if (serverCall.callee?.id === userId) {
+          this.handleIncomingEvent('incoming_call', serverCall, userId);
+        } else if (serverCall.initiator?.id === userId && this.currentCall?.callId === serverCall.callId) {
+          this.scheduleRingTimeout(serverCall, userId);
+        }
         return;
       }
 
@@ -194,21 +273,44 @@ export class WebRTCService {
 
       if (eventName === 'incoming_call') {
         const callId = dataObj.callId;
-        if (!callId) return;
+        if (!callId || this.terminalCallIds.has(callId)) return;
 
-        // If triggered from postgres_changes without initiator profile, hydrate first
+        if (dataObj.status && dataObj.status !== 'ringing') return;
+        const targetCalleeId = dataObj.callee?.id || dataObj.calleeId;
+        if (targetCalleeId && targetCalleeId !== userId) return;
+
+        // If triggered from postgres_changes without initiator profile, hydrate first from authoritative endpoint
         if ((dataObj.needsHydration || !dataObj.initiator?.nickname) && !this.inFlightCallHydrations.has(callId)) {
           this.inFlightCallHydrations.add(callId);
           void this.fetchCallById(callId)
             .then((fullCall) => {
               this.inFlightCallHydrations.delete(callId);
-              if (fullCall && fullCall.status === 'ringing') {
+              if (
+                fullCall &&
+                fullCall.status === 'ringing' &&
+                fullCall.callee?.id === userId &&
+                !this.terminalCallIds.has(callId) &&
+                !this.isCallExpired(fullCall)
+              ) {
                 this.handleIncomingEvent('incoming_call', fullCall, userId);
               }
             })
             .catch(() => {
               this.inFlightCallHydrations.delete(callId);
             });
+          return;
+        }
+
+        const parsedTimestamp =
+          typeof dataObj.timestamp === 'string' ? Date.parse(dataObj.timestamp) : NaN;
+        const startedAtMs =
+          typeof dataObj.startedAt === 'number' && Number.isFinite(dataObj.startedAt)
+            ? dataObj.startedAt
+            : Number.isFinite(parsedTimestamp)
+            ? parsedTimestamp
+            : Date.now();
+
+        if (Date.now() - startedAtMs >= CALL_RING_TIMEOUT_MS) {
           return;
         }
 
@@ -221,13 +323,16 @@ export class WebRTCService {
           callee: dataObj.callee,
           mediaKind: dataObj.mediaKind || 'video',
           status: 'ringing',
-          startedAt: dataObj.startedAt || Date.now(),
+          startedAt: startedAtMs,
         };
         this.currentCall = incomingSession;
         this.ensureRecoveryLoop(userId);
+        this.scheduleRingTimeout(incomingSession, userId);
         this.onIncomingCallCallbacks.forEach((cb) => cb(incomingSession));
       } else if (eventName === 'call_accepted') {
+        if (!dataObj.callId || this.terminalCallIds.has(dataObj.callId)) return;
         if (!this.markLifecycleEventOnce('call_accepted', dataObj.callId)) return;
+        this.clearRingTimeoutTimer();
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
           this.currentCall.status = 'connecting';
           this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
@@ -239,35 +344,50 @@ export class WebRTCService {
           }
         }
       } else if (eventName === 'call_rejected') {
+        if (dataObj.callId && this.terminalCallIds.has(dataObj.callId)) return;
         if (!this.markLifecycleEventOnce('call_rejected', dataObj.callId)) return;
+        this.markTerminalCall(dataObj.callId);
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
-          this.currentCall.status = 'rejected';
-          this.currentCall.endedReason = dataObj.reason || 'Call declined';
-          this.currentCall.outcome = dataObj.outcome || 'declined';
-          this.stopRecoveryLoop();
-          this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+          const terminalCall: CallSessionData = {
+            ...this.currentCall,
+            status: 'rejected',
+            endedReason: dataObj.reason || 'Call declined',
+            outcome: dataObj.outcome || 'declined',
+          };
+          this.currentCall = null;
+          this.onCallStatusCallbacks.forEach((cb) => cb(terminalCall));
           this.cleanupPeerConnection();
         }
       } else if (eventName === 'call_ended') {
+        if (dataObj.callId && this.terminalCallIds.has(dataObj.callId)) return;
         if (!this.markLifecycleEventOnce('call_ended', dataObj.callId)) return;
+        this.markTerminalCall(dataObj.callId);
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
-          this.currentCall.status = 'ended';
-          this.currentCall.endedReason = dataObj.reason || 'Call ended';
-          this.currentCall.outcome =
-            dataObj.outcome || (dataObj.reason?.toLowerCase().includes('cancel') ? 'cancelled' : 'ended');
-          this.currentCall.durationSeconds = dataObj.durationSeconds;
-          this.stopRecoveryLoop();
-          this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+          const terminalCall: CallSessionData = {
+            ...this.currentCall,
+            status: 'ended',
+            endedReason: dataObj.reason || 'Call ended',
+            outcome:
+              dataObj.outcome || (dataObj.reason?.toLowerCase().includes('cancel') ? 'cancelled' : 'ended'),
+            durationSeconds: dataObj.durationSeconds,
+          };
+          this.currentCall = null;
+          this.onCallStatusCallbacks.forEach((cb) => cb(terminalCall));
           this.cleanupPeerConnection();
         }
       } else if (eventName === 'call_timeout') {
+        if (dataObj.callId && this.terminalCallIds.has(dataObj.callId)) return;
         if (!this.markLifecycleEventOnce('call_timeout', dataObj.callId)) return;
+        this.markTerminalCall(dataObj.callId);
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
-          this.currentCall.status = 'missed';
-          this.currentCall.endedReason = dataObj.reason || 'No answer (timed out)';
-          this.currentCall.outcome = 'no_answer';
-          this.stopRecoveryLoop();
-          this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+          const terminalCall: CallSessionData = {
+            ...this.currentCall,
+            status: 'missed',
+            endedReason: dataObj.reason || 'No answer (timed out)',
+            outcome: 'no_answer',
+          };
+          this.currentCall = null;
+          this.onCallStatusCallbacks.forEach((cb) => cb(terminalCall));
           this.cleanupPeerConnection();
         }
       } else if (eventName === 'webrtc_signal') {
@@ -568,11 +688,18 @@ export class WebRTCService {
     } else if (signal.type === 'mute_state') {
       // Handled by UI listeners via onSignalCallbacks
     } else if (signal.type === 'hangup') {
-      if (this.currentCall && this.currentCall.callId === signal.callId) {
-        this.currentCall.status = 'ended';
-        this.currentCall.endedReason = 'Partner hung up';
-        this.stopRecoveryLoop();
-        this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
+      if (!this.terminalCallIds.has(signal.callId)) {
+        this.markTerminalCall(signal.callId);
+        if (this.currentCall && this.currentCall.callId === signal.callId) {
+          const terminalCall: CallSessionData = {
+            ...this.currentCall,
+            status: 'ended',
+            endedReason: 'Partner hung up',
+            outcome: this.currentCall.outcome || 'accepted',
+          };
+          this.currentCall = null;
+          this.onCallStatusCallbacks.forEach((cb) => cb(terminalCall));
+        }
       }
       this.cleanupPeerConnection();
     }
@@ -631,6 +758,7 @@ export class WebRTCService {
       if (data.success && data.call) {
         this.currentCall = data.call;
         this.ensureRecoveryLoop(params.initiatorId);
+        this.scheduleRingTimeout(data.call, params.initiatorId);
         return { success: true, call: data.call };
       }
       return {
@@ -680,6 +808,10 @@ export class WebRTCService {
    * Reject call
    */
   public async rejectCall(callId: string, calleeId: string, reason?: string): Promise<boolean> {
+    this.markTerminalCall(callId);
+    if (this.currentCall && this.currentCall.callId === callId) {
+      this.currentCall = null;
+    }
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetch('/api/webrtc/call/reject', {
@@ -688,14 +820,10 @@ export class WebRTCService {
         body: JSON.stringify({ callId, calleeId, reason }),
       });
       const data = (await res.json()) as { success?: boolean };
-      this.stopRecoveryLoop();
-      if (this.currentCall && this.currentCall.callId === callId) {
-        this.currentCall = null;
-      }
       this.cleanupPeerConnection();
       return Boolean(data.success);
     } catch {
-      this.stopRecoveryLoop();
+      this.cleanupPeerConnection();
       return false;
     }
   }
@@ -704,6 +832,10 @@ export class WebRTCService {
    * End call
    */
   public async endCall(callId: string, userId: string, reason?: string): Promise<boolean> {
+    this.markTerminalCall(callId);
+    if (this.currentCall && this.currentCall.callId === callId) {
+      this.currentCall = null;
+    }
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetch('/api/webrtc/call/end', {
@@ -712,14 +844,9 @@ export class WebRTCService {
         body: JSON.stringify({ callId, userId, reason }),
       });
       const data = (await res.json()) as { success?: boolean };
-      this.stopRecoveryLoop();
-      if (this.currentCall && this.currentCall.callId === callId) {
-        this.currentCall.status = 'ended';
-      }
       this.cleanupPeerConnection();
       return Boolean(data.success);
     } catch {
-      this.stopRecoveryLoop();
       this.cleanupPeerConnection();
       return false;
     }
@@ -729,6 +856,7 @@ export class WebRTCService {
    * Clean up PeerConnection and local/remote tracks
    */
   public cleanupPeerConnection() {
+    this.clearRingTimeoutTimer();
     this.stopRecoveryLoop();
     if (this.peerConnection) {
       this.peerConnection.ontrack = null;

@@ -145,6 +145,11 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
     userId: currentUser.id,
   });
 
+  const partnerRef = useRef(partner);
+  useEffect(() => {
+    partnerRef.current = partner;
+  }, [partner]);
+
   const scrollToBottom = (smooth = true) => {
     messagesEndRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
   };
@@ -185,14 +190,15 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
             messagingService.sendConversationRead(verifiedConvId, currentUser.id, latest.id, userOpts);
           }
         } else {
+          const currentPartner = partnerRef.current;
           // Welcome message placeholder
           setMessages([
             {
               id: `welcome_${Date.now()}`,
               conversationId: verifiedConvId,
-              senderId: partner.id,
-              senderNickname: partner.nickname,
-              senderAvatar: partner.avatar,
+              senderId: currentPartner.id,
+              senderNickname: currentPartner.nickname,
+              senderAvatar: currentPartner.avatar,
               content:
                 language === 'bn'
                   ? `হ্যালো! এখানে আমরা নিরাপদে ব্যক্তিগত বার্তা পাঠাতে পারি।`
@@ -228,7 +234,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
             setTimeout(() => scrollToBottom(true), 50);
           },
           onTyping: (typers) => {
-            setPartnerTyping(typers.includes(partner.nickname));
+            setPartnerTyping(typers.includes(partnerRef.current.nickname));
           },
           onRead: (receipt) => {
             if (receipt.userId === partner.id) {
@@ -245,7 +251,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
       cancel = true;
       if (unsubscribeFn) unsubscribeFn();
     };
-  }, [conversationId, partner.id, partner.nickname, partner.avatar, currentUser.id, currentUser.isGuest, language]);
+  }, [conversationId, partner.id, currentUser.id, currentUser.isGuest, language]);
 
   const isComposerDisabled = loading || Boolean(initError) || !activeConversationId;
 
@@ -498,13 +504,19 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
             const isSending = msg.status === 'sending';
             const isFailed = msg.status === 'failed';
             const isRead = isMe && isDelivered && (lastReadMessageId === msg.id || !!lastReadMessageId);
+            const liveAvatar = isMe
+              ? currentUser.avatar || msg.senderAvatar
+              : msg.senderAvatar && msg.senderAvatar !== '👤' && msg.senderAvatar !== '⚡'
+              ? msg.senderAvatar
+              : partner.avatar || msg.senderAvatar;
+            const liveNickname = isMe ? currentUser.nickname || msg.senderNickname : partner.nickname || msg.senderNickname;
 
             return (
               <div
                 key={`${msg.id}-${idx}`}
                 className={`flex items-start gap-2.5 max-w-xl ${isMe ? 'ml-auto flex-row-reverse' : ''}`}
               >
-                <AvatarView avatar={msg.senderAvatar} nickname={msg.senderNickname} className="w-8 h-8 rounded-lg text-sm shrink-0 shadow-sm" />
+                <AvatarView avatar={liveAvatar} nickname={liveNickname} className="w-8 h-8 rounded-lg text-sm shrink-0 shadow-sm" />
                 <div
                   className={`rounded-2xl px-3.5 py-2 text-xs leading-relaxed max-w-[85%] sm:max-w-md shadow-sm ${
                     isMe

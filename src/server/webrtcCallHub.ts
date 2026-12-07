@@ -225,6 +225,8 @@ export function initiateCall(params: {
     callee: callSession.callee,
     mediaKind,
     conversationId,
+    status: callSession.status,
+    startedAt: callSession.startedAt,
     timestamp: new Date().toISOString(),
   });
 
@@ -440,8 +442,12 @@ export function getActiveCallForUser(userId: string): CallSessionData | null {
   const callId = userActiveCall.get(userId);
   if (!callId) return null;
   const call = activeCalls.get(callId);
-  if (!call || call.status === 'ended' || call.status === 'rejected' || call.status === 'missed') {
+  if (!call || call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
     userActiveCall.delete(userId);
+    return null;
+  }
+  if (call.status === 'ringing' && call.startedAt && Date.now() - call.startedAt >= 45000) {
+    handleCallTimeout(callId);
     return null;
   }
   return call;

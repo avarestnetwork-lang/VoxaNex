@@ -743,6 +743,19 @@ export const PublicChatPage: React.FC = () => {
     roomIs18Plus: activeRoom.is18Plus,
   };
 
+  const liveProfileRef = useRef({
+    nickname: user.nickname || 'You',
+    avatar: user.avatar || '👤',
+    gender: user.gender,
+    onlineVisibility: user.onlineVisibility,
+  });
+  liveProfileRef.current = {
+    nickname: user.nickname || 'You',
+    avatar: user.avatar || '👤',
+    gender: user.gender,
+    onlineVisibility: user.onlineVisibility,
+  };
+
   // Authoritative main view tab: 'room' for public group chat, or conversationId for maximized private chat
   const [activeMainTab, setActiveMainTab] = useState<'room' | string>('room');
   const [exploreAdFailed, setExploreAdFailed] = useState(false);
@@ -1190,49 +1203,44 @@ export const PublicChatPage: React.FC = () => {
     }>
   >([]);
 
-  // Hydrate Participants -> Private tab with persisted conversations on mount / identity change
+  const loadDirectConversations = useCallback(async () => {
+    if (!user?.id || user.isGuest) return;
+    const res = await messagingService.fetchUserConversationsDetailed(user.id, {
+      isGuest: user.isGuest,
+      userId: user.id,
+    });
+    if (!res.success || res.conversations.length === 0) return;
+
+    setDirectConversations((prev) => {
+      const merged = new Map<string, typeof prev[number]>();
+      for (const c of res.conversations) {
+        const key = c.partnerId || c.id;
+        merged.set(key, {
+          id: c.id,
+          partnerId: c.partnerId,
+          partnerNickname: c.partnerNickname,
+          partnerAvatar: c.partnerAvatar,
+          partnerGender: c.partnerGender,
+          lastMessage: c.lastMessage || 'Private conversation',
+          timestamp: c.lastMessageTimestamp || new Date().toISOString(),
+          unreadCount: c.unreadCount || 0,
+        });
+      }
+      for (const existing of prev) {
+        const key = existing.partnerId || existing.id;
+        if (!merged.has(key)) {
+          merged.set(key, existing);
+        }
+      }
+      return Array.from(merged.values());
+    });
+  }, [user?.id, user?.isGuest]);
+
+  // Hydrate Participants -> Private tab with persisted conversations on mount / identity change / Private tab focus
   useEffect(() => {
     if (!user?.id || user.isGuest) return;
-    let isMounted = true;
-
-    async function loadDirectConversations() {
-      const res = await messagingService.fetchUserConversationsDetailed(user.id, {
-        isGuest: user.isGuest,
-        userId: user.id,
-      });
-      if (!isMounted || !res.success || res.conversations.length === 0) return;
-
-      setDirectConversations((prev) => {
-        const merged = new Map<string, typeof prev[number]>();
-        for (const c of res.conversations) {
-          const key = c.partnerId || c.id;
-          merged.set(key, {
-            id: c.id,
-            partnerId: c.partnerId,
-            partnerNickname: c.partnerNickname,
-            partnerAvatar: c.partnerAvatar,
-            partnerGender: c.partnerGender,
-            lastMessage: c.lastMessage || 'Private conversation',
-            timestamp: c.lastMessageTimestamp || new Date().toISOString(),
-            unreadCount: c.unreadCount || 0,
-          });
-        }
-        for (const existing of prev) {
-          const key = existing.partnerId || existing.id;
-          if (!merged.has(key)) {
-            merged.set(key, existing);
-          }
-        }
-        return Array.from(merged.values());
-      });
-    }
-
-    loadDirectConversations();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [user?.id, user?.isGuest]);
+    void loadDirectConversations();
+  }, [loadDirectConversations, sidebarTab === 'private']);
 
   // Contextual Menus & Modals
   const [userActionMenu, setUserActionMenu] = useState<{
@@ -1269,6 +1277,13 @@ export const PublicChatPage: React.FC = () => {
 
   useEffect(() => {
     void loadMemberConnectionsAndBlocks();
+    const handleConnectionsUpdated = () => {
+      void loadMemberConnectionsAndBlocks();
+    };
+    window.addEventListener('vx:connections-updated', handleConnectionsUpdated);
+    return () => {
+      window.removeEventListener('vx:connections-updated', handleConnectionsUpdated);
+    };
   }, [loadMemberConnectionsAndBlocks]);
 
   // Mention Autocomplete
@@ -1525,7 +1540,7 @@ export const PublicChatPage: React.FC = () => {
       },
       onTyping: (activeTypers) => {
         if (activeRoomIdRef.current !== capturedRoomId) return;
-        setTypers(activeTypers.filter((name) => name !== user.nickname));
+        setTypers(activeTypers.filter((name) => name !== liveProfileRef.current.nickname));
       },
       onStatusChange: (status) => {
         if (activeRoomIdRef.current !== capturedRoomId) return;
@@ -1536,13 +1551,13 @@ export const PublicChatPage: React.FC = () => {
     return () => {
       unsubscribe();
     };
-  }, [canAccessRoom, activeRoom.id, user.nickname, scrollToBottom]);
+  }, [canAccessRoom, activeRoom.id, scrollToBottom]);
 
   // 3. Presence Tracking via Supabase Realtime Presence & HTTP fallback (BFCache-safe)
   useEffect(() => {
     if (!canAccessRoom || !user.id) return;
     let isMounted = true;
-    const isStealth = user.onlineVisibility === 'stealth_invisible';
+    const isStealth = liveProfileRef.current.onlineVisibility === 'stealth_invisible';
     const capturedUserId = user.id;
     const capturedIsGuest = Boolean(user.isGuest);
     const capturedRoomId = activeRoom.id;
@@ -1556,10 +1571,10 @@ export const PublicChatPage: React.FC = () => {
         ? [
             {
               id: capturedUserId,
-              nickname: user.nickname || 'You',
-              avatar: user.avatar || '👤',
+              nickname: liveProfileRef.current.nickname,
+              avatar: liveProfileRef.current.avatar,
               isGuest: capturedIsGuest,
-              gender: user.gender,
+              gender: liveProfileRef.current.gender,
               lastSeen: Date.now(),
             },
           ]
@@ -1598,11 +1613,11 @@ export const PublicChatPage: React.FC = () => {
           capturedRoomId,
           {
             id: capturedUserId,
-            nickname: user.nickname || 'You',
-            avatar: user.avatar || '👤',
+            nickname: liveProfileRef.current.nickname,
+            avatar: liveProfileRef.current.avatar,
             isGuest: capturedIsGuest,
-            gender: user.gender,
-            onlineVisibility: user.onlineVisibility,
+            gender: liveProfileRef.current.gender,
+            onlineVisibility: liveProfileRef.current.onlineVisibility,
           },
           (members) => {
             if (!isMounted) return;
@@ -1619,14 +1634,14 @@ export const PublicChatPage: React.FC = () => {
           }
         ),
       sendHeartbeat: async () => {
-        if (isStealth) return;
+        if (liveProfileRef.current.onlineVisibility === 'stealth_invisible') return;
         try {
           const members = await messagingService.sendPresence(capturedRoomId, {
             id: capturedUserId,
-            nickname: user.nickname || 'You',
-            avatar: user.avatar || '👤',
+            nickname: liveProfileRef.current.nickname,
+            avatar: liveProfileRef.current.avatar,
             isGuest: capturedIsGuest,
-            gender: user.gender,
+            gender: liveProfileRef.current.gender,
           });
           if (!isMounted) return;
           const nextMembers = resolvePresenceRosterUpdate({
@@ -1644,7 +1659,7 @@ export const PublicChatPage: React.FC = () => {
         }
       },
       sendLeave: () => {
-        if (capturedUserId && !isStealth) {
+        if (capturedUserId && liveProfileRef.current.onlineVisibility !== 'stealth_invisible') {
           messagingService.leaveRoom(capturedRoomId, capturedUserId);
         }
       },
@@ -1660,12 +1675,63 @@ export const PublicChatPage: React.FC = () => {
     activeRoom.slug,
     activeRoom.is18Plus,
     user.id,
+    user.isGuest,
+    navigate,
+  ]);
+
+  // 3b. Live avatar / profile metadata sync inside the active room without disconnecting/rejoining
+  useEffect(() => {
+    if (!canAccessRoom || !user.id) return;
+    const isStealth = user.onlineVisibility === 'stealth_invisible';
+    const nextAvatar = user.avatar || '👤';
+    const nextNickname = user.nickname || 'You';
+
+    setOnlineMembers((prev) =>
+      prev.map((m) =>
+        m.id === user.id
+          ? { ...m, nickname: nextNickname, avatar: nextAvatar, gender: user.gender ?? m.gender }
+          : m
+      )
+    );
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.senderId === user.id && (m.senderAvatar !== nextAvatar || m.senderNickname !== nextNickname)
+          ? { ...m, senderAvatar: nextAvatar, senderNickname: nextNickname }
+          : m
+      )
+    );
+
+    databaseService.updateTrackedPresence(activeRoom.id, {
+      id: user.id,
+      nickname: nextNickname,
+      avatar: nextAvatar,
+      isGuest: Boolean(user.isGuest),
+      gender: user.gender,
+      onlineVisibility: user.onlineVisibility,
+    });
+
+    if (isStealth) {
+      messagingService.leaveRoom(activeRoom.id, user.id);
+    } else {
+      void messagingService
+        .sendPresence(activeRoom.id, {
+          id: user.id,
+          nickname: nextNickname,
+          avatar: nextAvatar,
+          isGuest: Boolean(user.isGuest),
+          gender: user.gender,
+        })
+        .catch(() => {});
+    }
+  }, [
+    canAccessRoom,
+    activeRoom.id,
+    user.id,
     user.nickname,
     user.avatar,
     user.isGuest,
     user.gender,
     user.onlineVisibility,
-    navigate,
   ]);
 
   // Handle typing input with mention autocomplete detection
@@ -2079,10 +2145,21 @@ export const PublicChatPage: React.FC = () => {
       ? await databaseService.getDeterministicConvId(user.id, partner.id)
       : `conv_${[user.id, partner.id].sort().join('_')}`;
 
-    // Ensure conversation exists in direct list using canonical UUID
+    // Ensure conversation exists in direct list with freshest partner metadata
     setDirectConversations((prev) => {
-      const exists = prev.some((c) => c.partnerId === partner.id || c.id === canonicalId);
-      if (exists) return prev;
+      const existingIndex = prev.findIndex((c) => c.partnerId === partner.id || c.id === canonicalId);
+      if (existingIndex >= 0) {
+        return prev.map((c, idx) =>
+          idx === existingIndex
+            ? {
+                ...c,
+                partnerNickname: partner.nickname || c.partnerNickname,
+                partnerAvatar: partner.avatar || c.partnerAvatar,
+                partnerGender: partner.gender ?? c.partnerGender,
+              }
+            : c
+        );
+      }
       return [
         {
           id: canonicalId,
@@ -2525,6 +2602,17 @@ export const PublicChatPage: React.FC = () => {
                   const senderMember = onlineMembers.find((m) => m.id === msg.senderId);
                   const senderGender = senderMember?.gender ?? (isMe ? user.gender : undefined);
                   const senderIsGuest = senderMember?.isGuest ?? (isMe ? user.isGuest : undefined);
+                  const isPlaceholderAvatar = (av?: string) => !av || av === '👤' || av === '⚡' || av === '🛡️';
+                  const liveSenderAvatar = isMe
+                    ? user.avatar || msg.senderAvatar
+                    : senderMember?.avatar && !isPlaceholderAvatar(senderMember.avatar)
+                    ? senderMember.avatar
+                    : !isPlaceholderAvatar(msg.senderAvatar)
+                    ? msg.senderAvatar
+                    : senderMember?.avatar || msg.senderAvatar;
+                  const liveSenderNickname = isMe
+                    ? user.nickname || msg.senderNickname
+                    : senderMember?.nickname || msg.senderNickname;
 
                   // Normal message row with alternating subtle background
                   return (
@@ -2542,8 +2630,8 @@ export const PublicChatPage: React.FC = () => {
                         onClick={(e) =>
                           handleUserClick(e, {
                             id: msg.senderId,
-                            nickname: msg.senderNickname,
-                            avatar: msg.senderAvatar,
+                            nickname: liveSenderNickname,
+                            avatar: liveSenderAvatar,
                             gender: senderGender,
                             isGuest: senderIsGuest,
                           })
@@ -2551,7 +2639,7 @@ export const PublicChatPage: React.FC = () => {
                         className="w-8 h-8 rounded-xl bg-slate-800 border border-slate-700/80 flex items-center justify-center text-sm shrink-0 select-none hover:scale-105 hover:border-cyan-500 transition-all cursor-pointer shadow-sm overflow-hidden"
                         title="Click user options"
                       >
-                        <AvatarView avatar={msg.senderAvatar} nickname={msg.senderNickname} className="w-full h-full rounded-xl text-xs" />
+                        <AvatarView avatar={liveSenderAvatar} nickname={liveSenderNickname} className="w-full h-full rounded-xl text-xs" />
                       </button>
 
                       {/* Message Details */}
@@ -2565,8 +2653,8 @@ export const PublicChatPage: React.FC = () => {
                               onClick={(e) =>
                                 handleUserClick(e, {
                                   id: msg.senderId,
-                                  nickname: msg.senderNickname,
-                                  avatar: msg.senderAvatar,
+                                  nickname: liveSenderNickname,
+                                  avatar: liveSenderAvatar,
                                   gender: senderGender,
                                   isGuest: senderIsGuest,
                                 })
@@ -2575,7 +2663,7 @@ export const PublicChatPage: React.FC = () => {
                                 senderGender
                               )}`}
                             >
-                              {msg.senderNickname}
+                              {liveSenderNickname}
                             </button>
 
                             {/* Gender sign */}
@@ -3132,40 +3220,49 @@ export const PublicChatPage: React.FC = () => {
                       </p>
                     </div>
                   ) : (
-                    directConversations.map((conv) => (
-                      <div
-                        key={conv.id}
-                        onClick={() =>
-                          handleOpenPrivateChat({
-                            id: conv.partnerId,
-                            nickname: conv.partnerNickname,
-                            avatar: conv.partnerAvatar,
-                            gender: conv.partnerGender,
-                          })
-                        }
-                        className="p-2.5 rounded-xl border transition-all cursor-pointer bg-[#101729] hover:bg-[#141d33] border-slate-800/80 hover:border-violet-500/40"
-                      >
-                        <div className="flex items-center justify-between gap-1.5 mb-1">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <AvatarView avatar={conv.partnerAvatar} nickname={conv.partnerNickname} className="w-6 h-6 text-xs shrink-0" />
-                            <span className="font-semibold text-xs text-white truncate">
-                              {conv.partnerNickname}
-                            </span>
+                    directConversations.map((conv) => {
+                      const onlinePartner = onlineMembers.find((m) => m.id === conv.partnerId);
+                      const livePartnerAvatar =
+                        onlinePartner?.avatar && onlinePartner.avatar !== '👤' && onlinePartner.avatar !== '⚡'
+                          ? onlinePartner.avatar
+                          : conv.partnerAvatar;
+                      const livePartnerNickname = onlinePartner?.nickname || conv.partnerNickname;
+                      return (
+                        <div
+                          key={conv.id}
+                          onClick={() =>
+                            handleOpenPrivateChat({
+                              id: conv.partnerId,
+                              nickname: livePartnerNickname,
+                              avatar: livePartnerAvatar,
+                              gender: onlinePartner?.gender ?? conv.partnerGender,
+                              isGuest: onlinePartner?.isGuest,
+                            })
+                          }
+                          className="p-2.5 rounded-xl border transition-all cursor-pointer bg-[#101729] hover:bg-[#141d33] border-slate-800/80 hover:border-violet-500/40"
+                        >
+                          <div className="flex items-center justify-between gap-1.5 mb-1">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <AvatarView avatar={livePartnerAvatar} nickname={livePartnerNickname} className="w-6 h-6 text-xs shrink-0" />
+                              <span className="font-semibold text-xs text-white truncate">
+                                {livePartnerNickname}
+                              </span>
+                            </div>
+                            {conv.unreadCount > 0 && (
+                              <span className="bg-rose-500 text-white font-bold text-[9px] px-1.5 py-0.2 rounded-full">
+                                {conv.unreadCount}
+                              </span>
+                            )}
                           </div>
-                          {conv.unreadCount > 0 && (
-                            <span className="bg-rose-500 text-white font-bold text-[9px] px-1.5 py-0.2 rounded-full">
-                              {conv.unreadCount}
-                            </span>
-                          )}
+                          <div className="text-[11px] text-slate-400 truncate mb-1">
+                            {conv.lastMessage}
+                          </div>
+                          <div className="text-[9px] text-slate-500 font-mono text-right">
+                            {formatDhakaTime(conv.timestamp, language)}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-400 truncate mb-1">
-                          {conv.lastMessage}
-                        </div>
-                        <div className="text-[9px] text-slate-500 font-mono text-right">
-                          {formatDhakaTime(conv.timestamp, language)}
-                        </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>

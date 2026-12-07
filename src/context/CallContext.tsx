@@ -87,19 +87,29 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Subscribe to SSE incoming calls & signals when user has an active registered or guest session
   useEffect(() => {
-    if (!user || !user.id || !hasActiveSession) return;
-
-    const unsubscribe = webrtcService.subscribeToSignaling(user.id, user.isGuest);
+    if (!user || !user.id || !hasActiveSession) {
+      setActiveCall(null);
+      setIncomingCall(null);
+      setCallStatus('idle');
+      setIsCallModalOpen(false);
+      setIsCallingInProgress(false);
+      return;
+    }
 
     const unsubIncoming = webrtcService.onIncomingCall((call) => {
       setIncomingCall(call);
     });
 
     const unsubStatus = webrtcService.onCallStatus((call) => {
+      const isTerminal =
+        call.status === 'ended' ||
+        call.status === 'rejected' ||
+        call.status === 'missed' ||
+        call.status === 'failed';
       setActiveCall(call);
       setCallStatus(call.status);
 
-      if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
+      if (isTerminal) {
         setIncomingCall((prev) => (prev?.callId === call.callId ? null : prev));
         setLocalStream(null);
         setRemoteStream(null);
@@ -129,6 +139,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         modalCloseTimerRef.current = setTimeout(() => {
           setIsCallModalOpen(false);
+          setActiveCall(null);
+          setCallStatus('idle');
+          setDeviceError(null);
           modalCloseTimerRef.current = null;
         }, 2200);
       } else if (modalCloseTimerRef.current) {
@@ -166,6 +179,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const unsubError = webrtcService.onError((err) => {
       setDeviceError(err);
     });
+
+    const unsubscribe = webrtcService.subscribeToSignaling(user.id, user.isGuest);
 
     return () => {
       unsubscribe();
@@ -206,7 +221,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Logout / unmount / beforeunload cleanup
   useEffect(() => {
     const handleUnload = () => {
-      if (activeCall && activeCall.callId) {
+      if (
+        activeCall &&
+        activeCall.callId &&
+        (activeCall.status === 'initiating' ||
+          activeCall.status === 'ringing' ||
+          activeCall.status === 'connecting' ||
+          activeCall.status === 'active')
+      ) {
         webrtcService.endCall(activeCall.callId, user.id, 'Page unloaded');
       }
       webrtcService.cleanupPeerConnection();

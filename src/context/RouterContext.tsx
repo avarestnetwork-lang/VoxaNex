@@ -112,7 +112,7 @@ function parsePath(rawTarget: string, searchStr?: string): { route: AppRoute; pa
     path === '/profile' ||
     path.startsWith('/profile/')
   ) {
-    return { route: '/user/dashboard', params: {} };
+    return { route: '/user/dashboard', params: queryParams };
   }
   if (path === '/moderator') return { route: '/moderator/dashboard', params: {} };
 

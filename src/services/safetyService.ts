@@ -346,6 +346,10 @@ class SafetyService {
         };
       }
 
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('vx:connections-updated'));
+      }
+
       return {
         success: true,
         connection: data.connection,
@@ -392,6 +396,10 @@ class SafetyService {
           error: data?.error || `Unable to respond to friend request (HTTP ${res.status}).`,
           status: res.status,
         };
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('vx:connections-updated'));
       }
 
       return {
@@ -442,6 +450,10 @@ class SafetyService {
           error: data?.error || `Unable to remove connection (HTTP ${res.status}).`,
           status: res.status,
         };
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('vx:connections-updated'));
       }
 
       return {

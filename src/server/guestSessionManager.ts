@@ -239,6 +239,13 @@ export function revokeGuestSession(sessionIdOrToken: string): boolean {
   return false;
 }
 
+export function updateGuestAvatar(userId: string, avatarUrl: string): boolean {
+  const session = activeSessions.get(userId);
+  if (!session) return false;
+  session.avatar = avatarUrl;
+  return true;
+}
+
 export function cleanupExpiredSessions(): number {
   const now = Date.now();
   let count = 0;

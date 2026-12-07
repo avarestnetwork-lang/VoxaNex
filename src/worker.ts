@@ -990,6 +990,102 @@ async function fetchMemberProfile(
   return fallback;
 }
 
+const AVATAR_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isPlaceholderAvatarValue(avatar?: string | null): boolean {
+  const trimmed = (avatar || '').trim();
+  return !trimmed || trimmed === '👤' || trimmed === '⚡' || trimmed === '🤖' || trimmed === '👻';
+}
+
+async function enrichMessagesWithLiveAvatars<
+  T extends { senderId?: string; senderAvatar?: string; senderNickname?: string; isSystem?: boolean }
+>(
+  messages: T[],
+  rawRows: any[],
+  dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string }
+): Promise<T[]> {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  if (!dbEnv.supabaseUrl || !dbEnv.supabaseServiceKey) return messages;
+
+  const userIds = new Set<string>();
+  const guestIds = new Set<string>();
+  for (const row of rawRows) {
+    if (row?.sender_user_id && typeof row.sender_user_id === 'string' && AVATAR_UUID_REGEX.test(row.sender_user_id)) {
+      userIds.add(row.sender_user_id);
+    }
+    if (row?.sender_guest_id && typeof row.sender_guest_id === 'string') {
+      guestIds.add(row.sender_guest_id);
+    }
+  }
+
+  const profileMap = new Map<string, { nickname?: string; avatar?: string }>();
+  const headers = {
+    apikey: dbEnv.supabaseServiceKey,
+    Authorization: `Bearer ${dbEnv.supabaseServiceKey}`,
+  };
+
+  const fetches: Promise<void>[] = [];
+  if (userIds.size > 0) {
+    const encodedIds = Array.from(userIds).slice(0, 100).map((id) => encodeURIComponent(id)).join(',');
+    fetches.push(
+      fetch(`${dbEnv.supabaseUrl}/rest/v1/profiles?id=in.(${encodedIds})&select=id,nickname,avatar_url`, { headers })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const rows: any = await res.json().catch(() => []);
+          if (Array.isArray(rows)) {
+            for (const r of rows) {
+              if (r?.id) {
+                profileMap.set(r.id, {
+                  nickname: r.nickname || undefined,
+                  avatar: r.avatar_url || undefined,
+                });
+              }
+            }
+          }
+        })
+        .catch(() => {})
+    );
+  }
+  if (guestIds.size > 0) {
+    const encodedGuestIds = Array.from(guestIds).slice(0, 100).map((id) => encodeURIComponent(id)).join(',');
+    fetches.push(
+      fetch(`${dbEnv.supabaseUrl}/rest/v1/guest_sessions?id=in.(${encodedGuestIds})&select=id,nickname,avatar`, { headers })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const rows: any = await res.json().catch(() => []);
+          if (Array.isArray(rows)) {
+            for (const r of rows) {
+              if (r?.id) {
+                profileMap.set(r.id, {
+                  nickname: r.nickname || undefined,
+                  avatar: r.avatar || undefined,
+                });
+              }
+            }
+          }
+        })
+        .catch(() => {})
+    );
+  }
+
+  if (fetches.length === 0) return messages;
+  await Promise.all(fetches);
+
+  return messages.map((msg) => {
+    if (msg.isSystem || !msg.senderId) return msg;
+    const live = profileMap.get(msg.senderId);
+    if (!live) return msg;
+    const resolvedAvatar = !isPlaceholderAvatarValue(live.avatar)
+      ? live.avatar!
+      : (msg.senderAvatar || live.avatar || '👤');
+    return {
+      ...msg,
+      senderNickname: live.nickname || msg.senderNickname,
+      senderAvatar: resolvedAvatar,
+    };
+  });
+}
+
 async function enforceActiveAccountStanding(
   verifiedUserId: string,
   isGuestCaller: boolean,
@@ -4441,7 +4537,8 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
               );
             }
 
-            const messages = [...data].reverse().map((m: any) => ({
+            const orderedRows = [...data].reverse();
+            const rawMessages = orderedRows.map((m: any) => ({
               id: m.id,
               roomId: m.room_id,
               senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',
@@ -4456,6 +4553,10 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
               isSystem: m.is_system || false,
               status: 'delivered',
             }));
+            const messages = await enrichMessagesWithLiveAvatars(rawMessages, orderedRows, {
+              supabaseUrl: baseSupabaseUrl,
+              supabaseServiceKey,
+            });
 
             return jsonResponse({ success: true, messages, source: 'database' });
           } catch (e) {
@@ -4482,7 +4583,16 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             list = list.filter((m) => new Date(m.timestamp).getTime() < beforeMs);
           }
         }
-        const paginated = list.slice(-limit);
+        const roomMembersMap = roomPresence.get(roomId);
+        const paginated = list.slice(-limit).map((m) => {
+          const live = !(m as any).isSystem && m.senderId ? roomMembersMap?.get(m.senderId) : undefined;
+          if (!live || isPlaceholderAvatarValue(live.avatar)) return m;
+          return {
+            ...m,
+            senderAvatar: live.avatar,
+            senderNickname: live.nickname || m.senderNickname,
+          };
+        });
         return jsonResponse({ success: true, messages: paginated, source: 'memory' });
       }
 
@@ -5885,7 +5995,7 @@ async function authorizeConversationAccess(
               }, 500);
             }
 
-            const messages = data.map((m: any) => ({
+            const rawMessages = data.map((m: any) => ({
               id: m.id,
               conversationId: convSlug || convId,
               senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',
@@ -5901,6 +6011,10 @@ async function authorizeConversationAccess(
               isDirect: true,
               status: 'delivered',
             }));
+            const messages = await enrichMessagesWithLiveAvatars(rawMessages, data, {
+              supabaseUrl: baseSupabaseUrl,
+              supabaseServiceKey,
+            });
             return jsonResponse({ success: true, messages });
           } catch (e) {
             console.error('Supabase DM fetch error:', e);
@@ -7171,6 +7285,12 @@ async function authorizeConversationAccess(
             }
           }
         }
+        for (const membersMap of roomPresence.values()) {
+          const existingMember = membersMap.get(userId);
+          if (existingMember) {
+            existingMember.avatar = avatarUrl;
+          }
+        }
 
         return jsonResponse({ success: true, avatarUrl });
       } catch (err: any) {
@@ -7731,6 +7851,8 @@ async function authorizeConversationAccess(
           callee: callSession.callee,
           mediaKind: callSession.mediaKind,
           conversationId: callSession.conversationId,
+          status: callSession.status,
+          startedAt: callSession.startedAt,
           timestamp: new Date().toISOString(),
         });
 
@@ -9432,6 +9554,26 @@ async function authorizeConversationAccess(
       return jsonResponse(result.body, result.status);
     }
 
+    const dispatchUserConnectionEvent = async (
+      targetUserId: string | undefined,
+      eventName: 'friend_request_received' | 'friend_request_updated',
+      payload: any
+    ) => {
+      if (!targetUserId) return;
+      try {
+        broadcastToUser(targetUserId, eventName, payload);
+      } catch {
+        // Non-fatal same-isolate SSE error
+      }
+      if (!supabaseClient) return;
+      const p = databaseService.broadcastToUser(targetUserId, eventName, payload, supabaseClient).catch(() => 'error');
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(p);
+      } else {
+        await p;
+      }
+    };
+
     if (normalizedConnPath === '/api/connections/request' && request.method === 'POST') {
       const authResult = await authenticateRequest(
         request,
@@ -9473,6 +9615,13 @@ async function authorizeConversationAccess(
           body?.recipientId,
           { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }
         );
+        if (result.status === 200 && result.body?.success && result.body?.connection) {
+          await dispatchUserConnectionEvent(
+            result.body.connection.recipientId,
+            'friend_request_received',
+            { connection: result.body.connection }
+          );
+        }
         return jsonResponse(result.body, result.status);
       } catch {
         return jsonResponse({ success: false, error: 'Malformed friend request payload.' }, 400);
@@ -9536,6 +9685,14 @@ async function authorizeConversationAccess(
           accept,
           { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }
         );
+        if (result.status === 200 && result.body?.success && result.body?.connection) {
+          const conn = result.body.connection;
+          const payload = { connection: conn, status: conn.status };
+          await Promise.all([
+            dispatchUserConnectionEvent(conn.requesterId, 'friend_request_updated', payload),
+            dispatchUserConnectionEvent(conn.recipientId, 'friend_request_updated', payload),
+          ]);
+        }
         return jsonResponse(result.body, result.status);
       } catch {
         return jsonResponse({ success: false, error: 'Malformed connection response payload.' }, 400);
@@ -9578,6 +9735,14 @@ async function authorizeConversationAccess(
         supabaseUrl: baseSupabaseUrl,
         supabaseServiceKey,
       });
+      if (result.status === 200 && result.body?.success) {
+        const nextStatus = result.body.previousStatus === 'pending' ? 'cancelled' : 'removed';
+        const payload = { removedId: connectionId, status: nextStatus };
+        await Promise.all([
+          dispatchUserConnectionEvent(result.body.requesterId, 'friend_request_updated', payload),
+          dispatchUserConnectionEvent(result.body.recipientId, 'friend_request_updated', payload),
+        ]);
+      }
       return jsonResponse(result.body, result.status);
     }
 

@@ -1165,12 +1165,26 @@ export const messagingService = {
     userId: string,
     callbacks: {
       onMessage?: (msg: ChatMessage) => void;
+      onFriendRequestReceived?: (payload: { connection?: any }) => void;
+      onFriendRequestUpdated?: (payload: { connection?: any; removedId?: string; status?: string }) => void;
       onAuthError?: (status: number, message: string) => void;
     },
     options?: AuthTokenOptions | boolean
   ): () => void {
     let unsubscribeSSE = () => {};
+    let unsubscribeSupabase = () => {};
     let isClosed = false;
+
+    if (callbacks.onFriendRequestReceived || callbacks.onFriendRequestUpdated) {
+      unsubscribeSupabase = databaseService.subscribeToUserDMs(
+        userId,
+        () => {},
+        {
+          onFriendRequestReceived: (payload) => callbacks.onFriendRequestReceived?.(payload),
+          onFriendRequestUpdated: (payload) => callbacks.onFriendRequestUpdated?.(payload),
+        }
+      );
+    }
 
     (async () => {
       if (isClosed) return;
@@ -1186,10 +1200,25 @@ export const messagingService = {
         url: `${API_BASE}/api/chat/user/${userId}/events`,
         headers,
         onEvent: (eventName, dataStr) => {
-          if (eventName === 'new_dm' || eventName === 'message') {
+          if (eventName === 'new_dm' || eventName === 'message' || eventName === 'incoming_dm') {
             try {
-              const msg = JSON.parse(dataStr);
+              const parsed = JSON.parse(dataStr);
+              const msg = parsed?.message ? parsed.message : parsed;
               callbacks.onMessage?.(msg);
+            } catch {
+              // ignore
+            }
+          } else if (eventName === 'friend_request_received') {
+            try {
+              const payload = JSON.parse(dataStr);
+              callbacks.onFriendRequestReceived?.(payload);
+            } catch {
+              // ignore
+            }
+          } else if (eventName === 'friend_request_updated') {
+            try {
+              const payload = JSON.parse(dataStr);
+              callbacks.onFriendRequestUpdated?.(payload);
             } catch {
               // ignore
             }
@@ -1208,6 +1237,7 @@ export const messagingService = {
     return () => {
       isClosed = true;
       unsubscribeSSE();
+      unsubscribeSupabase();
     };
   },
 

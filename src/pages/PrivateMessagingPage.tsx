@@ -523,6 +523,14 @@ export const PrivateMessagingPage: React.FC = () => {
               ) : (
                 messages.map((msg, idx) => {
                   const isMe = msg.senderId === user.id;
+                  const liveAvatar = isMe
+                    ? user.avatar || msg.senderAvatar
+                    : msg.senderAvatar && msg.senderAvatar !== '👤' && msg.senderAvatar !== '⚡'
+                    ? msg.senderAvatar
+                    : activeConversation.partnerAvatar || msg.senderAvatar;
+                  const liveNickname = isMe
+                    ? user.nickname || msg.senderNickname
+                    : activeConversation.partnerNickname || msg.senderNickname;
 
                   return (
                     <div
@@ -531,7 +539,7 @@ export const PrivateMessagingPage: React.FC = () => {
                         isMe ? 'ml-auto flex-row-reverse' : ''
                       }`}
                     >
-                      <AvatarView avatar={msg.senderAvatar} nickname={msg.senderNickname} className="w-7 h-7 rounded-lg text-xs shrink-0 shadow-sm" />
+                      <AvatarView avatar={liveAvatar} nickname={liveNickname} className="w-7 h-7 rounded-lg text-xs shrink-0 shadow-sm" />
                       <div
                         className={`rounded-xl p-3 text-xs leading-relaxed ${
                           isMe

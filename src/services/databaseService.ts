@@ -1349,6 +1349,50 @@ export const databaseService = {
   },
 
   /**
+   * Update an already-active room presence payload (e.g. avatar or nickname change) without
+   * tearing down subscriptions or sending a room leave event.
+   */
+  updateTrackedPresence(
+    roomId: string,
+    member: TrackedPresencePayload,
+    overrideClient?: any
+  ): void {
+    const normalizedRoomId = typeof roomId === 'string' ? roomId.trim() : '';
+    const supabase = overrideClient || getSupabaseClient();
+    if (!supabase || !isCanonicalRoomId(normalizedRoomId) || !member?.id) return;
+
+    const isStealth = member.onlineVisibility === 'stealth_invisible';
+    const rosterChannelName = `public_room_presence:${normalizedRoomId}`;
+    const rosterEntry = getPresenceRegistry(supabase).get(rosterChannelName);
+    if (!rosterEntry || rosterEntry.disposed) return;
+
+    if (isStealth) {
+      rosterEntry.trackedMember = null;
+      if (typeof rosterEntry.channel.untrack === 'function') {
+        Promise.resolve(rosterEntry.channel.untrack()).catch(() => {});
+      }
+      return;
+    }
+
+    rosterEntry.trackedMember = member;
+    if (rosterEntry.syncStatus === 'synced' && typeof rosterEntry.channel.track === 'function') {
+      Promise.resolve(
+        rosterEntry.channel.track({
+          id: member.id,
+          nickname: member.nickname,
+          avatar: member.avatar,
+          isGuest: member.isGuest,
+          gender: member.gender,
+          onlineVisibility: member.onlineVisibility,
+          lastSeen: Date.now(),
+        })
+      ).catch((trackErr) => {
+        console.warn(`[VX-PRESENCE] [${rosterChannelName}] Metadata re-track failed:`, trackErr);
+      });
+    }
+  },
+
+  /**
    * Broadcast presence update (compatibility shim)
    */
   async broadcastPresence(roomId: string, presence: any) {
@@ -1482,49 +1526,71 @@ export const databaseService = {
   },
 
   /**
-   * Subscribe to direct message notifications for a specific user via secure Supabase broadcast
+   * Subscribe to direct message & friend request notifications for a specific user via shared Supabase broadcast channel
    */
-  subscribeToUserDMs(userId: string, onMessage: (conversationId: string, message: ChatMessage) => void): () => void {
+  subscribeToUserDMs(
+    userId: string,
+    onMessage: (conversationId: string, message: ChatMessage) => void,
+    extraCallbacks?: {
+      onFriendRequestReceived?: (payload: any) => void;
+      onFriendRequestUpdated?: (payload: any) => void;
+    }
+  ): () => void {
     const supabase = getSupabaseClient();
-    if (!supabase) return () => {};
+    if (!supabase || !userId) return () => {};
 
     const channelName = `user_dm:${userId}`;
-    
-    let entry = sharedChannels.get(channelName);
+
+    let entry: any = sharedChannels.get(channelName);
     if (!entry) {
       console.log(`[VX-DM] Creating shared user_dm channel: ${channelName}`);
-      const channel = supabase.channel(channelName);
-      entry = { channel, refs: 0, listeners: new Set() };
+      const channel = supabase.channel(channelName, {
+        config: { broadcast: { self: false } },
+      });
+      entry = { channel, refs: 0, listeners: new Set(), status: 'connecting' };
       sharedChannels.set(channelName, entry);
 
       channel
-        .on('broadcast', { event: 'incoming_dm' }, (payload) => {
+        .on('broadcast', { event: 'incoming_dm' }, (payload: any) => {
           console.log(`[VX-DM] [${channelName}] Received incoming_dm:`, payload.payload?.message?.id);
-          entry!.listeners.forEach(l => l(payload.payload.conversationId, payload.payload.message));
+          entry!.listeners.forEach((l: any) => l.onMessage?.(payload.payload?.conversationId, payload.payload?.message));
         })
-        .subscribe((status, err) => {
+        .on('broadcast', { event: 'friend_request_received' }, (payload: any) => {
+          entry!.listeners.forEach((l: any) => l.onFriendRequestReceived?.(payload.payload));
+        })
+        .on('broadcast', { event: 'friend_request_updated' }, (payload: any) => {
+          entry!.listeners.forEach((l: any) => l.onFriendRequestUpdated?.(payload.payload));
+        })
+        .subscribe((status: string, err?: any) => {
+          if (entry) {
+            entry.status = status;
+          }
           if (status === 'SUBSCRIBED') {
             console.log(`[VX-DM] [${channelName}] Subscription success`);
           } else {
             console.warn(`[VX-DM] [${channelName}] Subscription status: ${status}`, err || '');
           }
         });
-
-
     }
 
     entry.refs++;
-    const listener = (conversationId: string, message: ChatMessage) => onMessage(conversationId, message);
-    entry.listeners.add(listener);
+    const listenerEntry = {
+      onMessage,
+      onFriendRequestReceived: extraCallbacks?.onFriendRequestReceived,
+      onFriendRequestUpdated: extraCallbacks?.onFriendRequestUpdated,
+    };
+    entry.listeners.add(listenerEntry);
 
     return () => {
-      const currentEntry = sharedChannels.get(channelName);
+      const currentEntry: any = sharedChannels.get(channelName);
       if (currentEntry) {
-        currentEntry.listeners.delete(listener);
+        currentEntry.listeners.delete(listenerEntry);
         currentEntry.refs--;
         if (currentEntry.refs <= 0) {
           console.log(`[VX-DM] Final cleanup for shared channel: ${channelName}`);
-          supabase.removeChannel(currentEntry.channel);
+          try {
+            supabase.removeChannel(currentEntry.channel);
+          } catch {}
           sharedChannels.delete(channelName);
         }
       }
@@ -1532,28 +1598,63 @@ export const databaseService = {
   },
 
   /**
-   * Broadcast event to a specific user via secure Supabase Realtime channel
+   * Broadcast event to a specific user via secure Supabase Realtime channel.
+   * Uses stateless REST broadcast (`httpSend` / unsubscribed `send`) in Worker isolates.
    */
   async broadcastToUser(userId: string, event: string, payload: any, overrideClient?: any): Promise<string> {
     const supabase = overrideClient || getSupabaseClient();
-    if (!supabase) return 'no_client';
+    if (!supabase || !userId) return 'no_client';
+    const channelName = `user_dm:${userId}`;
     try {
       // For incoming DMs, ensure conversationId is resolved to UUID if it's a legacy string
       if (event === 'incoming_dm' && payload?.conversationId && payload?.message?.senderId) {
-          const convId = payload.conversationId;
-          if (convId.startsWith('conv_') && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(convId)) {
-              payload.conversationId = await this.getDeterministicConvId(payload.message.senderId, userId);
-              if (payload.message) payload.message.conversationId = payload.conversationId;
-          }
+        const convId = payload.conversationId;
+        if (convId.startsWith('conv_') && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(convId)) {
+          payload.conversationId = await this.getDeterministicConvId(payload.message.senderId, userId);
+          if (payload.message) payload.message.conversationId = payload.conversationId;
+        }
       }
 
-      const channel = supabase.channel(`user_dm:${userId}`);
-      const status = await channel.send({
-        type: 'broadcast',
-        event: event,
-        payload: payload,
+      if (!overrideClient) {
+        const entry: any = sharedChannels.get(channelName);
+        if (entry?.channel && entry.status === 'SUBSCRIBED') {
+          return await entry.channel.send({
+            type: 'broadcast',
+            event,
+            payload,
+          });
+        }
+      }
+
+      const tempChannel = supabase.channel(channelName, {
+        config: { broadcast: { self: false } },
       });
-      return status;
+
+      try {
+        if (typeof tempChannel.httpSend === 'function') {
+          try {
+            const httpRes = await tempChannel.httpSend(event, payload, { timeout: 2500 });
+            if (httpRes?.success) {
+              return 'ok';
+            }
+          } catch {
+            // Fall through to legacy REST broadcast send()
+          }
+        }
+
+        const status = await tempChannel.send({
+          type: 'broadcast',
+          event,
+          payload,
+        });
+        return typeof status === 'string' ? status : 'ok';
+      } finally {
+        try {
+          supabase.removeChannel(tempChannel);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
     } catch (e) {
       console.error(`[VX-DM] broadcastToUser (${event}) error:`, e);
       return 'error';
@@ -1737,6 +1838,8 @@ export const databaseService = {
             if (!row || row.status !== 'active') return;
             const sigState = String(row.signaling_state || '').toLowerCase();
             if (sigState !== 'ringing' && sigState !== 'initiated') return;
+            const startedAtMs = row.started_at ? Date.parse(row.started_at) : Date.now();
+            if (!Number.isFinite(startedAtMs) || Date.now() - startedAtMs >= 45_000) return;
             entry!.listeners.forEach((l: any) =>
               l('incoming_call', {
                 callId: row.id,
@@ -1744,6 +1847,8 @@ export const databaseService = {
                 initiatorId: row.initiator_id,
                 calleeId: row.callee_id,
                 mediaKind: row.media_kind || (row.mode === 'voice' ? 'audio' : 'video'),
+                status: 'ringing',
+                startedAt: startedAtMs,
                 needsHydration: true,
                 timestamp: row.started_at || new Date().toISOString(),
               })

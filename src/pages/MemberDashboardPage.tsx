@@ -80,7 +80,7 @@ function formatBytes(bytes: number): string {
 }
 
 export const MemberDashboardPage: React.FC = () => {
-  const { navigate } = useRouter();
+  const { navigate, params } = useRouter();
   const { language } = useLanguage();
   const {
     user,
@@ -95,7 +95,22 @@ export const MemberDashboardPage: React.FC = () => {
     hasPermission,
   } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'privacy' | 'blocked' | 'connections' | 'data'>('overview');
+  const resolveDashboardTab = (raw?: string): 'overview' | 'privacy' | 'blocked' | 'connections' | 'data' => {
+    if (raw === 'privacy' || raw === 'blocked' || raw === 'connections' || raw === 'data' || raw === 'overview') {
+      return raw;
+    }
+    return 'overview';
+  };
+
+  const [activeTab, setActiveTab] = useState<'overview' | 'privacy' | 'blocked' | 'connections' | 'data'>(() =>
+    resolveDashboardTab(params?.tab)
+  );
+
+  useEffect(() => {
+    if (params?.tab) {
+      setActiveTab(resolveDashboardTab(params.tab));
+    }
+  }, [params?.tab]);
 
   // Identity Form State
   const [nicknameInput, setNicknameInput] = useState(user.nickname);
@@ -241,6 +256,13 @@ export const MemberDashboardPage: React.FC = () => {
 
   useEffect(() => {
     loadBlockedAndConnections();
+    const handleConnectionsUpdated = () => {
+      void loadBlockedAndConnections();
+    };
+    window.addEventListener('vx:connections-updated', handleConnectionsUpdated);
+    return () => {
+      window.removeEventListener('vx:connections-updated', handleConnectionsUpdated);
+    };
   }, [loadBlockedAndConnections]);
 
   const triggerSaveSuccess = (customMsg?: string) => {
@@ -713,6 +735,7 @@ export const MemberDashboardPage: React.FC = () => {
         return;
       }
       await loadBlockedAndConnections();
+      window.dispatchEvent(new CustomEvent('vx:connections-updated'));
       setConnectionActionMsg(
         accept
           ? `Accepted friend request from ${partnerName}.`
@@ -740,6 +763,7 @@ export const MemberDashboardPage: React.FC = () => {
       }
       setConnections((prev) => prev.filter((c) => c.id !== connectionId));
       await loadBlockedAndConnections();
+      window.dispatchEvent(new CustomEvent('vx:connections-updated'));
       setConnectionActionMsg(
         mode === 'cancel'
           ? `Cancelled friend request to ${partnerName}.`

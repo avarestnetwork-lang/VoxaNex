@@ -21,6 +21,9 @@ export interface ConnectionApiResult<T = unknown> {
     sent?: UserConnection[];
     connection?: UserConnection;
     removedId?: string;
+    requesterId?: string;
+    recipientId?: string;
+    previousStatus?: string;
     profile?: ParticipantProfilePreview;
   } & T;
 }
@@ -685,6 +688,9 @@ export async function deleteDurableConnection(
       body: {
         success: true,
         removedId: connectionId,
+        requesterId: row.user_id,
+        recipientId: row.friend_id,
+        previousStatus: row.status,
       },
     };
   } catch (err: any) {
