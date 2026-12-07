@@ -46,16 +46,19 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) =>
               expiresAt: data.user.expiresAt,
             });
             setAuthorized(true);
+          } else if (data.success && data.user?.role === 'super_user') {
+            navigate('/super-user/dashboard');
+            return;
           } else {
             setAuthorized(false);
             setAdminUser(null);
-            navigate('/admin/login');
+            navigate('/user/login');
           }
         } else {
           setAuthorized(false);
           setAdminUser(null);
           if (res.status === 401 || res.status === 403) {
-            navigate('/admin/login');
+            navigate('/user/login');
           } else {
             setErrorMsg('Unable to verify administrator session.');
           }
@@ -109,10 +112,10 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) =>
           <div className="pt-2">
             <button
               type="button"
-              onClick={() => navigate('/admin/login')}
+              onClick={() => navigate('/user/login')}
               className="px-5 py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-semibold text-xs rounded-lg transition-colors cursor-pointer"
             >
-              Sign In to Admin Console
+              Sign In to Account
             </button>
           </div>
         </div>

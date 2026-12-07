@@ -1977,7 +1977,7 @@ export function createExpressApp(dbEnvOverride?: {
     });
   });
 
-  app.post('/api/admin/login', (req, res) => {
+  app.post('/api/admin/login', async (req, res) => {
     const ip =
       (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
       req.socket.remoteAddress ||
@@ -1993,22 +1993,22 @@ export function createExpressApp(dbEnvOverride?: {
     }
 
     const { username, password } = req.body || {};
-    const expectedUser = process.env.ADMIN_USER;
-    const expectedHash = process.env.ADMIN_PASS_HASH;
+    const adminUser = process.env.ADMIN_USER;
+    const adminHash = process.env.ADMIN_PASS_HASH;
+    const superUser = process.env.SUPERUSER_USER || process.env.SUPER_USER_USER;
+    const superHash = process.env.SUPERUSER_PASS_HASH || process.env.SUPER_USER_PASS_HASH;
+    const modUser = process.env.MODERATOR_USER;
+    const modHash = process.env.MODERATOR_PASS_HASH;
     const secret = process.env.JWT_SECRET;
 
     // Fail securely if environment variables are missing, weak, or default
     if (
-      !expectedUser ||
-      !expectedUser.trim() ||
-      !expectedHash ||
-      !expectedHash.trim() ||
       !secret ||
       secret.trim().length < 32 ||
       secret === 'fallback_secret' ||
       secret === 'change_me'
     ) {
-      console.error('[Admin Auth] Missing or unsafe ADMIN_USER, ADMIN_PASS_HASH, or JWT_SECRET configuration.');
+      console.error('[Admin Auth] Missing or unsafe JWT_SECRET configuration.');
       res.setHeader('Cache-Control', 'private, no-store');
       return res.status(500).json({
         success: false,
@@ -2024,27 +2024,80 @@ export function createExpressApp(dbEnvOverride?: {
       });
     }
 
-    const userBufA = Buffer.from(username, 'utf8');
-    const userBufB = Buffer.from(expectedUser, 'utf8');
-    const maxLen = Math.max(userBufA.length, userBufB.length);
-    const paddedA = Buffer.alloc(maxLen);
-    const paddedB = Buffer.alloc(maxLen);
-    userBufA.copy(paddedA);
-    userBufB.copy(paddedB);
-    const isUserValid = userBufA.length === userBufB.length && crypto.timingSafeEqual(paddedA, paddedB);
+    const cleanUser = username.trim();
 
-    let isPassValid = false;
-    try {
-      isPassValid = bcrypt.compareSync(password, expectedHash);
-    } catch (err) {
-      console.error('[Admin Auth] Password hash verification error:', err);
-      isPassValid = false;
+    function verifyEnvCreds(expectedU?: string, expectedH?: string): boolean {
+      if (!expectedU || !expectedU.trim() || !expectedH || !expectedH.trim()) return false;
+      const uBufA = Buffer.from(cleanUser, 'utf8');
+      const uBufB = Buffer.from(expectedU.trim(), 'utf8');
+      const maxLen = Math.max(uBufA.length, uBufB.length);
+      const paddedA = Buffer.alloc(maxLen);
+      const paddedB = Buffer.alloc(maxLen);
+      uBufA.copy(paddedA);
+      uBufB.copy(paddedB);
+      if (uBufA.length !== uBufB.length || !crypto.timingSafeEqual(paddedA, paddedB)) return false;
+      try {
+        return bcrypt.compareSync(password, expectedH.trim());
+      } catch {
+        return false;
+      }
+    }
+
+    let authenticatedRole: 'super_user' | 'admin' | 'moderator' | null = null;
+    let authenticatedUsername: string = cleanUser;
+
+    if (verifyEnvCreds(superUser, superHash)) {
+      authenticatedRole = 'super_user';
+      authenticatedUsername = superUser!.trim();
+    } else if (verifyEnvCreds(adminUser, adminHash)) {
+      authenticatedRole = 'admin';
+      authenticatedUsername = adminUser!.trim();
+    } else if (verifyEnvCreds(modUser, modHash)) {
+      authenticatedRole = 'moderator';
+      authenticatedUsername = modUser!.trim();
+    } else if (baseSupabaseUrl && (supabaseAnonKey || supabaseServiceKey)) {
+      // Check database credentials for elevated staff (super_user / admin / moderator)
+      try {
+        const authRes = await fetch(`${baseSupabaseUrl}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: supabaseAnonKey || supabaseServiceKey,
+          },
+          body: JSON.stringify({ email: cleanUser, password }),
+        });
+
+        if (authRes.ok) {
+          const authData = (await authRes.json().catch(() => null)) as any;
+          if (authData?.user?.id) {
+            const profRes = await fetch(
+              `${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authData.user.id)}&select=role,nickname`,
+              {
+                headers: {
+                  apikey: supabaseServiceKey || supabaseAnonKey,
+                  Authorization: `Bearer ${supabaseServiceKey || supabaseAnonKey}`,
+                },
+              }
+            );
+            if (profRes.ok) {
+              const profRows = (await profRes.json().catch(() => [])) as any[];
+              const prof = Array.isArray(profRows) && profRows[0];
+              if (prof && (prof.role === 'super_user' || prof.role === 'admin' || prof.role === 'moderator')) {
+                authenticatedRole = prof.role;
+                authenticatedUsername = prof.nickname || cleanUser;
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.error('[Admin Auth] Supabase staff verification error:', err);
+      }
     }
 
     res.setHeader('Cache-Control', 'private, no-store');
-    if (isUserValid && isPassValid) {
+    if (authenticatedRole) {
       loginAttemptsMap.delete(ip);
-      const token = jwt.sign({ role: 'admin', username: expectedUser }, secret, {
+      const token = jwt.sign({ role: authenticatedRole, username: authenticatedUsername }, secret, {
         expiresIn: '2h',
         algorithm: 'HS256',
         issuer: 'chatlustora-auth',
@@ -2062,8 +2115,8 @@ export function createExpressApp(dbEnvOverride?: {
       return res.json({
         success: true,
         user: {
-          username: expectedUser,
-          role: 'admin',
+          username: authenticatedUsername,
+          role: authenticatedRole,
         },
       });
     } else {

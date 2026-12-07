@@ -182,9 +182,19 @@ export const Navbar: React.FC = () => {
             {/* Member Dashboard button for logged in members */}
             {hasActiveSession && !user.isGuest ? (
               <button
-                onClick={() => handleNav('/user/dashboard')}
+                onClick={() => {
+                  if (user.role === 'super_user') {
+                    handleNav('/super-user/dashboard');
+                  } else if (user.role === 'admin') {
+                    handleNav('/admin/dashboard');
+                  } else if (user.role === 'moderator') {
+                    handleNav('/moderator/dashboard');
+                  } else {
+                    handleNav('/user/dashboard');
+                  }
+                }}
                 className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
-                title="Member Dashboard"
+                title={user.role === 'super_user' ? 'Super User Console' : user.role === 'admin' ? 'Admin Dashboard' : 'Member Dashboard'}
               >
                 <AvatarView
                   avatar={user.avatar}

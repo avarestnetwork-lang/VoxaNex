@@ -646,7 +646,7 @@ export async function verifyAdminTokenDetailed(
       return { valid: false, reason: 'Session lifetime exceeds limit.', code: 'INVALID_TOKEN' };
     }
 
-    if (payload.role !== 'admin') {
+    if (payload.role !== 'admin' && payload.role !== 'super_user' && payload.role !== 'moderator') {
       return { valid: false, reason: 'Incorrect role.', code: 'FORBIDDEN_ROLE' };
     }
 
@@ -2529,10 +2529,14 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
 
           const configUser = typeof env.ADMIN_USER === 'string' ? env.ADMIN_USER.trim() : '';
           const configHash = typeof env.ADMIN_PASS_HASH === 'string' ? env.ADMIN_PASS_HASH.trim() : '';
+          const configSuperUser = typeof env.SUPERUSER_USER === 'string' ? env.SUPERUSER_USER.trim() : (typeof env.SUPER_USER_USER === 'string' ? env.SUPER_USER_USER.trim() : '');
+          const configSuperHash = typeof env.SUPERUSER_PASS_HASH === 'string' ? env.SUPERUSER_PASS_HASH.trim() : (typeof env.SUPER_USER_PASS_HASH === 'string' ? env.SUPER_USER_PASS_HASH.trim() : '');
+          const configModUser = typeof env.MODERATOR_USER === 'string' ? env.MODERATOR_USER.trim() : '';
+          const configModHash = typeof env.MODERATOR_PASS_HASH === 'string' ? env.MODERATOR_PASS_HASH.trim() : '';
           const jwtSecret = typeof env.JWT_SECRET === 'string' ? env.JWT_SECRET : '';
 
-          if (!configUser || !configHash || !jwtSecret || jwtSecret.trim().length < 32) {
-            console.error('[Admin] Missing or weak server-side credentials configuration.');
+          if (!jwtSecret || jwtSecret.trim().length < 32) {
+            console.error('[Admin] Missing or weak server-side JWT_SECRET configuration.');
             return jsonResponse({ success: false, error: 'Authentication unavailable.' }, 503, adminNoStoreHeaders());
           }
 
@@ -2544,16 +2548,86 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             );
           }
 
-          // Constant-time username comparison + unconditional bcrypt verification to prevent timing oracle
-          const isUserValid = constantTimeEqual(username.trim(), configUser);
-          let isPassValid = false;
-          try {
-            isPassValid = await bcrypt.compare(password, configHash);
-          } catch (err) {
-            console.error('[Admin] Password comparison error:', err);
+          const cleanUser = username.trim();
+          let matchedRole: 'super_user' | 'admin' | 'moderator' | null = null;
+          let matchedUser: string = cleanUser;
+
+          // 1. Check Super User env credentials
+          if (configSuperUser && configSuperHash && constantTimeEqual(cleanUser, configSuperUser)) {
+            try {
+              if (await bcrypt.compare(password, configSuperHash)) {
+                matchedRole = 'super_user';
+                matchedUser = configSuperUser;
+              }
+            } catch (err) {
+              console.error('[Admin] Super user password comparison error:', err);
+            }
           }
 
-          if (!isUserValid || !isPassValid) {
+          // 2. Check Admin env credentials
+          if (!matchedRole && configUser && configHash && constantTimeEqual(cleanUser, configUser)) {
+            try {
+              if (await bcrypt.compare(password, configHash)) {
+                matchedRole = 'admin';
+                matchedUser = configUser;
+              }
+            } catch (err) {
+              console.error('[Admin] Admin password comparison error:', err);
+            }
+          }
+
+          // 3. Check Moderator env credentials
+          if (!matchedRole && configModUser && configModHash && constantTimeEqual(cleanUser, configModUser)) {
+            try {
+              if (await bcrypt.compare(password, configModHash)) {
+                matchedRole = 'moderator';
+                matchedUser = configModUser;
+              }
+            } catch (err) {
+              console.error('[Admin] Moderator password comparison error:', err);
+            }
+          }
+
+          // 4. Check Database / Supabase accounts for elevated staff (super_user / admin / moderator)
+          if (!matchedRole && baseSupabaseUrl && (supabaseAnonKey || supabaseServiceKey)) {
+            try {
+              const authRes = await fetch(`${baseSupabaseUrl}/auth/v1/token?grant_type=password`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  apikey: supabaseAnonKey || supabaseServiceKey,
+                },
+                body: JSON.stringify({ email: cleanUser, password }),
+              });
+
+              if (authRes.ok) {
+                const authData: any = await authRes.json().catch(() => null);
+                if (authData?.user?.id) {
+                  const profRes = await fetch(
+                    `${baseSupabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authData.user.id)}&select=role,nickname`,
+                    {
+                      headers: {
+                        apikey: supabaseServiceKey || supabaseAnonKey,
+                        Authorization: `Bearer ${supabaseServiceKey || supabaseAnonKey}`,
+                      },
+                    }
+                  );
+                  if (profRes.ok) {
+                    const profRows: any = await profRes.json().catch(() => []);
+                    const prof = Array.isArray(profRows) && profRows[0];
+                    if (prof && (prof.role === 'super_user' || prof.role === 'admin' || prof.role === 'moderator')) {
+                      matchedRole = prof.role;
+                      matchedUser = prof.nickname || cleanUser;
+                    }
+                  }
+                }
+              }
+            } catch (err) {
+              console.error('[Admin] Supabase staff login verification error:', err);
+            }
+          }
+
+          if (!matchedRole) {
             const current = adminLoginAttempts.get(ip) || { attempts: 0, windowStart: now };
             adminLoginAttempts.set(ip, {
               attempts: current.attempts + 1,
@@ -2567,8 +2641,8 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
 
           const sessionDuration = 8 * 60 * 60 * 1000; // 8 hours
           const payload = {
-            sub: configUser,
-            role: 'admin',
+            sub: matchedUser,
+            role: matchedRole,
             iat: now,
             exp: now + sessionDuration,
           };
@@ -2576,7 +2650,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           const token = await signAdminToken(payload, jwtSecret);
           const cookie = `admin_token=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${8 * 3600}`;
 
-          return jsonResponse({ success: true }, 200, adminNoStoreHeaders({ 'Set-Cookie': cookie }));
+          return jsonResponse({ success: true, user: { username: matchedUser, role: matchedRole } }, 200, adminNoStoreHeaders({ 'Set-Cookie': cookie }));
         } catch {
           return jsonResponse({ success: false, error: 'Internal error.' }, 500, adminNoStoreHeaders());
         }
@@ -2604,7 +2678,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             success: true,
             user: {
               username: verify.payload.sub,
-              role: 'admin',
+              role: verify.payload.role || 'admin',
               sessionStatus: 'active',
               issuedAt: verify.payload.iat ? new Date(verify.payload.iat).toISOString() : undefined,
               expiresAt: verify.payload.exp ? new Date(verify.payload.exp).toISOString() : undefined,
@@ -2710,6 +2784,20 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           details
         );
       };
+
+      // Strict Super User governance authorization check
+      if (
+        normalizedAdminPath === '/api/admin/super-users' ||
+        normalizedAdminPath.startsWith('/api/admin/super-users/')
+      ) {
+        if (adminAuth.payload?.role !== 'super_user') {
+          return jsonResponse(
+            { success: false, error: 'Forbidden: Super User privilege required.' },
+            403,
+            adminNoStoreHeaders()
+          );
+        }
+      }
 
       // Delegate Control Center Governance Routes (Overview, Health, Members, Moderators, Super Users, Broadcasts, Immutable Audit Logs)
       const governanceRes = await handleWorkerAdminGovernanceRoute(request, url, normalizedAdminPath, {

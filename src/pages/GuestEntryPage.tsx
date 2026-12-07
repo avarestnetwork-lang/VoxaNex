@@ -188,8 +188,9 @@ export const GuestEntryPage: React.FC = () => {
     e.preventDefault();
     setAccountError(null);
 
-    if (!email || !password) {
-      setAccountError(language === 'bn' ? 'ইমেইল ও পাসওয়ার্ড দিন।' : 'Please provide email and password.');
+    const identifier = email.trim();
+    if (!identifier || !password) {
+      setAccountError(language === 'bn' ? 'ইমেইল বা ইউজারনেম ও পাসওয়ার্ড দিন।' : 'Please provide email or username and password.');
       return;
     }
 
@@ -240,7 +241,7 @@ export const GuestEntryPage: React.FC = () => {
     setAccountNotice(null);
     try {
       if (activeTab === 'register') {
-        const res = await registerWithAccount(email, password, accountNickname.trim(), gender, adultConfirmed);
+        const res = await registerWithAccount(identifier, password, accountNickname.trim(), gender, adultConfirmed);
         if (!res.success) {
           setAccountError(res.error || 'Registration failed');
           setLoading(false);
@@ -263,35 +264,114 @@ export const GuestEntryPage: React.FC = () => {
         if (adultConfirmed) {
           verify18();
         }
-      } else {
-        const res = await loginWithAccount(email, password);
-        if (!res.success) {
-          setAccountError(res.error || 'Authentication failed');
-          setLoading(false);
-          return;
+
+        setLoading(false);
+        if (targetRoomSlug) {
+          navigate('/chat', { roomId: targetRoom?.slug || targetRoomSlug });
+        } else {
+          navigate('/user/dashboard');
+        }
+        return;
+      }
+
+      // ACTIVE TAB: 'login' (UNIFIED LOGIN FOR ALL ROLES)
+      // Phase 1: Check if credentials correspond to a staff session (Super User, Admin, Moderator)
+      let staffVerifiedRole: 'super_user' | 'admin' | 'moderator' | null = null;
+      try {
+        const staffRes = await fetch('/api/admin/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: identifier,
+            password,
+          }),
+        });
+
+        if (staffRes.ok) {
+          const staffData = (await staffRes.json().catch(() => ({}))) as {
+            success?: boolean;
+            user?: { role?: string; username?: string };
+          };
+
+          if (staffData.success) {
+            // Verify session via /api/admin/me for server-enforced authority
+            const meRes = await fetch('/api/admin/me', {
+              credentials: 'same-origin',
+              cache: 'no-store',
+            });
+            const meData = (await meRes.json().catch(() => ({}))) as {
+              success?: boolean;
+              user?: { role?: string; username?: string };
+            };
+
+            const candidateRole = meData.user?.role || staffData.user?.role;
+            if (candidateRole === 'super_user' || candidateRole === 'admin' || candidateRole === 'moderator') {
+              staffVerifiedRole = candidateRole;
+            }
+          }
+        }
+      } catch (staffErr) {
+        // Non-staff or network edge error; fall through to standard member authentication
+      }
+
+      // If staff role was verified, execute role-based redirection to the appropriate separated dashboard
+      if (staffVerifiedRole) {
+        if (identifier.includes('@')) {
+          loginWithAccount(identifier, password).catch(() => {});
         }
 
-        if (adultConfirmed) {
-          if (confirmAgeDeclaration) {
-            const confirmRes = await confirmAgeDeclaration(true);
-            if (!confirmRes.success) {
-              setAccountError(
-                confirmRes.error ||
-                  (language === 'bn'
-                    ? '১৮+ বয়স নিশ্চিতকরণ সংরক্ষণ করতে ব্যর্থ হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
-                    : 'Failed to save 18+ age declaration. Please try again.')
-              );
-              setLoading(false);
-              return;
-            }
-          } else {
-            verify18();
+        setLoading(false);
+        setPassword('');
+        if (staffVerifiedRole === 'super_user') {
+          navigate('/super-user/dashboard');
+        } else if (staffVerifiedRole === 'admin') {
+          navigate('/admin/dashboard');
+        } else {
+          navigate('/moderator/dashboard');
+        }
+        return;
+      }
+
+      // Phase 2: Standard Member / User Login via Supabase
+      const res = await loginWithAccount(identifier, password);
+      if (!res.success) {
+        setAccountError(res.error || 'Authentication failed. Please verify your credentials.');
+        setLoading(false);
+        return;
+      }
+
+      if (adultConfirmed) {
+        if (confirmAgeDeclaration) {
+          const confirmRes = await confirmAgeDeclaration(true);
+          if (!confirmRes.success) {
+            setAccountError(
+              confirmRes.error ||
+                (language === 'bn'
+                  ? '১৮+ বয়স নিশ্চিতকরণ সংরক্ষণ করতে ব্যর্থ হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+                  : 'Failed to save 18+ age declaration. Please try again.')
+            );
+            setLoading(false);
+            return;
           }
+        } else {
+          verify18();
         }
       }
 
       setLoading(false);
-      if (targetRoomSlug) {
+      setPassword('');
+
+      // Phase 3: Inspect authenticated user's server-verified profile role
+      const memberRole = res.user?.role;
+      if (memberRole === 'super_user') {
+        navigate('/super-user/dashboard');
+      } else if (memberRole === 'admin') {
+        navigate('/admin/dashboard');
+      } else if (memberRole === 'moderator') {
+        navigate('/moderator/dashboard');
+      } else if (targetRoomSlug) {
         navigate('/chat', { roomId: targetRoom?.slug || targetRoomSlug });
       } else {
         navigate('/user/dashboard');
@@ -900,7 +980,9 @@ export const GuestEntryPage: React.FC = () => {
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider">
-                  Email Address
+                  {activeTab === 'login'
+                    ? (language === 'bn' ? 'ইমেইল বা ইউজারনেম' : 'Email Address or Username')
+                    : (language === 'bn' ? 'ইমেইল অ্যাড্রেস' : 'Email Address')}
                 </label>
                 {activeTab === 'login' && (
                   <button
@@ -919,11 +1001,16 @@ export const GuestEntryPage: React.FC = () => {
               <div className="relative">
                 <Mail className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
                 <input
-                  type="email"
+                  type={activeTab === 'login' ? 'text' : 'email'}
+                  autoComplete="username"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@example.com"
+                  placeholder={
+                    activeTab === 'login'
+                      ? (language === 'bn' ? 'name@example.com অথবা ইউজারনেম' : 'name@example.com or username')
+                      : 'name@example.com'
+                  }
                   className="w-full bg-[#101728] border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-white focus:outline-none focus:border-violet-500"
                 />
               </div>

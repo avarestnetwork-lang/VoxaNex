@@ -24,7 +24,7 @@ interface AuthContextType {
   setAvatar: (avatar: string) => Promise<{ success: boolean; error?: string }>;
   uploadAvatar: (file: File) => Promise<{ success: boolean; error?: string }>;
   loginGuest: (nickname?: string, lang?: AppLanguage, gender?: string, ageDeclarationAccepted?: boolean) => Promise<{ success: boolean; error?: string }>;
-  loginWithAccount: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  loginWithAccount: (email: string, password: string) => Promise<{ success: boolean; error?: string; user?: UserProfile }>;
   registerWithAccount: (
     email: string,
     password: string,
@@ -584,7 +584,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const loginWithAccount = async (email: string, password: string) => {
+  const loginWithAccount = async (email: string, password: string): Promise<{ success: boolean; error?: string; user?: UserProfile }> => {
     isRecoveryModeRef.current = false;
     const res = await authService.login(email, password);
     if (res.success && res.user) {
@@ -592,7 +592,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       latestUserRef.current = res.user;
       setUser(res.user);
       setHasActiveSession(true);
-      return { success: true };
+      return { success: true, user: res.user };
     }
     return { success: false, error: res.error || 'Authentication failed' };
   };

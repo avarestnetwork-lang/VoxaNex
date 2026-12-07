@@ -32,13 +32,23 @@ export const AdminLoginPage: React.FC = () => {
         }),
       });
 
-      const data = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        user?: { username?: string; role?: string };
+      };
       setPassword('');
 
       if (!res.ok || !data.success) {
         setError(data.error || 'Authentication failed. Invalid administrator credentials.');
       } else {
-        navigate('/admin/overview');
+        if (data.user?.role === 'super_user') {
+          navigate('/super-user/dashboard');
+        } else if (data.user?.role === 'moderator') {
+          navigate('/moderator/dashboard');
+        } else {
+          navigate('/admin/dashboard');
+        }
       }
     } catch {
       setPassword('');
@@ -128,9 +138,18 @@ export const AdminLoginPage: React.FC = () => {
           </button>
         </form>
 
-        <div className="pt-4 border-t border-slate-800/80 text-[11px] text-slate-500 flex items-center gap-2">
-          <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-          <span>HttpOnly strict session cookies with cryptographic HMAC verification</span>
+        <div className="pt-4 border-t border-slate-800/80 flex flex-col items-center gap-2 text-[11px] text-slate-500">
+          <div className="flex items-center gap-2">
+            <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            <span>HttpOnly strict session cookies with cryptographic HMAC verification</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/user/login')}
+            className="text-violet-400 hover:text-violet-300 hover:underline pt-1 cursor-pointer transition-colors"
+          >
+            Looking for public or member login? Go to Unified User Login
+          </button>
         </div>
       </div>
     </div>

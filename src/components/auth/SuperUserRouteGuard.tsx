@@ -46,16 +46,20 @@ export const SuperUserRouteGuard: React.FC<SuperUserRouteGuardProps> = ({ childr
               expiresAt: data.user.expiresAt,
             });
             setAuthorized(true);
+          } else if (data.success && data.user?.role === 'admin') {
+            setAuthorized(false);
+            setAdminUser(null);
+            setErrorMsg('This secure governance console requires verified Super User platform authority. Standard Administrator sessions are restricted.');
           } else {
             setAuthorized(false);
             setAdminUser(null);
-            navigate('/admin/login');
+            navigate('/user/login');
           }
         } else {
           setAuthorized(false);
           setAdminUser(null);
           if (res.status === 401 || res.status === 403) {
-            navigate('/admin/login');
+            navigate('/user/login');
           } else {
             setErrorMsg('Unable to verify Super User session.');
           }
@@ -116,7 +120,7 @@ export const SuperUserRouteGuard: React.FC<SuperUserRouteGuardProps> = ({ childr
             </button>
             <button
               type="button"
-              onClick={() => navigate('/admin/login')}
+              onClick={() => navigate('/user/login')}
               className="px-4 py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-semibold text-xs rounded-lg transition-colors cursor-pointer"
             >
               Sign In

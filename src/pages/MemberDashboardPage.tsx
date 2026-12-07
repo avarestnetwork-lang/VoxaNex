@@ -1192,6 +1192,41 @@ export const MemberDashboardPage: React.FC = () => {
         })}
       </nav>
 
+      {/* Elevated Role Console Access Banner */}
+      {user.role && (user.role as string) !== 'user' && (
+        <div className="p-3.5 rounded-xl bg-violet-950/40 border border-violet-800/60 text-xs text-violet-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Shield className="w-4 h-4 text-violet-400 shrink-0" />
+            <span className="font-medium">
+              {user.role === 'super_user'
+                ? 'Super User Governance Authority Active'
+                : user.role === 'admin'
+                ? 'Administrator Authority Active'
+                : 'Staff Moderator Authority Active'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              navigate(
+                user.role === 'super_user'
+                  ? '/super-user/dashboard'
+                  : user.role === 'admin'
+                  ? '/admin/dashboard'
+                  : '/moderator/dashboard'
+              )
+            }
+            className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold text-xs transition-colors shrink-0 cursor-pointer"
+          >
+            {user.role === 'super_user'
+              ? 'Super User Console'
+              : user.role === 'admin'
+              ? 'Admin Console'
+              : 'Moderator Console'}
+          </button>
+        </div>
+      )}
+
       {/* Global Feedback Banners */}
       {saveSuccess && (
         <div
