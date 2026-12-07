@@ -52,6 +52,13 @@ import {
   handlePublicVideoPlatformRoute,
 } from './lib/videoPlatformApi';
 import type { VideoR2Binding } from './lib/videoR2';
+import {
+  listDurableConnections,
+  createDurableConnectionRequest,
+  respondDurableConnectionRequest,
+  deleteDurableConnection,
+  getSanitizedProfilePreview,
+} from './utils/connectionsPersistence';
 
 /**
  * ChatLustora Cloudflare Workers Edge Entrypoint
@@ -9376,6 +9383,226 @@ async function authorizeConversationAccess(
       } catch (err: any) {
         return jsonResponse({ success: false, error: err?.message || 'Malformed viewer leave request.' }, 400);
       }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6D. DURABLE FRIEND CONNECTIONS & PRIVACY-SAFE PROFILE PREVIEW ROUTES
+    // -------------------------------------------------------------------------
+    const normalizedConnPath = url.pathname.replace(/\/+$/, '');
+
+    if (normalizedConnPath === '/api/connections' && request.method === 'GET') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) {
+        return authResult.errorResponse;
+      }
+      if (authResult.isGuestCaller) {
+        return jsonResponse({
+          success: false,
+          error: 'Forbidden: Friend connections are restricted to registered members. Please login or register.',
+        }, 403);
+      }
+
+      const standingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        false,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (standingBlock) return standingBlock;
+
+      const requestedUserId = url.searchParams.get('userId');
+      if (requestedUserId && requestedUserId !== authResult.verifiedUserId) {
+        return jsonResponse({
+          success: false,
+          error: 'Forbidden: Cannot inspect connections belonging to another user.',
+        }, 403);
+      }
+
+      const result = await listDurableConnections(authResult.verifiedUserId, {
+        supabaseUrl: baseSupabaseUrl,
+        supabaseServiceKey,
+      });
+      return jsonResponse(result.body, result.status);
+    }
+
+    if (normalizedConnPath === '/api/connections/request' && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) {
+        return authResult.errorResponse;
+      }
+      if (authResult.isGuestCaller) {
+        return jsonResponse({
+          success: false,
+          error: 'Forbidden: Guests cannot send friend requests. Please login or register to add friends.',
+        }, 403);
+      }
+
+      const standingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        false,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (standingBlock) return standingBlock;
+
+      try {
+        const body: any = await request.json().catch(() => ({}));
+        if (body?.requesterId && body.requesterId !== authResult.verifiedUserId) {
+          return jsonResponse({
+            success: false,
+            error: 'Forbidden: Requester identity mismatch.',
+          }, 403);
+        }
+
+        const result = await createDurableConnectionRequest(
+          authResult.verifiedUserId,
+          body?.recipientId,
+          { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }
+        );
+        return jsonResponse(result.body, result.status);
+      } catch {
+        return jsonResponse({ success: false, error: 'Malformed friend request payload.' }, 400);
+      }
+    }
+
+    const connRespondMatch = normalizedConnPath.match(/^\/api\/connections\/([^/]+)\/respond$/);
+    if (connRespondMatch && request.method === 'POST') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) {
+        return authResult.errorResponse;
+      }
+      if (authResult.isGuestCaller) {
+        return jsonResponse({
+          success: false,
+          error: 'Forbidden: Guests cannot respond to friend requests.',
+        }, 403);
+      }
+
+      const standingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        false,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (standingBlock) return standingBlock;
+
+      try {
+        const connectionId = safeDecodeURIComponent(connRespondMatch[1]);
+        const body: any = await request.json().catch(() => ({}));
+        if (body?.recipientId && body.recipientId !== authResult.verifiedUserId) {
+          return jsonResponse({
+            success: false,
+            error: 'Forbidden: Recipient identity mismatch.',
+          }, 403);
+        }
+
+        const accept =
+          typeof body?.accept === 'boolean'
+            ? body.accept
+            : body?.action === 'accept'
+            ? true
+            : body?.action === 'reject' || body?.action === 'decline'
+            ? false
+            : null;
+
+        if (accept === null) {
+          return jsonResponse({ success: false, error: 'Bad Request: accept boolean is required.' }, 400);
+        }
+
+        const result = await respondDurableConnectionRequest(
+          authResult.verifiedUserId,
+          connectionId,
+          accept,
+          { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }
+        );
+        return jsonResponse(result.body, result.status);
+      } catch {
+        return jsonResponse({ success: false, error: 'Malformed connection response payload.' }, 400);
+      }
+    }
+
+    const connDeleteMatch = normalizedConnPath.match(/^\/api\/connections\/([^/]+)(?:\/cancel)?$/);
+    if (
+      connDeleteMatch &&
+      (request.method === 'DELETE' || (request.method === 'POST' && normalizedConnPath.endsWith('/cancel')))
+    ) {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) {
+        return authResult.errorResponse;
+      }
+      if (authResult.isGuestCaller) {
+        return jsonResponse({
+          success: false,
+          error: 'Forbidden: Guests cannot manage friend connections.',
+        }, 403);
+      }
+
+      const standingBlock = await enforceActiveAccountStanding(
+        authResult.verifiedUserId,
+        false,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+        'all'
+      );
+      if (standingBlock) return standingBlock;
+
+      const connectionId = safeDecodeURIComponent(connDeleteMatch[1]);
+      const result = await deleteDurableConnection(authResult.verifiedUserId, connectionId, {
+        supabaseUrl: baseSupabaseUrl,
+        supabaseServiceKey,
+      });
+      return jsonResponse(result.body, result.status);
+    }
+
+    const profilePreviewMatch = normalizedConnPath.match(/^\/api\/profiles\/([^/]+)\/preview$/);
+    if (profilePreviewMatch && request.method === 'GET') {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) {
+        return authResult.errorResponse;
+      }
+
+      const targetUserId = safeDecodeURIComponent(profilePreviewMatch[1]);
+      const result = await getSanitizedProfilePreview(
+        authResult.verifiedUserId,
+        authResult.isGuestCaller,
+        targetUserId,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey }
+      );
+      return jsonResponse(result.body, result.status);
     }
 
     // -------------------------------------------------------------------------

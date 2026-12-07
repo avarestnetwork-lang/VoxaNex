@@ -8,6 +8,8 @@ import { Modal } from '../components/ui/Modal';
 import { SEOHead } from '../components/common/SEOHead';
 import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
 import { AvatarView } from '../components/common/AvatarView';
+import { UserProfileModal, UserProfileModalMember } from '../components/chat/UserProfileModal';
+import { resolveConnectionState } from '../utils/profilePrivacy';
 import { BlockedUserEntry, UserConnection } from '../types';
 import {
   User,
@@ -38,6 +40,10 @@ import {
   Edit3,
   Image as ImageIcon,
   X,
+  Check,
+  Clock,
+  UserCheck,
+  UserMinus,
 } from 'lucide-react';
 
 const INTERESTS_OPTIONS = [
@@ -135,6 +141,10 @@ export const MemberDashboardPage: React.FC = () => {
   const [connections, setConnections] = useState<UserConnection[]>([]);
   const [loadingSocialData, setLoadingSocialData] = useState(false);
   const [socialDataError, setSocialDataError] = useState<string | null>(null);
+  const [connectionActionMsg, setConnectionActionMsg] = useState<string | null>(null);
+  const [connectionActionError, setConnectionActionError] = useState<string | null>(null);
+  const [connectionBusyId, setConnectionBusyId] = useState<string | null>(null);
+  const [profileModalMember, setProfileModalMember] = useState<UserProfileModalMember | null>(null);
   const [newBlockUsername, setNewBlockUsername] = useState('');
   const [blockActionMsg, setBlockActionMsg] = useState<string | null>(null);
   const [blockSubmitting, setBlockSubmitting] = useState(false);
@@ -197,12 +207,27 @@ export const MemberDashboardPage: React.FC = () => {
     setLoadingSocialData(true);
     setSocialDataError(null);
     try {
-      const [blocks, conns] = await Promise.all([
+      const [blocks, connsRes] = await Promise.all([
         safetyService.getBlockedUsers(user.id),
-        safetyService.getConnections(user.id),
+        user.isGuest
+          ? Promise.resolve({
+              success: true,
+              connections: [] as UserConnection[],
+              error: undefined as string | undefined,
+            })
+          : safetyService.getConnectionsDetailed(),
       ]);
       setBlockedUsers(Array.isArray(blocks) ? blocks : []);
-      setConnections(Array.isArray(conns) ? conns : []);
+      if (!connsRes.success) {
+        setSocialDataError(
+          connsRes.error ||
+            (language === 'bn'
+              ? 'সংযোগ এবং ব্লক তালিকা লোড করতে সমস্যা হয়েছে।'
+              : 'Unable to load your connections right now.')
+        );
+      } else {
+        setConnections(Array.isArray(connsRes.connections) ? connsRes.connections : []);
+      }
     } catch {
       setSocialDataError(
         language === 'bn'
@@ -212,7 +237,7 @@ export const MemberDashboardPage: React.FC = () => {
     } finally {
       setLoadingSocialData(false);
     }
-  }, [user.id, hasActiveSession, language]);
+  }, [user.id, user.isGuest, hasActiveSession, language]);
 
   useEffect(() => {
     loadBlockedAndConnections();
@@ -668,6 +693,89 @@ export const MemberDashboardPage: React.FC = () => {
   const accountTypeText = user.isGuest ? 'Guest Session' : 'Registered Member';
   const isMemberOnlyLocked = (perm: 'VOICE_VIDEO' | 'ACCOUNT_SETTINGS') => !hasPermission(perm);
 
+  const acceptedConnections = connections.filter((c) => c.status === 'accepted');
+  const incomingRequests = connections.filter(
+    (c) => c.status === 'pending' && c.recipientId === user.id
+  );
+  const sentRequests = connections.filter(
+    (c) => c.status === 'pending' && c.requesterId === user.id
+  );
+
+  const handleRespondConnectionRequest = async (connectionId: string, accept: boolean, partnerName: string) => {
+    if (connectionBusyId) return;
+    setConnectionBusyId(connectionId);
+    setConnectionActionError(null);
+    setConnectionActionMsg(null);
+    try {
+      const res = await safetyService.respondConnectionDetailed(connectionId, accept);
+      if (!res.success) {
+        setConnectionActionError(res.error || 'Failed to update friend request.');
+        return;
+      }
+      await loadBlockedAndConnections();
+      setConnectionActionMsg(
+        accept
+          ? `Accepted friend request from ${partnerName}.`
+          : `Declined friend request from ${partnerName}.`
+      );
+    } finally {
+      setConnectionBusyId(null);
+    }
+  };
+
+  const handleCancelOrRemoveConnection = async (
+    connectionId: string,
+    mode: 'cancel' | 'remove',
+    partnerName: string
+  ) => {
+    if (connectionBusyId) return;
+    setConnectionBusyId(connectionId);
+    setConnectionActionError(null);
+    setConnectionActionMsg(null);
+    try {
+      const res = await safetyService.cancelOrRemoveConnection(connectionId);
+      if (!res.success) {
+        setConnectionActionError(res.error || 'Failed to update friend connection.');
+        return;
+      }
+      setConnections((prev) => prev.filter((c) => c.id !== connectionId));
+      await loadBlockedAndConnections();
+      setConnectionActionMsg(
+        mode === 'cancel'
+          ? `Cancelled friend request to ${partnerName}.`
+          : `Removed ${partnerName} from your friends list.`
+      );
+    } finally {
+      setConnectionBusyId(null);
+    }
+  };
+
+  const handleOpenConnectionProfile = async (partner: {
+    id: string;
+    nickname: string;
+    avatar: string;
+    gender?: string;
+  }) => {
+    setConnectionActionError(null);
+    setProfileModalMember({
+      id: partner.id,
+      nickname: partner.nickname,
+      avatar: partner.avatar,
+      gender: partner.gender,
+      isGuest: false,
+    });
+    const res = await safetyService.getParticipantProfilePreview(partner.id);
+    if (res.success && res.profile) {
+      setProfileModalMember((prev) => {
+        if (!prev || prev.id !== partner.id) return prev;
+        return {
+          ...prev,
+          ...res.profile,
+        };
+      });
+    }
+  };
+
   const visibleTabs = [
     {
       id: 'overview' as const,
@@ -695,7 +803,7 @@ export const MemberDashboardPage: React.FC = () => {
       label: language === 'bn' ? 'বন্ধু সংযোগ' : 'Connections',
       icon: Users,
       permission: 'ACCOUNT_SETTINGS' as const,
-      count: connections.length,
+      count: acceptedConnections.length + incomingRequests.length,
     },
     {
       id: 'data' as const,
@@ -1345,8 +1453,13 @@ export const MemberDashboardPage: React.FC = () => {
                         className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200/80 dark:border-slate-800 text-left hover:border-slate-300 dark:hover:border-slate-700 transition-colors cursor-pointer"
                       >
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">Connections</div>
-                        <div className="text-xl font-black text-slate-900 dark:text-white tabular-nums mt-0.5">
-                          {connections.length}
+                        <div className="text-xl font-black text-slate-900 dark:text-white tabular-nums mt-0.5 flex items-baseline gap-2">
+                          <span>{acceptedConnections.length}</span>
+                          {incomingRequests.length > 0 && (
+                            <span className="text-[11px] font-semibold text-amber-500">
+                              +{incomingRequests.length} req
+                            </span>
+                          )}
                         </div>
                       </button>
 
@@ -1362,13 +1475,13 @@ export const MemberDashboardPage: React.FC = () => {
                       </button>
                     </div>
 
-                    {connections.length > 0 ? (
+                    {acceptedConnections.length > 0 ? (
                       <div className="space-y-2">
                         <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                           Recent Connections
                         </div>
                         <div className="space-y-2">
-                          {connections.slice(0, 3).map((c) => {
+                          {acceptedConnections.slice(0, 3).map((c) => {
                             const partnerName = c.requesterId === user.id ? c.recipientNickname : c.requesterNickname;
                             const partnerAvatar = c.requesterId === user.id ? c.recipientAvatar : c.requesterAvatar;
                             const partnerId = c.requesterId === user.id ? c.recipientId : c.requesterId;
@@ -1401,7 +1514,9 @@ export const MemberDashboardPage: React.FC = () => {
                       </div>
                     ) : (
                       <div className="text-xs text-slate-500 dark:text-slate-400">
-                        No connections yet — say hello in Public Rooms to connect with members.
+                        {incomingRequests.length > 0
+                          ? `You have ${incomingRequests.length} incoming friend request(s) waiting in Connections.`
+                          : 'No connections yet — say hello in Public Rooms to connect with members.'}
                       </div>
                     )}
                   </div>
@@ -1684,20 +1799,66 @@ export const MemberDashboardPage: React.FC = () => {
       {/* Tab 4: Connections */}
       {activeTab === 'connections' && (
         <div className="bg-white dark:bg-[#0d1322] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
-          <div className="border-b border-slate-100 dark:border-slate-800 pb-4 flex items-center justify-between gap-3">
+          <div className="border-b border-slate-100 dark:border-slate-800 pb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-bold text-slate-900 dark:text-white">Friend & Peer Connections</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Mutually accepted connections can always initiate direct messages and view when you are online.
+                Manage incoming friend requests, accepted friends, and pending sent requests.
               </p>
             </div>
-            <Button type="button" variant="secondary" size="sm" onClick={() => navigate('/rooms')}>
-              Explore Rooms
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={loadBlockedAndConnections}
+                disabled={loadingSocialData}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 mr-1 ${loadingSocialData ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </Button>
+              <Button type="button" variant="secondary" size="sm" onClick={() => navigate('/rooms')}>
+                Explore Rooms
+              </Button>
+            </div>
           </div>
 
+          {connectionActionMsg && (
+            <div
+              role="status"
+              className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2"
+            >
+              <span>{connectionActionMsg}</span>
+              <button
+                type="button"
+                onClick={() => setConnectionActionMsg(null)}
+                className="text-emerald-600 dark:text-emerald-300 cursor-pointer"
+                aria-label="Dismiss status"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {connectionActionError && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2"
+            >
+              <span>{connectionActionError}</span>
+              <button
+                type="button"
+                onClick={() => setConnectionActionError(null)}
+                className="text-rose-600 dark:text-rose-300 cursor-pointer"
+                aria-label="Dismiss error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {loadingSocialData ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" aria-label="Loading connections">
               <div className="h-16 rounded-2xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
               <div className="h-16 rounded-2xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
             </div>
@@ -1708,46 +1869,234 @@ export const MemberDashboardPage: React.FC = () => {
                 Retry
               </Button>
             </div>
-          ) : connections.length === 0 ? (
+          ) : incomingRequests.length === 0 && acceptedConnections.length === 0 && sentRequests.length === 0 ? (
             <div className="text-center py-8 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl space-y-2">
               <Users className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
               <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                No connections yet. Meet people in public chat rooms!
+                No friend connections or requests yet. Meet people in public chat rooms!
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {connections.map((c) => {
-                const partnerName = c.requesterId === user.id ? c.recipientNickname : c.requesterNickname;
-                const partnerAvatar = c.requesterId === user.id ? c.recipientAvatar : c.requesterAvatar;
-                const partnerId = c.requesterId === user.id ? c.recipientId : c.requesterId;
-                return (
-                  <div
-                    key={c.id}
-                    className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <AvatarView
-                        avatar={partnerAvatar}
-                        nickname={partnerName}
-                        className="w-10 h-10 rounded-xl text-base shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{partnerName}</div>
-                        <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">Connected</div>
-                      </div>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => navigate('/messages', { partnerId })}
-                    >
-                      <MessageSquare className="w-3.5 h-3.5 mr-1" />
-                      <span>Chat</span>
-                    </Button>
+            <div className="space-y-6">
+              {/* Incoming Friend Requests */}
+              {incomingRequests.length > 0 && (
+                <section className="space-y-3" aria-label="Incoming friend requests">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400 flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>Incoming Requests ({incomingRequests.length})</span>
+                    </h3>
                   </div>
-                );
-              })}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {incomingRequests.map((c) => {
+                      const isBusy = connectionBusyId === c.id;
+                      return (
+                        <div
+                          key={c.id}
+                          className="p-3.5 rounded-2xl bg-cyan-50/50 dark:bg-cyan-950/20 border border-cyan-200 dark:border-cyan-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <AvatarView
+                              avatar={c.requesterAvatar}
+                              nickname={c.requesterNickname}
+                              className="w-10 h-10 rounded-xl text-base shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {c.requesterNickname}
+                              </div>
+                              <div className="text-[11px] text-cyan-700 dark:text-cyan-300 font-medium">
+                                Incoming friend request
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() =>
+                                void handleOpenConnectionProfile({
+                                  id: c.requesterId,
+                                  nickname: c.requesterNickname,
+                                  avatar: c.requesterAvatar,
+                                  gender: c.requesterGender,
+                                })
+                              }
+                            >
+                              Profile
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="primary"
+                              size="sm"
+                              disabled={isBusy || Boolean(connectionBusyId)}
+                              onClick={() => void handleRespondConnectionRequest(c.id, true, c.requesterNickname)}
+                            >
+                              <Check className="w-3.5 h-3.5 mr-1" />
+                              <span>{isBusy ? 'Saving...' : 'Accept'}</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={isBusy || Boolean(connectionBusyId)}
+                              onClick={() => void handleRespondConnectionRequest(c.id, false, c.requesterNickname)}
+                            >
+                              <X className="w-3.5 h-3.5 mr-1" />
+                              <span>Reject</span>
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Accepted Friends */}
+              <section className="space-y-3" aria-label="Accepted friends">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <UserCheck className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>Friends ({acceptedConnections.length})</span>
+                </h3>
+                {acceptedConnections.length === 0 ? (
+                  <div className="p-4 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                    No accepted friends yet.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {acceptedConnections.map((c) => {
+                      const isRequester = c.requesterId === user.id;
+                      const partnerName = isRequester ? c.recipientNickname : c.requesterNickname;
+                      const partnerAvatar = isRequester ? c.recipientAvatar : c.requesterAvatar;
+                      const partnerId = isRequester ? c.recipientId : c.requesterId;
+                      const partnerGender = isRequester ? c.recipientGender : c.requesterGender;
+                      const isBusy = connectionBusyId === c.id;
+                      return (
+                        <div
+                          key={c.id}
+                          className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#131b2e] border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <AvatarView
+                              avatar={partnerAvatar}
+                              nickname={partnerName}
+                              className="w-10 h-10 rounded-xl text-base shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{partnerName}</div>
+                              <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">Friends</div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() =>
+                                void handleOpenConnectionProfile({
+                                  id: partnerId,
+                                  nickname: partnerName,
+                                  avatar: partnerAvatar,
+                                  gender: partnerGender,
+                                })
+                              }
+                            >
+                              Profile
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => navigate('/messages', { partnerId })}
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 mr-1" />
+                              <span>Message</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={isBusy || Boolean(connectionBusyId)}
+                              onClick={() => void handleCancelOrRemoveConnection(c.id, 'remove', partnerName)}
+                              className="text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-900/60"
+                              title="Remove friend connection"
+                            >
+                              <UserMinus className="w-3.5 h-3.5 mr-1" />
+                              <span>{isBusy ? 'Removing...' : 'Remove'}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Sent Pending Requests */}
+              {sentRequests.length > 0 && (
+                <section className="space-y-3" aria-label="Sent friend requests">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Sent Requests ({sentRequests.length})</span>
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {sentRequests.map((c) => {
+                      const isBusy = connectionBusyId === c.id;
+                      return (
+                        <div
+                          key={c.id}
+                          className="p-3.5 rounded-2xl bg-amber-50/40 dark:bg-amber-950/15 border border-amber-200/70 dark:border-amber-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <AvatarView
+                              avatar={c.recipientAvatar}
+                              nickname={c.recipientNickname}
+                              className="w-10 h-10 rounded-xl text-base shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {c.recipientNickname}
+                              </div>
+                              <div className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
+                                Pending Approval
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() =>
+                                void handleOpenConnectionProfile({
+                                  id: c.recipientId,
+                                  nickname: c.recipientNickname,
+                                  avatar: c.recipientAvatar,
+                                  gender: c.recipientGender,
+                                })
+                              }
+                            >
+                              Profile
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={isBusy || Boolean(connectionBusyId)}
+                              onClick={() => void handleCancelOrRemoveConnection(c.id, 'cancel', c.recipientNickname)}
+                            >
+                              <X className="w-3.5 h-3.5 mr-1" />
+                              <span>{isBusy ? 'Cancelling...' : 'Cancel'}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
             </div>
           )}
         </div>
@@ -2040,6 +2389,46 @@ export const MemberDashboardPage: React.FC = () => {
           </div>
         </Modal>
       )}
+
+      {/* Connection Profile Preview Modal */}
+      {(() => {
+        const resolved = profileModalMember
+          ? resolveConnectionState({
+              connections,
+              currentUserId: user.id,
+              targetUserId: profileModalMember.id,
+              targetIsGuest: Boolean(profileModalMember.isGuest),
+              blockedIds: blockedUsers.map((b) => b.targetId),
+            })
+          : { state: 'none' as const, connection: undefined };
+        return (
+          <UserProfileModal
+            isOpen={Boolean(profileModalMember)}
+            onClose={() => setProfileModalMember(null)}
+            member={profileModalMember}
+            onOpenPrivateChat={(partner) => navigate('/messages', { partnerId: partner.id })}
+            onMention={() => navigate('/rooms')}
+            onBlockUser={async (targetId, targetNickname) => {
+              await safetyService.toggleBlockUser({
+                blockerId: user.id,
+                targetId,
+                targetNickname,
+                blocked: true,
+              });
+              await loadBlockedAndConnections();
+            }}
+            isCurrentUser={profileModalMember?.id === user.id}
+            connectionState={resolved.state}
+            connectionId={resolved.connection?.id}
+            connectionLoading={Boolean(connectionBusyId && resolved.connection?.id === connectionBusyId)}
+            connectionError={connectionActionError}
+            isViewerGuest={Boolean(user.isGuest)}
+            onCancelFriendRequest={(connId, m) => handleCancelOrRemoveConnection(connId, 'cancel', m.nickname)}
+            onRespondFriendRequest={(connId, accept, m) => handleRespondConnectionRequest(connId, accept, m.nickname)}
+            onRemoveFriend={(connId, m) => handleCancelOrRemoveConnection(connId, 'remove', m.nickname)}
+          />
+        );
+      })()}
 
       {/* ExoClick Horizontal VAST Video Placement */}
       <HorizontalVastVideoAd className="my-6" />

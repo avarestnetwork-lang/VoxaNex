@@ -110,9 +110,6 @@ import {
   getBlockedUsers,
   addBlockedUserEntry,
   removeBlockedUserEntry,
-  sendConnectionRequest,
-  respondConnectionRequest,
-  getUserConnections,
   exportUserData,
   purgeUserData,
   updatePlatformSettings,
@@ -130,6 +127,13 @@ import {
   EXTERNAL_PROVIDERS_DOCUMENTATION,
 } from './src/server/mediaAndEmbedManager';
 import { validateMediaBinary } from './src/lib/mediaValidation';
+import {
+  listDurableConnections,
+  createDurableConnectionRequest,
+  respondDurableConnectionRequest,
+  deleteDurableConnection,
+  getSanitizedProfilePreview,
+} from './src/utils/connectionsPersistence';
 
 dotenv.config();
 
@@ -1483,41 +1487,125 @@ export function createExpressApp(dbEnvOverride?: {
     res.json({ success });
   });
 
-  // User Connections / Friends Requests
-  app.get('/api/connections', (req, res) => {
-    const userId = req.query.userId as string;
-    if (!userId) {
-      return res.status(400).json({ success: false, error: 'userId required.' });
+  // User Connections / Friends Requests (Authenticated & Durable PostgreSQL)
+  app.get('/api/connections', async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
     }
-    res.json({ success: true, connections: getUserConnections(userId) });
+    if (authResult.isGuestCaller) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Friend connections are restricted to registered members. Please login or register.',
+      });
+    }
+    const requestedUserId = req.query.userId as string | undefined;
+    if (requestedUserId && requestedUserId !== authResult.verifiedUserId) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Cannot inspect connections belonging to another user.',
+      });
+    }
+    const result = await listDurableConnections(authResult.verifiedUserId, dbEnv);
+    return res.status(result.status).json(result.body);
   });
 
-  app.post('/api/connections/request', (req, res) => {
-    const { requesterId, requesterNickname, requesterAvatar, recipientId, recipientNickname, recipientAvatar } = req.body || {};
-    if (!requesterId || !recipientId) {
-      return res.status(400).json({ success: false, error: 'Both requesterId and recipientId required.' });
+  app.post('/api/connections/request', async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
     }
-    const result = sendConnectionRequest({
-      requesterId,
-      requesterNickname: requesterNickname || 'User',
-      requesterAvatar: requesterAvatar || '👤',
-      recipientId,
-      recipientNickname: recipientNickname || 'Partner',
-      recipientAvatar: recipientAvatar || '👤',
-    });
-    if (!result.success) {
-      return res.status(400).json(result);
+    if (authResult.isGuestCaller) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Guests cannot send friend requests. Please login or register to add friends.',
+      });
     }
-    res.json(result);
+    const { requesterId, recipientId } = req.body || {};
+    if (requesterId && requesterId !== authResult.verifiedUserId) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Requester identity mismatch.' });
+    }
+    const result = await createDurableConnectionRequest(authResult.verifiedUserId, recipientId, dbEnv);
+    return res.status(result.status).json(result.body);
   });
 
-  app.post('/api/connections/:id/respond', (req, res) => {
-    const { recipientId, accept } = req.body || {};
-    const conn = respondConnectionRequest(req.params.id, recipientId, Boolean(accept));
-    if (!conn) {
-      return res.status(404).json({ success: false, error: 'Connection request not found or unauthorized.' });
+  app.post('/api/connections/:id/respond', async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
     }
-    res.json({ success: true, connection: conn });
+    if (authResult.isGuestCaller) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Guests cannot respond to friend requests.',
+      });
+    }
+    const { recipientId, accept, action } = req.body || {};
+    if (recipientId && recipientId !== authResult.verifiedUserId) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Recipient identity mismatch.' });
+    }
+    const parsedAccept =
+      typeof accept === 'boolean'
+        ? accept
+        : action === 'accept'
+        ? true
+        : action === 'reject' || action === 'decline'
+        ? false
+        : null;
+    if (parsedAccept === null) {
+      return res.status(400).json({ success: false, error: 'Bad Request: accept boolean is required.' });
+    }
+    const result = await respondDurableConnectionRequest(
+      authResult.verifiedUserId,
+      req.params.id,
+      parsedAccept,
+      dbEnv
+    );
+    return res.status(result.status).json(result.body);
+  });
+
+  app.delete('/api/connections/:id', async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
+    }
+    if (authResult.isGuestCaller) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Guests cannot manage friend connections.',
+      });
+    }
+    const result = await deleteDurableConnection(authResult.verifiedUserId, req.params.id, dbEnv);
+    return res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/connections/:id/cancel', async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
+    }
+    if (authResult.isGuestCaller) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Guests cannot manage friend connections.',
+      });
+    }
+    const result = await deleteDurableConnection(authResult.verifiedUserId, req.params.id, dbEnv);
+    return res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/profiles/:userId/preview', async (req, res) => {
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
+    }
+    const result = await getSanitizedProfilePreview(
+      authResult.verifiedUserId,
+      authResult.isGuestCaller,
+      req.params.userId,
+      dbEnv
+    );
+    return res.status(result.status).json(result.body);
   });
 
   // Moderation & Restriction Status Endpoint

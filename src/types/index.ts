@@ -68,6 +68,11 @@ export interface UserProfile {
   ageVerificationStatus?: AgeVerificationStatus;
   avatar: string;
   gender?: UserGender;
+  age?: number;
+  country?: string;
+  showAge?: boolean;
+  showGender?: boolean;
+  showCountry?: boolean;
   bio?: string;
   interests?: string[];
   onlineVisibility?: 'online' | 'away' | 'stealth_invisible';
@@ -362,15 +367,45 @@ export interface ModerationAppeal {
   reviewedAt?: string;
 }
 
+export type ConnectionRelationshipState =
+  | 'self'
+  | 'none'
+  | 'outgoing_pending'
+  | 'incoming_pending'
+  | 'accepted'
+  | 'blocked'
+  | 'guest_unavailable';
+
+export interface ParticipantProfilePreview {
+  id: string;
+  nickname: string;
+  avatar: string;
+  isGuest?: boolean;
+  gender?: string;
+  age?: number;
+  country?: string;
+  showAge?: boolean;
+  showGender?: boolean;
+  showCountry?: boolean;
+  bio?: string;
+  is18Verified?: boolean;
+  isOnline?: boolean;
+  onlineVisibility?: 'online' | 'away' | 'stealth_invisible';
+  relationshipState?: ConnectionRelationshipState;
+  connectionId?: string;
+}
+
 export interface UserConnection {
   id: string;
   requesterId: string;
   requesterNickname: string;
   requesterAvatar: string;
+  requesterGender?: string;
   recipientId: string;
   recipientNickname: string;
   recipientAvatar: string;
-  status: 'pending' | 'accepted' | 'declined';
+  recipientGender?: string;
+  status: 'pending' | 'accepted' | 'declined' | 'rejected';
   createdAt: string;
   updatedAt: string;
 }

@@ -9,8 +9,10 @@ import {
   BlockedUserEntry,
   ReportCategory,
   ReportTargetType,
+  ParticipantProfilePreview,
 } from '../types';
 import { authService } from './authService';
+import { getAuthToken } from './messagingService';
 
 class SafetyService {
   /**
@@ -235,49 +237,260 @@ class SafetyService {
   }
 
   /**
-   * User connections (friends)
+   * User connections (friends) — authenticated member endpoints
    */
-  async getConnections(userId: string): Promise<UserConnection[]> {
+  async getConnectionsDetailed(): Promise<{
+    success: boolean;
+    connections: UserConnection[];
+    accepted?: UserConnection[];
+    incoming?: UserConnection[];
+    sent?: UserConnection[];
+    error?: string;
+    status?: number;
+  }> {
     try {
-      const res = await fetch(`/api/connections?userId=${encodeURIComponent(userId)}`);
-      const data = (await res.json()) as { connections?: UserConnection[] };
-      return data.connections || [];
-    } catch {
-      return [];
+      const token = await getAuthToken({ isGuest: false });
+      if (!token) {
+        return {
+          success: false,
+          connections: [],
+          error: 'Authentication required to load friend connections.',
+          status: 401,
+        };
+      }
+      const res = await fetch('/api/connections', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        connections?: UserConnection[];
+        accepted?: UserConnection[];
+        incoming?: UserConnection[];
+        sent?: UserConnection[];
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          connections: [],
+          error: data?.error || `Unable to load connections (HTTP ${res.status}).`,
+          status: res.status,
+        };
+      }
+
+      return {
+        success: true,
+        connections: Array.isArray(data.connections) ? data.connections : [],
+        accepted: Array.isArray(data.accepted) ? data.accepted : undefined,
+        incoming: Array.isArray(data.incoming) ? data.incoming : undefined,
+        sent: Array.isArray(data.sent) ? data.sent : undefined,
+        status: res.status,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        connections: [],
+        error: err?.message || 'Network error loading connections.',
+      };
     }
+  }
+
+  async getConnections(_userId?: string): Promise<UserConnection[]> {
+    const res = await this.getConnectionsDetailed();
+    return res.success ? res.connections : [];
   }
 
   async sendConnectionRequest(params: {
-    requesterId: string;
-    requesterNickname: string;
-    requesterAvatar: string;
+    requesterId?: string;
+    requesterNickname?: string;
+    requesterAvatar?: string;
     recipientId: string;
-    recipientNickname: string;
-    recipientAvatar: string;
-  }): Promise<{ success: boolean; connection?: UserConnection; error?: string }> {
+    recipientNickname?: string;
+    recipientAvatar?: string;
+  }): Promise<{ success: boolean; connection?: UserConnection; error?: string; status?: number }> {
     try {
+      const token = await getAuthToken({ isGuest: false });
+      if (!token) {
+        return {
+          success: false,
+          error: 'Please login or register to send friend requests.',
+          status: 401,
+        };
+      }
       const res = await fetch('/api/connections/request', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          recipientId: params.recipientId,
+        }),
       });
-      return (await res.json()) as { success: boolean; connection?: UserConnection; error?: string };
+      const data = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        connection?: UserConnection;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          error: data?.error || `Failed to send friend request (HTTP ${res.status}).`,
+          status: res.status,
+        };
+      }
+
+      return {
+        success: true,
+        connection: data.connection,
+        status: res.status,
+      };
     } catch (err: any) {
-      return { success: false, error: err.message };
+      return {
+        success: false,
+        error: err?.message || 'Network error sending friend request.',
+      };
     }
   }
 
-  async respondConnection(connectionId: string, recipientId: string, accept: boolean): Promise<boolean> {
+  async respondConnectionDetailed(
+    connectionId: string,
+    accept: boolean
+  ): Promise<{ success: boolean; connection?: UserConnection; error?: string; status?: number }> {
     try {
-      const res = await fetch(`/api/connections/${connectionId}/respond`, {
+      const token = await getAuthToken({ isGuest: false });
+      if (!token) {
+        return {
+          success: false,
+          error: 'Authentication required to respond to friend requests.',
+          status: 401,
+        };
+      }
+      const res = await fetch(`/api/connections/${encodeURIComponent(connectionId)}/respond`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ recipientId, accept }),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ accept }),
       });
-      const data = (await res.json()) as { success?: boolean };
-      return Boolean(data.success);
-    } catch {
-      return false;
+      const data = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        connection?: UserConnection;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          error: data?.error || `Unable to respond to friend request (HTTP ${res.status}).`,
+          status: res.status,
+        };
+      }
+
+      return {
+        success: true,
+        connection: data.connection,
+        status: res.status,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Network error responding to friend request.',
+      };
+    }
+  }
+
+  async respondConnection(connectionId: string, _recipientId: string, accept: boolean): Promise<boolean> {
+    const res = await this.respondConnectionDetailed(connectionId, accept);
+    return Boolean(res.success);
+  }
+
+  async cancelOrRemoveConnection(
+    connectionId: string
+  ): Promise<{ success: boolean; removedId?: string; error?: string; status?: number }> {
+    try {
+      const token = await getAuthToken({ isGuest: false });
+      if (!token) {
+        return {
+          success: false,
+          error: 'Authentication required to update friend connection.',
+          status: 401,
+        };
+      }
+      const res = await fetch(`/api/connections/${encodeURIComponent(connectionId)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        removedId?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          error: data?.error || `Unable to remove connection (HTTP ${res.status}).`,
+          status: res.status,
+        };
+      }
+
+      return {
+        success: true,
+        removedId: data.removedId || connectionId,
+        status: res.status,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Network error removing friend connection.',
+      };
+    }
+  }
+
+  async getParticipantProfilePreview(
+    targetUserId: string
+  ): Promise<{ success: boolean; profile?: ParticipantProfilePreview; error?: string }> {
+    try {
+      const token = await getAuthToken();
+      if (!token) {
+        return { success: false, error: 'Active session required.' };
+      }
+      const res = await fetch(`/api/profiles/${encodeURIComponent(targetUserId)}/preview`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        profile?: ParticipantProfilePreview;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.success || !data.profile) {
+        return {
+          success: false,
+          error: data?.error || `Profile unavailable (HTTP ${res.status}).`,
+        };
+      }
+
+      return { success: true, profile: data.profile };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Network error loading participant profile.',
+      };
     }
   }
 

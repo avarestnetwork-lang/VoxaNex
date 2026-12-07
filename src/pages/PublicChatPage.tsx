@@ -4,7 +4,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { usePrivateChat } from '../context/PrivateChatContext';
 import { ROOMS_CONFIG } from '../config/voxanexConfig';
-import { ChatMessage, Room, RoomBroadcast } from '../types';
+import { ChatMessage, Room, RoomBroadcast, UserConnection } from '../types';
 import { formatDhakaTime } from '../utils/date';
 import { databaseService, isCanonicalRoomId } from '../services/databaseService';
 import { guestSessionService } from '../services/guestSessionService';
@@ -14,9 +14,11 @@ import { GifPicker } from '../components/chat/GifPicker';
 import { LinkPreviewCard } from '../components/chat/LinkPreviewCard';
 import { TypingIndicator } from '../components/chat/TypingIndicator';
 import { ReportModal } from '../components/chat/ReportModal';
-import { UserActionMenu } from '../components/chat/UserActionMenu';
+import { UserActionMenu, UserActionMenuMember } from '../components/chat/UserActionMenu';
 import { MentionAutocomplete } from '../components/chat/MentionAutocomplete';
-import { UserProfileModal } from '../components/chat/UserProfileModal';
+import { UserProfileModal, UserProfileModalMember } from '../components/chat/UserProfileModal';
+import { Modal } from '../components/ui/Modal';
+import { resolveConnectionState } from '../utils/profilePrivacy';
 import { SecureMediaRenderer } from '../components/chat/SecureMediaRenderer';
 import { ComposerAttachmentPreview } from '../components/chat/ComposerAttachmentPreview';
 import { useChatMediaAttachment } from '../hooks/useChatMediaAttachment';
@@ -1234,16 +1236,40 @@ export const PublicChatPage: React.FC = () => {
 
   // Contextual Menus & Modals
   const [userActionMenu, setUserActionMenu] = useState<{
-    member: { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean };
+    member: UserActionMenuMember;
     position: { x: number; y: number };
   } | null>(null);
-  const [profileModalMember, setProfileModalMember] = useState<{
-    id: string;
-    nickname: string;
-    avatar: string;
-    gender?: string;
-    isGuest?: boolean;
-  } | null>(null);
+  const [profileModalMember, setProfileModalMember] = useState<UserProfileModalMember | null>(null);
+  const [connections, setConnections] = useState<UserConnection[]>([]);
+  const [blockedTargetIds, setBlockedTargetIds] = useState<string[]>([]);
+  const [connectionActionInFlight, setConnectionActionInFlight] = useState(false);
+  const [connectionActionError, setConnectionActionError] = useState<string | null>(null);
+  const [guestFriendPromptOpen, setGuestFriendPromptOpen] = useState(false);
+  const profilePreviewSeqRef = useRef(0);
+
+  const loadMemberConnectionsAndBlocks = useCallback(async () => {
+    if (!user?.id || !hasActiveSession) return;
+    try {
+      const blocks = await safetyService.getBlockedUsers(user.id);
+      if (Array.isArray(blocks)) {
+        setBlockedTargetIds(blocks.map((b) => b.targetId));
+      }
+    } catch {
+      // non-fatal
+    }
+    if (user.isGuest) {
+      setConnections([]);
+      return;
+    }
+    const res = await safetyService.getConnectionsDetailed();
+    if (res.success) {
+      setConnections(res.connections);
+    }
+  }, [user?.id, user?.isGuest, hasActiveSession]);
+
+  useEffect(() => {
+    void loadMemberConnectionsAndBlocks();
+  }, [loadMemberConnectionsAndBlocks]);
 
   // Mention Autocomplete
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -1883,10 +1909,158 @@ export const PublicChatPage: React.FC = () => {
     member: { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean }
   ) => {
     e.stopPropagation();
+    setConnectionActionError(null);
     setUserActionMenu({
       member,
       position: { x: e.clientX, y: e.clientY },
     });
+  };
+
+  const handleOpenProfilePreview = async (member: UserProfileModalMember) => {
+    setConnectionActionError(null);
+    const isSelf = member.id === user.id;
+    const isPresenceOnline = isSelf
+      ? user.onlineVisibility !== 'stealth_invisible'
+      : onlineMembers.some((m) => m.id === member.id);
+
+    setProfileModalMember({
+      ...member,
+      age: isSelf ? user.age : member.age,
+      country: isSelf ? user.country : member.country,
+      showAge: isSelf ? user.showAge : member.showAge,
+      showGender: isSelf ? user.showGender : member.showGender,
+      showCountry: isSelf ? user.showCountry : member.showCountry,
+      bio: isSelf ? user.bio : member.bio,
+      is18Verified: isSelf ? hasAgeAccess : member.is18Verified,
+      onlineVisibility: isSelf ? user.onlineVisibility : member.onlineVisibility,
+      isOnline: isPresenceOnline,
+    });
+
+    if (!isSelf && !member.isGuest) {
+      const seq = ++profilePreviewSeqRef.current;
+      const previewRes = await safetyService.getParticipantProfilePreview(member.id);
+      if (seq !== profilePreviewSeqRef.current || !previewRes.success || !previewRes.profile) {
+        return;
+      }
+      const preview = previewRes.profile;
+      setProfileModalMember((prev) => {
+        if (!prev || prev.id !== member.id) return prev;
+        return {
+          ...prev,
+          nickname: preview.nickname || prev.nickname,
+          avatar: preview.avatar || prev.avatar,
+          isGuest: preview.isGuest,
+          gender: preview.gender,
+          age: preview.age,
+          country: preview.country,
+          showAge: preview.showAge,
+          showGender: preview.showGender,
+          showCountry: preview.showCountry,
+          bio: preview.bio,
+          is18Verified: preview.is18Verified,
+          onlineVisibility: preview.onlineVisibility,
+          isOnline:
+            preview.onlineVisibility === 'stealth_invisible' ? false : isPresenceOnline,
+        };
+      });
+    }
+  };
+
+  const handleAddFriend = async (targetMember: { id: string; nickname: string }) => {
+    if (user.isGuest) {
+      setGuestFriendPromptOpen(true);
+      return;
+    }
+    if (connectionActionInFlight) return;
+    setConnectionActionInFlight(true);
+    setConnectionActionError(null);
+    try {
+      const res = await safetyService.sendConnectionRequest({
+        recipientId: targetMember.id,
+      });
+      if (!res.success) {
+        setConnectionActionError(res.error || 'Could not send friend request.');
+        return;
+      }
+      await loadMemberConnectionsAndBlocks();
+      setUserActionMenu(null);
+      setNotificationMsg(`Friend request sent to ${targetMember.nickname}`);
+      setTimeout(() => setNotificationMsg(null), 2500);
+    } finally {
+      setConnectionActionInFlight(false);
+    }
+  };
+
+  const handleCancelFriendRequest = async (
+    connectionId: string,
+    targetMember: { id: string; nickname: string }
+  ) => {
+    if (connectionActionInFlight) return;
+    setConnectionActionInFlight(true);
+    setConnectionActionError(null);
+    try {
+      const res = await safetyService.cancelOrRemoveConnection(connectionId);
+      if (!res.success) {
+        setConnectionActionError(res.error || 'Could not cancel friend request.');
+        return;
+      }
+      setConnections((prev) => prev.filter((c) => c.id !== connectionId));
+      await loadMemberConnectionsAndBlocks();
+      setUserActionMenu(null);
+      setNotificationMsg(`Cancelled friend request to ${targetMember.nickname}`);
+      setTimeout(() => setNotificationMsg(null), 2500);
+    } finally {
+      setConnectionActionInFlight(false);
+    }
+  };
+
+  const handleRespondFriendRequest = async (
+    connectionId: string,
+    accept: boolean,
+    targetMember: { id: string; nickname: string }
+  ) => {
+    if (connectionActionInFlight) return;
+    setConnectionActionInFlight(true);
+    setConnectionActionError(null);
+    try {
+      const res = await safetyService.respondConnectionDetailed(connectionId, accept);
+      if (!res.success) {
+        setConnectionActionError(res.error || 'Could not update friend request.');
+        return;
+      }
+      await loadMemberConnectionsAndBlocks();
+      setUserActionMenu(null);
+      setNotificationMsg(
+        accept
+          ? `You are now friends with ${targetMember.nickname}`
+          : `Declined friend request from ${targetMember.nickname}`
+      );
+      setTimeout(() => setNotificationMsg(null), 2500);
+    } finally {
+      setConnectionActionInFlight(false);
+    }
+  };
+
+  const handleRemoveFriend = async (
+    connectionId: string,
+    targetMember: { id: string; nickname: string }
+  ) => {
+    if (connectionActionInFlight) return;
+    setConnectionActionInFlight(true);
+    setConnectionActionError(null);
+    try {
+      const res = await safetyService.cancelOrRemoveConnection(connectionId);
+      if (!res.success) {
+        setConnectionActionError(res.error || 'Could not remove friend connection.');
+        return;
+      }
+      setConnections((prev) => prev.filter((c) => c.id !== connectionId));
+      await loadMemberConnectionsAndBlocks();
+      setNotificationMsg(`Removed ${targetMember.nickname} from friends`);
+      setTimeout(() => setNotificationMsg(null), 2500);
+    } finally {
+      setConnectionActionInFlight(false);
+    }
   };
 
   // Open Direct 1-on-1 Chat with Partner (Rule 1 & 8: exactly ONE compact floating window, main view stays on room tab)
@@ -3447,61 +3621,157 @@ export const PublicChatPage: React.FC = () => {
       )}
 
       {/* Contextual User Action Menu */}
-      {userActionMenu && (
-        <UserActionMenu
-          member={userActionMenu.member}
-          position={userActionMenu.position}
-          onClose={() => setUserActionMenu(null)}
-          onOpenPrivateChat={handleOpenPrivateChat}
-          onMention={handleMentionFromMenu}
-          onViewProfile={(m) => setProfileModalMember(m)}
-          onBlockUser={async (targetId, targetNickname) => {
-            await safetyService.toggleBlockUser({
-              blockerId: user.id,
-              targetId,
-              targetNickname,
-              blocked: true,
-            });
-            setNotificationMsg(`Blocked ${targetNickname}`);
-            setTimeout(() => setNotificationMsg(null), 2500);
-          }}
-          onReportUser={(targetId, targetNickname) => {
-            setReportTargetUser({ targetId, nickname: targetNickname });
-            setReportModalOpen(true);
-          }}
-          isBroadcasting={Boolean(
-            userActionMenu.member &&
-            roomBroadcasts.some((b) => b.broadcasterId === userActionMenu.member.id && b.status === 'live')
-          )}
-          onWatchBroadcast={() => {
-            const b = roomBroadcasts.find(
-              (item) => item.broadcasterId === userActionMenu.member.id && item.status === 'live'
-            );
-            if (b) openBroadcastViewer(b);
-          }}
-          isCurrentUser={userActionMenu.member.id === user.id}
-        />
-      )}
+      {userActionMenu && (() => {
+        const resolved = resolveConnectionState({
+          connections,
+          currentUserId: user.id,
+          targetUserId: userActionMenu.member.id,
+          targetIsGuest: Boolean(userActionMenu.member.isGuest),
+          blockedIds: blockedTargetIds,
+        });
+        return (
+          <UserActionMenu
+            member={userActionMenu.member}
+            position={userActionMenu.position}
+            onClose={() => {
+              setConnectionActionError(null);
+              setUserActionMenu(null);
+            }}
+            onOpenPrivateChat={handleOpenPrivateChat}
+            onMention={handleMentionFromMenu}
+            onViewProfile={(m) => void handleOpenProfilePreview(m)}
+            onBlockUser={async (targetId, targetNickname) => {
+              await safetyService.toggleBlockUser({
+                blockerId: user.id,
+                targetId,
+                targetNickname,
+                blocked: true,
+              });
+              setBlockedTargetIds((prev) => (prev.includes(targetId) ? prev : [...prev, targetId]));
+              void loadMemberConnectionsAndBlocks();
+              setNotificationMsg(`Blocked ${targetNickname}`);
+              setTimeout(() => setNotificationMsg(null), 2500);
+            }}
+            onReportUser={(targetId, targetNickname) => {
+              setReportTargetUser({ targetId, nickname: targetNickname });
+              setReportModalOpen(true);
+            }}
+            isBroadcasting={Boolean(
+              userActionMenu.member &&
+              roomBroadcasts.some((b) => b.broadcasterId === userActionMenu.member.id && b.status === 'live')
+            )}
+            onWatchBroadcast={() => {
+              const b = roomBroadcasts.find(
+                (item) => item.broadcasterId === userActionMenu.member.id && item.status === 'live'
+              );
+              if (b) openBroadcastViewer(b);
+            }}
+            isCurrentUser={userActionMenu.member.id === user.id}
+            connectionState={resolved.state}
+            connectionId={resolved.connection?.id}
+            connectionLoading={connectionActionInFlight}
+            connectionError={connectionActionError}
+            isViewerGuest={Boolean(user.isGuest)}
+            onAddFriend={handleAddFriend}
+            onCancelFriendRequest={handleCancelFriendRequest}
+            onRespondFriendRequest={handleRespondFriendRequest}
+            onPromptGuestAuth={() => setGuestFriendPromptOpen(true)}
+          />
+        );
+      })()}
 
       {/* User Profile Inspection Modal */}
-      <UserProfileModal
-        isOpen={Boolean(profileModalMember)}
-        onClose={() => setProfileModalMember(null)}
-        member={profileModalMember}
-        onOpenPrivateChat={handleOpenPrivateChat}
-        onMention={handleMentionFromMenu}
-        onBlockUser={async (targetId, targetNickname) => {
-          await safetyService.toggleBlockUser({
-            blockerId: user.id,
-            targetId,
-            targetNickname,
-            blocked: true,
-          });
-          setNotificationMsg(`Blocked ${targetNickname}`);
-          setTimeout(() => setNotificationMsg(null), 2500);
-        }}
-        isCurrentUser={profileModalMember?.id === user.id}
-      />
+      {(() => {
+        const resolved = profileModalMember
+          ? resolveConnectionState({
+              connections,
+              currentUserId: user.id,
+              targetUserId: profileModalMember.id,
+              targetIsGuest: Boolean(profileModalMember.isGuest),
+              blockedIds: blockedTargetIds,
+            })
+          : { state: 'none' as const, connection: undefined };
+        return (
+          <UserProfileModal
+            isOpen={Boolean(profileModalMember)}
+            onClose={() => {
+              setConnectionActionError(null);
+              setProfileModalMember(null);
+            }}
+            member={profileModalMember}
+            onOpenPrivateChat={handleOpenPrivateChat}
+            onMention={handleMentionFromMenu}
+            onBlockUser={async (targetId, targetNickname) => {
+              await safetyService.toggleBlockUser({
+                blockerId: user.id,
+                targetId,
+                targetNickname,
+                blocked: true,
+              });
+              setBlockedTargetIds((prev) => (prev.includes(targetId) ? prev : [...prev, targetId]));
+              void loadMemberConnectionsAndBlocks();
+              setNotificationMsg(`Blocked ${targetNickname}`);
+              setTimeout(() => setNotificationMsg(null), 2500);
+            }}
+            isCurrentUser={profileModalMember?.id === user.id}
+            connectionState={resolved.state}
+            connectionId={resolved.connection?.id}
+            connectionLoading={connectionActionInFlight}
+            connectionError={connectionActionError}
+            isViewerGuest={Boolean(user.isGuest)}
+            onAddFriend={handleAddFriend}
+            onCancelFriendRequest={handleCancelFriendRequest}
+            onRespondFriendRequest={handleRespondFriendRequest}
+            onRemoveFriend={handleRemoveFriend}
+            onPromptGuestAuth={() => {
+              setProfileModalMember(null);
+              setGuestFriendPromptOpen(true);
+            }}
+          />
+        );
+      })()}
+
+      {/* Guest Friend Auth Prompt Modal */}
+      {guestFriendPromptOpen && (
+        <Modal
+          isOpen={guestFriendPromptOpen}
+          onClose={() => setGuestFriendPromptOpen(false)}
+          title="Member Account Required"
+          subtitle="Friend connections are saved for registered members."
+        >
+          <div className="space-y-4 py-1 text-xs text-slate-300">
+            <p className="leading-relaxed">
+              Guest sessions are temporary and cannot send or manage friend requests. Sign in or create a free member account to add friends across ChatLustora.
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+              <Button
+                type="button"
+                variant="primary"
+                size="md"
+                className="flex-1"
+                onClick={() => {
+                  setGuestFriendPromptOpen(false);
+                  navigate('/user/login');
+                }}
+              >
+                Login
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="md"
+                className="flex-1"
+                onClick={() => {
+                  setGuestFriendPromptOpen(false);
+                  navigate('/user/register');
+                }}
+              >
+                Register Free Account
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {/* Toast Notification Banner */}
       {notificationMsg && (

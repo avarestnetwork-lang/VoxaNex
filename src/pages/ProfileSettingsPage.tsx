@@ -853,12 +853,14 @@ export const ProfileSettingsPage: React.FC = () => {
             </div>
 
             <div className="space-y-2">
-              {connections.length === 0 ? (
+              {connections.filter((c) => c.status === 'accepted').length === 0 ? (
                 <div className="p-8 text-center rounded-xl bg-[#090e18] border border-slate-800/80 text-xs text-slate-500">
                   No accepted friend connections yet. Connect with partners during random matches or direct chats!
                 </div>
               ) : (
-                connections.map((c) => {
+                connections
+                  .filter((c) => c.status === 'accepted')
+                  .map((c) => {
                   const partnerName = c.requesterId === user.id ? c.recipientNickname : c.requesterNickname;
                   const partnerAvatar = c.requesterId === user.id ? c.recipientAvatar : c.requesterAvatar;
                   return (
