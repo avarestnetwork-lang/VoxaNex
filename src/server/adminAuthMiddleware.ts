@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
 export interface AdminJwtPayload {
-  role: 'admin' | 'moderator';
+  role: string;
   username?: string;
   iat?: number;
   exp?: number;
@@ -36,7 +36,7 @@ export function parseCookies(cookieHeader?: string): Record<string, string> {
  * - Protects state-changing requests against CSRF (including Origin: null and malformed Origin/Referer).
  * - Ignores untrusted x-user-role and body parameters.
  */
-export function adminAuthMiddleware(requiredRole: 'admin' | 'moderator' = 'admin') {
+export function adminAuthMiddleware(requiredRole: 'super_user' | 'admin' | 'moderator' = 'admin') {
   return (req: Request, res: Response, next: NextFunction) => {
     const secret = process.env.JWT_SECRET;
     if (
@@ -144,7 +144,14 @@ export function adminAuthMiddleware(requiredRole: 'admin' | 'moderator' = 'admin
         });
       }
 
-      if (requiredRole === 'admin' && decoded.role !== 'admin') {
+      if (requiredRole === 'super_user' && decoded.role !== 'super_user') {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Super User privileges required.',
+        });
+      }
+
+      if (requiredRole === 'admin' && decoded.role !== 'admin' && decoded.role !== 'super_user') {
         return res.status(403).json({
           success: false,
           error: 'Forbidden: Admin privileges required.',
@@ -154,7 +161,8 @@ export function adminAuthMiddleware(requiredRole: 'admin' | 'moderator' = 'admin
       if (
         requiredRole === 'moderator' &&
         decoded.role !== 'admin' &&
-        decoded.role !== 'moderator'
+        decoded.role !== 'moderator' &&
+        decoded.role !== 'super_user'
       ) {
         return res.status(403).json({
           success: false,

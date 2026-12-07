@@ -2270,8 +2270,8 @@ export function createExpressApp(dbEnvOverride?: {
   app.all('/api/admin/members/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/moderators', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/moderators/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
-  app.all('/api/admin/super-users', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
-  app.all('/api/admin/super-users/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
+  app.all('/api/admin/super-users', adminAuthMiddleware('super_user'), bridgeGovernanceToExpress);
+  app.all('/api/admin/super-users/*', adminAuthMiddleware('super_user'), bridgeGovernanceToExpress);
   app.all('/api/admin/broadcasts', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/broadcasts/*', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);
   app.all('/api/admin/videos', adminAuthMiddleware('admin'), bridgeGovernanceToExpress);

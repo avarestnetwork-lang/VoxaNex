@@ -31,8 +31,10 @@ import { SafetyCenterPage } from './pages/SafetyCenterPage';
 import { ForumPage } from './pages/ForumPage';
 import { BlogPage } from './pages/BlogPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
+import { SuperUserDashboardPage } from './pages/SuperUserDashboardPage';
 import { AdminLoginPage } from './pages/AdminLoginPage';
 import { AdminRouteGuard } from './components/auth/AdminRouteGuard';
+import { SuperUserRouteGuard } from './components/auth/SuperUserRouteGuard';
 import { ModeratorLoginPage } from './pages/ModeratorLoginPage';
 import { ModeratorDashboardPage } from './pages/ModeratorDashboardPage';
 import { ModeratorRouteGuard } from './components/auth/ModeratorRouteGuard';
@@ -60,9 +62,10 @@ const AppRoutes: React.FC = () => {
   const { isLoading, hasActiveSession } = useAuth();
 
   const isAdminRoute = currentRoute === '/admin' || currentRoute.startsWith('/admin/');
+  const isSuperUserRoute = currentRoute === '/super-user' || currentRoute.startsWith('/super-user/');
   const isVideoPlatformRoute = currentRoute === '/videos' || currentRoute.startsWith('/videos/');
 
-  if (isLoading && !isAdminRoute) {
+  if (isLoading && !isAdminRoute && !isSuperUserRoute) {
     return (
       <div className="flex items-center justify-center min-h-screen">
         <div className="text-slate-500 font-medium">Loading ChatLustora...</div>
@@ -120,7 +123,6 @@ const AppRoutes: React.FC = () => {
       case '/admin/overview':
       case '/admin/members':
       case '/admin/moderators':
-      case '/admin/super-users':
       case '/admin/bans':
       case '/admin/reports':
       case '/admin/broadcasts':
@@ -136,6 +138,20 @@ const AppRoutes: React.FC = () => {
           <AdminRouteGuard>
             <AdminDashboardPage />
           </AdminRouteGuard>
+        );
+      case '/super-user':
+      case '/super-user/dashboard':
+      case '/super-user/overview':
+      case '/super-user/members':
+      case '/super-user/moderators':
+      case '/super-user/super-users':
+      case '/super-user/audit-logs':
+      case '/super-user/settings':
+      case '/super-user/health':
+        return (
+          <SuperUserRouteGuard>
+            <SuperUserDashboardPage />
+          </SuperUserRouteGuard>
         );
       case '/moderator/login':
         return <ModeratorLoginPage />;
@@ -183,7 +199,7 @@ const AppRoutes: React.FC = () => {
     }
   };
 
-  if (isAdminRoute) {
+  if (isAdminRoute || isSuperUserRoute) {
     return (
       <div className="min-h-screen bg-[#080D18] text-slate-100 antialiased overflow-x-clip max-w-full">
         {renderCurrentPage()}
@@ -217,7 +233,12 @@ const AppRoutes: React.FC = () => {
 
 const PublicWidgets: React.FC = () => {
   const { currentRoute } = useRouter();
-  if (currentRoute === '/admin' || currentRoute.startsWith('/admin/')) {
+  if (
+    currentRoute === '/admin' ||
+    currentRoute.startsWith('/admin/') ||
+    currentRoute === '/super-user' ||
+    currentRoute.startsWith('/super-user/')
+  ) {
     return null;
   }
   return (

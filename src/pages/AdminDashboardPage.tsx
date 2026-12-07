@@ -141,11 +141,12 @@ export const AdminDashboardPage: React.FC = () => {
         );
       case 'super-users':
         return (
-          <AdminSuperUsersSection
-            key={`su-${refreshTick}`}
-            onUnauthorized={handleUnauthorized}
-            onFeedback={showFeedback}
-          />
+          <div className="p-8 rounded-lg bg-[#0D1526] border border-rose-900/50 text-center space-y-3">
+            <h2 className="text-sm font-bold text-rose-400">Super User Governance Restricted</h2>
+            <p className="text-xs text-slate-400">
+              Super User creation, promotion, and governance controls are strictly reserved for verified Super User platform authority. Standard Administrator sessions cannot access this console.
+            </p>
+          </div>
         );
       case 'bans':
         return (

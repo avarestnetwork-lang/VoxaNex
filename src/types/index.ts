@@ -596,7 +596,7 @@ export type AdminSectionId =
 
 export interface AdminSessionUser {
   username: string;
-  role: 'admin';
+  role: 'super_user' | 'admin' | 'moderator';
   sessionStatus?: string;
   issuedAt?: string;
   expiresAt?: string;
