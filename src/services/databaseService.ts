@@ -2,6 +2,7 @@ import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 import { ROOMS_CONFIG } from '../config/voxanexConfig';
 import { Room, ChatMessage, DirectConversation, SafetyReport, ForumTopic, BlogArticle } from '../types';
 import { normalizeCountryCode } from '../utils/profilePrivacy';
+import { CALL_RING_TIMEOUT_MS } from '../lib/callRegistry';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1797,6 +1798,12 @@ export const databaseService = {
           eventName: 'call_timeout',
           payload: {
             callId: row.id,
+            conversationId: row.conversation_id,
+            initiatorId: row.initiator_id,
+            calleeId: row.callee_id,
+            mediaKind: row.media_kind || (row.mode === 'voice' ? 'audio' : 'video'),
+            outcome: row.outcome || 'no_answer',
+            endedAt: row.ended_at ? Date.parse(row.ended_at) : undefined,
             reason: row.ended_reason || 'No answer (timed out)',
             timestamp: row.ended_at || new Date().toISOString(),
           },
@@ -1862,7 +1869,7 @@ export const databaseService = {
             const sigState = String(row.signaling_state || '').toLowerCase();
             if (sigState !== 'ringing' && sigState !== 'initiated') return;
             const startedAtMs = row.started_at ? Date.parse(row.started_at) : Date.now();
-            if (!Number.isFinite(startedAtMs) || Date.now() - startedAtMs >= 45_000) return;
+            if (!Number.isFinite(startedAtMs) || Date.now() - startedAtMs >= CALL_RING_TIMEOUT_MS) return;
             entry!.listeners.forEach((l: any) =>
               l('incoming_call', {
                 callId: row.id,

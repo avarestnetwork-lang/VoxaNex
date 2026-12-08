@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { isUserBlocked } from './realtimeHub';
 import { checkUserRestriction, currentPlatformSettings } from './communityAdminHub';
 import { CallSessionData, WebRTCSignal, IceServerConfig, CallMediaKind, CallSessionStatus } from '../types';
+import { CALL_RING_TIMEOUT_MS } from '../lib/callRegistry';
 
 // In-memory server-authoritative stores for WebRTC sessions and signals
 const activeCalls = new Map<string, CallSessionData>(); // callId -> CallSessionData
@@ -173,7 +174,7 @@ export function initiateCall(params: {
   const existingInitCall = userActiveCall.get(initiatorId);
   if (existingInitCall) {
     const existing = activeCalls.get(existingInitCall);
-    if (existing && existing.status === 'ringing' && Date.now() - (existing.startedAt ?? Date.now()) >= 45_000) {
+    if (existing && existing.status === 'ringing' && Date.now() - (existing.startedAt ?? Date.now()) >= CALL_RING_TIMEOUT_MS) {
       handleCallTimeout(existingInitCall);
     } else if (
       existing &&
@@ -188,7 +189,7 @@ export function initiateCall(params: {
   const existingCalleeCall = userActiveCall.get(calleeId);
   if (existingCalleeCall) {
     const existing = activeCalls.get(existingCalleeCall);
-    if (existing && existing.status === 'ringing' && Date.now() - (existing.startedAt ?? Date.now()) >= 45_000) {
+    if (existing && existing.status === 'ringing' && Date.now() - (existing.startedAt ?? Date.now()) >= CALL_RING_TIMEOUT_MS) {
       handleCallTimeout(existingCalleeCall);
     } else if (
       existing &&
@@ -231,10 +232,10 @@ export function initiateCall(params: {
   userActiveCall.set(calleeId, callId);
   callSignals.set(callId, []);
 
-  // Set 45-second ringing timeout
+  // Set ringing timeout (30s)
   const timeoutTimer = setTimeout(() => {
     handleCallTimeout(callId);
-  }, 45000);
+  }, CALL_RING_TIMEOUT_MS);
   if (timeoutTimer.unref) timeoutTimer.unref();
   callTimeouts.set(callId, timeoutTimer);
 
@@ -391,7 +392,19 @@ function handleCallTimeout(callId: string) {
   userActiveCall.delete(call.callee.id);
   callTimeouts.delete(callId);
 
-  const payload = { callId, reason: 'Missed call (no answer after 45s)', timestamp: new Date().toISOString() };
+  const ringTimeoutSec = Math.round(CALL_RING_TIMEOUT_MS / 1000);
+  const payload = {
+    callId,
+    conversationId: call.conversationId,
+    initiator: call.initiator,
+    callee: call.callee,
+    mediaKind: call.mediaKind,
+    outcome: 'no_answer',
+    startedAt: call.startedAt,
+    endedAt: call.endedAt,
+    reason: `Missed call (no answer after ${ringTimeoutSec}s)`,
+    timestamp: new Date().toISOString(),
+  };
   broadcastToUser(call.initiator.id, 'call_timeout', payload);
   broadcastToUser(call.callee.id, 'call_timeout', payload);
 }
@@ -466,7 +479,7 @@ export function getActiveCallForUser(userId: string): CallSessionData | null {
     userActiveCall.delete(userId);
     return null;
   }
-  if (call.status === 'ringing' && call.startedAt && Date.now() - call.startedAt >= 45000) {
+  if (call.status === 'ringing' && call.startedAt && Date.now() - call.startedAt >= CALL_RING_TIMEOUT_MS) {
     handleCallTimeout(callId);
     return null;
   }
@@ -484,3 +497,27 @@ export function getCallSignals(callId: string, userId: string, afterTimestamp?: 
     return true;
   });
 }
+
+export function getMissedCallsForUser(userId: string, sinceMs?: number, limit = 10): CallSessionData[] {
+  const nowMs = Date.now();
+  const minEndedAt =
+    typeof sinceMs === 'number' && Number.isFinite(sinceMs) && sinceMs > 0
+      ? sinceMs
+      : nowMs - 24 * 60 * 60 * 1000;
+
+  const missed: CallSessionData[] = [];
+  for (const call of activeCalls.values()) {
+    if (call.status === 'ringing' && call.startedAt && nowMs - call.startedAt >= CALL_RING_TIMEOUT_MS) {
+      handleCallTimeout(call.callId);
+    }
+    if (call.callee.id !== userId) continue;
+    if (call.status !== 'missed') continue;
+    const endedAt = call.endedAt || 0;
+    if (endedAt > minEndedAt) {
+      missed.push(call);
+    }
+  }
+  missed.sort((a, b) => (b.endedAt || 0) - (a.endedAt || 0));
+  return missed.slice(0, Math.max(1, Math.min(25, limit)));
+}
+

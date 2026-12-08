@@ -2,11 +2,12 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { useAuth } from './AuthContext';
 import { useLanguage } from './LanguageContext';
 import { useOptionalRouter } from './RouterContext';
-import { webrtcService } from '../services/webrtcService';
+import { webrtcService, CALL_RING_TIMEOUT_MS } from '../services/webrtcService';
 import {
   evaluateIncomingCallAcceptGate,
   evaluateOutgoingCallGate,
   formatCallOutcomeMessage,
+  formatMissedCallForCalleeMessage,
   mapCallServerErrorMessage,
 } from '../lib/callingPreferences';
 import { CallSessionData, CallMediaKind, CallSessionStatus } from '../types';
@@ -36,6 +37,7 @@ interface CallContextType {
   connectionState: RTCPeerConnectionState;
   deviceError: string | null;
   callNotice: { message: string; requiresRegistration?: boolean } | null;
+  showCallNotice: (message: string, requiresRegistration?: boolean) => void;
   clearCallNotice: () => void;
   initiateCall: (params: {
     calleeId: string;
@@ -57,6 +59,38 @@ interface CallContextType {
 }
 
 const CallContext = createContext<CallContextType | undefined>(undefined);
+
+const SEEN_MISSED_STORAGE_PREFIX = 'chatlustora_seen_missed_calls_';
+
+function readSeenMissedCalls(userId: string): string[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(`${SEEN_MISSED_STORAGE_PREFIX}${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function hasSeenMissedCall(userId: string, callId: string): boolean {
+  if (!userId || !callId) return false;
+  return readSeenMissedCalls(userId).includes(callId);
+}
+
+function markMissedCallSeen(userId: string, callId: string): void {
+  if (!userId || !callId) return;
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const prev = readSeenMissedCalls(userId);
+    if (prev.includes(callId)) return;
+    const next = [...prev.slice(-49), callId];
+    window.localStorage.setItem(`${SEEN_MISSED_STORAGE_PREFIX}${userId}`, JSON.stringify(next));
+  } catch {
+    // Non-fatal storage error
+  }
+}
 
 export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, hasActiveSession } = useAuth();
@@ -80,6 +114,12 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [callDuration, setCallDuration] = useState(0);
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const modalCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoOpenedCallIdRef = useRef<string | null>(null);
+  const languageRef = useRef(language);
+
+  useEffect(() => {
+    languageRef.current = language;
+  }, [language]);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -93,15 +133,31 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCallStatus('idle');
       setIsCallModalOpen(false);
       setIsCallingInProgress(false);
+      autoOpenedCallIdRef.current = null;
       return;
     }
+
+    let cancelled = false;
+
+    const surfaceMissedCallNotice = (call: CallSessionData) => {
+      if (!call?.callId || call.callee?.id !== user.id) return;
+      if (hasSeenMissedCall(user.id, call.callId)) return;
+      markMissedCallSeen(user.id, call.callId);
+      setCallNotice({
+        message: formatMissedCallForCalleeMessage(
+          call.initiator?.nickname || 'User',
+          call.mediaKind || 'audio',
+          languageRef.current
+        ),
+      });
+    };
 
     const unsubIncoming = webrtcService.onIncomingCall((call) => {
       if (
         !call ||
         call.callee?.id !== user.id ||
         call.status !== 'ringing' ||
-        (typeof call.startedAt === 'number' && Date.now() - call.startedAt >= 45_000)
+        (typeof call.startedAt === 'number' && Date.now() - call.startedAt >= CALL_RING_TIMEOUT_MS)
       ) {
         return;
       }
@@ -110,6 +166,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const unsubClearIncoming = webrtcService.onClearIncoming(() => {
       setIncomingCall(null);
+    });
+
+    const unsubMissedCall = webrtcService.onMissedCall((missedCall) => {
+      setIncomingCall((prev) => (prev?.callId === missedCall.callId ? null : prev));
+      surfaceMissedCallNotice(missedCall);
     });
 
     const unsubStatus = webrtcService.onCallStatus((call) => {
@@ -122,6 +183,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCallStatus(call.status);
 
       if (isTerminal) {
+        if (autoOpenedCallIdRef.current === call.callId) {
+          autoOpenedCallIdRef.current = null;
+        }
         setIncomingCall((prev) => (prev?.callId === call.callId ? null : prev));
         setLocalStream(null);
         setRemoteStream(null);
@@ -142,7 +206,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
             : call.status === 'failed'
             ? 'failed'
             : 'ended');
-        const outcomeMsg = formatCallOutcomeMessage(outcome, partnerName, language);
+        const activeLang = languageRef.current;
+        let outcomeMsg: string;
+        if (outcome === 'no_answer' && call.callee.id === user.id) {
+          markMissedCallSeen(user.id, call.callId);
+          outcomeMsg = formatMissedCallForCalleeMessage(call.initiator.nickname, call.mediaKind, activeLang);
+        } else {
+          outcomeMsg = formatCallOutcomeMessage(outcome, partnerName, activeLang);
+        }
         setDeviceError(outcomeMsg);
         setCallNotice({ message: outcomeMsg });
 
@@ -156,9 +227,18 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setDeviceError(null);
           modalCloseTimerRef.current = null;
         }, 2200);
-      } else if (modalCloseTimerRef.current) {
-        clearTimeout(modalCloseTimerRef.current);
-        modalCloseTimerRef.current = null;
+      } else {
+        if (modalCloseTimerRef.current) {
+          clearTimeout(modalCloseTimerRef.current);
+          modalCloseTimerRef.current = null;
+        }
+        if (
+          (call.status === 'connecting' || call.status === 'active') &&
+          autoOpenedCallIdRef.current !== call.callId
+        ) {
+          autoOpenedCallIdRef.current = call.callId;
+          setIsCallModalOpen(true);
+        }
       }
     });
 
@@ -194,10 +274,29 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const unsubscribe = webrtcService.subscribeToSignaling(user.id, user.isGuest);
 
+    void webrtcService.fetchMissedCalls().then((missedCalls) => {
+      if (cancelled || !Array.isArray(missedCalls) || missedCalls.length === 0) return;
+      const latestUnseen = missedCalls.find((m) => m?.callId && !hasSeenMissedCall(user.id, m.callId));
+      for (const m of missedCalls) {
+        if (m?.callId) markMissedCallSeen(user.id, m.callId);
+      }
+      if (latestUnseen) {
+        setCallNotice({
+          message: formatMissedCallForCalleeMessage(
+            latestUnseen.initiator?.nickname || 'User',
+            latestUnseen.mediaKind || 'audio',
+            languageRef.current
+          ),
+        });
+      }
+    });
+
     return () => {
+      cancelled = true;
       unsubscribe();
       unsubIncoming();
       unsubClearIncoming();
+      unsubMissedCall();
       unsubStatus();
       unsubRemote();
       unsubConnState();
@@ -234,15 +333,17 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Logout / unmount / beforeunload cleanup
   useEffect(() => {
     const handleUnload = () => {
+      const liveCall = activeCall || webrtcService.getCurrentCall();
       if (
-        activeCall &&
-        activeCall.callId &&
-        (activeCall.status === 'initiating' ||
-          activeCall.status === 'ringing' ||
-          activeCall.status === 'connecting' ||
-          activeCall.status === 'active')
+        user?.id &&
+        liveCall &&
+        liveCall.callId &&
+        (liveCall.status === 'initiating' ||
+          liveCall.status === 'ringing' ||
+          liveCall.status === 'connecting' ||
+          liveCall.status === 'active')
       ) {
-        webrtcService.endCall(activeCall.callId, user.id, 'Page unloaded');
+        webrtcService.endCall(liveCall.callId, user.id, 'Page unloaded');
       }
       webrtcService.cleanupPeerConnection();
     };
@@ -302,6 +403,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: 'A call connection attempt is already in progress.' };
       }
 
+      if (modalCloseTimerRef.current) {
+        clearTimeout(modalCloseTimerRef.current);
+        modalCloseTimerRef.current = null;
+      }
+
       setIsCallingInProgress(true);
       setDeviceError(null);
       setCallNotice(null);
@@ -336,6 +442,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsCallingInProgress(false);
 
       if (res.success && res.call) {
+        autoOpenedCallIdRef.current = res.call.callId;
         setActiveCall(res.call);
         setCallStatus('ringing');
         setIsCallModalOpen(true);
@@ -392,6 +499,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
+    if (modalCloseTimerRef.current) {
+      clearTimeout(modalCloseTimerRef.current);
+      modalCloseTimerRef.current = null;
+    }
+
     setDeviceError(null);
     setCallNotice(null);
     setCallDuration(0);
@@ -416,6 +528,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const res = await webrtcService.acceptCall(incomingCall.callId, user.id);
     if (res.success && res.call) {
+      autoOpenedCallIdRef.current = res.call.callId;
       setActiveCall(res.call);
       setCallStatus('connecting');
       setIncomingCall(null);
@@ -499,6 +612,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         connectionState,
         deviceError,
         callNotice,
+        showCallNotice: (message: string, requiresRegistration?: boolean) =>
+          setCallNotice({ message, requiresRegistration }),
         clearCallNotice: () => setCallNotice(null),
         initiateCall: handleInitiateCall,
         acceptIncomingCall: handleAcceptIncomingCall,

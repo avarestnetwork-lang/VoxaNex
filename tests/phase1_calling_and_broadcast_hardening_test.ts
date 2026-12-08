@@ -7,7 +7,7 @@
  *  2. Worker-side Supabase Realtime Broadcast dispatch (`webrtc_user:${userId}`) + client deduplication (SSE + Realtime)
  *  3. Disconnect/reload & missed-signal recovery (`/api/webrtc/call/active` & `/api/webrtc/call/:callId/signals`)
  *  4. Call rejection clears durable active state across isolates & notifies initiator
- *  5. Ringing timeout (45s) marks call `missed`, emits `call_timeout`, and unblocks both users
+ *  5. Ringing timeout (30s) marks call `missed`, emits `call_timeout`, and unblocks both users
  *  6. Call end clears durable active state across isolates & rejects further signals (409)
  *  7. Duplicate concurrent call prevention (initiator busy 409, callee busy 409) across isolates
  *  8. Block & moderation restriction enforcement (`public.blocks`, `public.user_restrictions`) -> 403
@@ -344,6 +344,9 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
       const startedLte = u.searchParams.get('started_at')?.startsWith('lte.')
         ? new Date(u.searchParams.get('started_at')!.slice(4)).getTime()
         : null;
+      const startedGt = u.searchParams.get('started_at')?.startsWith('gt.')
+        ? new Date(u.searchParams.get('started_at')!.slice(3)).getTime()
+        : null;
       const orIds = parseOrParticipants(u.searchParams.get('or'));
 
       const matchesFilter = (r: any) => {
@@ -352,6 +355,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
         if (eqCallee && r.callee_id !== eqCallee) return false;
         if (inSig && !inSig.includes(r.signaling_state)) return false;
         if (startedLte !== null && new Date(r.started_at).getTime() > startedLte) return false;
+        if (startedGt !== null && new Date(r.started_at).getTime() <= startedGt) return false;
         if (orIds.size > 0 && !orIds.has(r.initiator_id) && !orIds.has(r.callee_id)) return false;
         return true;
       };
@@ -870,7 +874,7 @@ async function runTests() {
     'A4. Reject call updates durable DB to rejected and clears active state across isolates'
   );
 
-  // 5. Call timeout (45s ringing expiry) marks call missed and unblocks users
+  // 5. Call timeout (30s ringing expiry) marks call missed and unblocks users
   const oldStartMs = Date.now() - (CALL_RING_TIMEOUT_MS + 5000);
   const staleCreate = await createDurableCallSession(
     { supabaseUrl: MOCK_SUPABASE_URL, supabaseServiceKey: MOCK_SERVICE_KEY },
@@ -896,7 +900,7 @@ async function runTests() {
     activeAfterTimeout.data?.call === null &&
       reapedCallCheck.data?.call?.status === 'missed' &&
       timeoutEvents.length >= 2,
-    'A5. 45s ringing timeout marks call missed, notifies both participants via call_timeout, and unblocks calling',
+    'A5. 30s ringing timeout marks call missed, notifies both participants via call_timeout, and unblocks calling',
     `status=${reapedCallCheck.data?.call?.status}, events=${timeoutEvents.length}`
   );
 

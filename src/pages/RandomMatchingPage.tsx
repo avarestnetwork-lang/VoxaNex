@@ -58,7 +58,8 @@ export const RandomMatchingPage: React.FC = () => {
   const { navigate } = useRouter();
   const { language, t } = useLanguage();
   const { user, is18Verified, ageDeclarationAccepted } = useAuth();
-  const { initiateCall } = useCall();
+  const { initiateCall, activeCall, isCallModalOpen } = useCall();
+  const isCallBusy = Boolean(activeCall) || isCallModalOpen;
 
   // Lifecycle state: idle | waiting | matched | connected | disconnected
   const [lifecycleState, setLifecycleState] = useState<MatchLifecycleState>('idle');
@@ -698,6 +699,7 @@ export const RandomMatchingPage: React.FC = () => {
               <Button
                 variant="secondary"
                 size="sm"
+                disabled={isCallBusy}
                 onClick={() => {
                   initiateCall({
                     calleeId: partner.id,
@@ -716,6 +718,7 @@ export const RandomMatchingPage: React.FC = () => {
               <Button
                 variant="secondary"
                 size="sm"
+                disabled={isCallBusy}
                 onClick={() => {
                   initiateCall({
                     calleeId: partner.id,

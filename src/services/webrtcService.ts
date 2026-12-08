@@ -1,8 +1,9 @@
 import { CallSessionData, WebRTCSignal, IceServerConfig, CallMediaKind } from '../types';
 import { getAuthToken, connectCustomSSE } from './messagingService';
 import { databaseService } from './databaseService';
+import { CALL_RING_TIMEOUT_MS } from '../lib/callRegistry';
 
-export const CALL_RING_TIMEOUT_MS = 45_000;
+export { CALL_RING_TIMEOUT_MS };
 
 export class WebRTCService {
   private peerConnection: RTCPeerConnection | null = null;
@@ -31,6 +32,7 @@ export class WebRTCService {
   private onIncomingCallCallbacks: Set<(call: CallSessionData) => void> = new Set();
   private onClearIncomingCallbacks: Set<() => void> = new Set();
   private onSignalCallbacks: Set<(signal: WebRTCSignal) => void> = new Set();
+  private onMissedCallCallbacks: Set<(call: CallSessionData) => void> = new Set();
   private onErrorCallbacks: Set<(err: string) => void> = new Set();
 
   private isCallExpired(call: { startedAt?: number; status?: string } | null | undefined, nowMs = Date.now()): boolean {
@@ -158,6 +160,25 @@ export class WebRTCService {
       }
     } catch {
       // Non-fatal recovery failure
+    }
+  }
+
+  /**
+   * Query recent missed calls for the authenticated callee from durable DB storage
+   */
+  public async fetchMissedCalls(sinceMs?: number): Promise<CallSessionData[]> {
+    try {
+      const headers = await this.getAuthHeaders();
+      const qs =
+        typeof sinceMs === 'number' && Number.isFinite(sinceMs) && sinceMs > 0
+          ? `?since=${encodeURIComponent(String(sinceMs))}`
+          : '';
+      const res = await fetch(`/api/webrtc/calls/missed${qs}`, { headers });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { success?: boolean; calls?: CallSessionData[] };
+      return data?.success && Array.isArray(data.calls) ? data.calls : [];
+    } catch {
+      return [];
     }
   }
 
@@ -389,6 +410,9 @@ export class WebRTCService {
         if (dataObj.callId && this.terminalCallIds.has(dataObj.callId)) return;
         if (!this.markLifecycleEventOnce('call_timeout', dataObj.callId)) return;
         this.markTerminalCall(dataObj.callId);
+        if (dataObj.callId) {
+          this.inFlightCallHydrations.delete(dataObj.callId);
+        }
         if (this.currentCall && this.currentCall.callId === dataObj.callId) {
           const terminalCall: CallSessionData = {
             ...this.currentCall,
@@ -399,10 +423,36 @@ export class WebRTCService {
           this.currentCall = null;
           this.onCallStatusCallbacks.forEach((cb) => cb(terminalCall));
           this.cleanupPeerConnection();
+        } else if (dataObj.callId) {
+          const targetCalleeId = dataObj.callee?.id || dataObj.calleeId;
+          if (targetCalleeId === userId && dataObj.initiator?.nickname) {
+            const missedCall: CallSessionData = {
+              callId: dataObj.callId,
+              conversationId: dataObj.conversationId,
+              initiator: dataObj.initiator,
+              callee: dataObj.callee || { id: userId, nickname: 'You', avatar: '👤' },
+              mediaKind: dataObj.mediaKind || 'audio',
+              status: 'missed',
+              startedAt: typeof dataObj.startedAt === 'number' ? dataObj.startedAt : Date.now(),
+              endedAt: typeof dataObj.endedAt === 'number' ? dataObj.endedAt : Date.now(),
+              endedReason: dataObj.reason || 'No answer (timed out)',
+              outcome: 'no_answer',
+            };
+            this.onMissedCallCallbacks.forEach((cb) => cb(missedCall));
+          } else if (!targetCalleeId || targetCalleeId === userId) {
+            void this.fetchCallById(dataObj.callId).then((fullCall) => {
+              if (fullCall && fullCall.status === 'missed' && fullCall.callee?.id === userId) {
+                this.onMissedCallCallbacks.forEach((cb) => cb(fullCall));
+              }
+            });
+          }
         }
       } else if (eventName === 'webrtc_signal') {
         const signal: WebRTCSignal = dataObj;
-        if (signal && signal.id) {
+        if (!signal || !signal.callId || this.terminalCallIds.has(signal.callId)) return;
+        if (signal.receiverId && signal.receiverId !== userId) return;
+        if (!this.currentCall || this.currentCall.callId !== signal.callId) return;
+        if (signal.id) {
           if (this.processedSignalIds.has(signal.id)) return;
           this.processedSignalIds.add(signal.id);
           if (this.processedSignalIds.size > 300) {
@@ -655,11 +705,17 @@ export class WebRTCService {
    * Handle incoming WebRTC signal with ICE candidate buffering
    */
   private async handleIncomingSignal(signal: WebRTCSignal, currentUserId: string) {
+    if (!signal || !signal.callId || this.terminalCallIds.has(signal.callId)) return;
+    if (!this.currentCall || this.currentCall.callId !== signal.callId) return;
+
     const pc = this.peerConnection;
 
     if (signal.type === 'offer') {
       if (!this.peerConnection) {
         await this.initPeerConnection(signal.callId, currentUserId);
+      }
+      if (!this.currentCall || this.currentCall.callId !== signal.callId || this.terminalCallIds.has(signal.callId)) {
+        return;
       }
       const activePc = this.peerConnection!;
       await activePc.setRemoteDescription(new RTCSessionDescription(signal.payload));
@@ -884,6 +940,7 @@ export class WebRTCService {
       this.peerConnection.ontrack = null;
       this.peerConnection.onicecandidate = null;
       this.peerConnection.onconnectionstatechange = null;
+      this.peerConnection.oniceconnectionstatechange = null;
       this.peerConnection.close();
       this.peerConnection = null;
     }
@@ -945,6 +1002,11 @@ export class WebRTCService {
   public onSignal(cb: (signal: WebRTCSignal) => void): () => void {
     this.onSignalCallbacks.add(cb);
     return () => this.onSignalCallbacks.delete(cb);
+  }
+
+  public onMissedCall(cb: (call: CallSessionData) => void): () => void {
+    this.onMissedCallCallbacks.add(cb);
+    return () => this.onMissedCallCallbacks.delete(cb);
   }
 
   public onError(cb: (err: string) => void): () => void {

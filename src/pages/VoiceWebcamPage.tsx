@@ -174,7 +174,13 @@ export const VoiceWebcamPage: React.FC = () => {
     }
   };
 
-  const isCallInProgress = Boolean(activeCall && activeCall.status !== 'ended');
+  const isCallInProgress = Boolean(
+    activeCall &&
+      (activeCall.status === 'initiating' ||
+        activeCall.status === 'ringing' ||
+        activeCall.status === 'connecting' ||
+        activeCall.status === 'active')
+  );
   const activeMediaStream = localStream || studioStream;
   const isCameraEnabled = isCallInProgress ? cameraActive : studioCam;
   const isMicEnabled = isCallInProgress ? micActive : studioMic;

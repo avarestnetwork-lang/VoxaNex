@@ -3,7 +3,7 @@
  *
  * Covers:
  * Module A: Profile Picture Propagation in Public & Private Chat (member & guest, worker & express, live enrichment)
- * Module B: Stale Incoming Audio Call Notification & No-Answer Lifecycle Recovery (45s expiry, callee validation, no_answer outcome, terminal dedupe)
+ * Module B: Stale Incoming Audio Call Notification & No-Answer Lifecycle Recovery (30s expiry, callee validation, no_answer outcome, terminal dedupe)
  * Module C: Friend Request Floating Notifications (realtime event emission, reload hydration deduplication, dismiss without DB delete, accept/decline state cleanup, guest gating, router tab query param)
  */
 
@@ -230,7 +230,7 @@ async function runTests() {
   // -------------------------------------------------------------------------
   // MODULE B: Stale Incoming Call Recovery & No-Answer Lifecycle
   // -------------------------------------------------------------------------
-  assert(CALL_RING_TIMEOUT_MS === 45_000, 'B1. CALL_RING_TIMEOUT_MS is strictly 45,000ms');
+  assert(CALL_RING_TIMEOUT_MS === 30_000, 'B1. CALL_RING_TIMEOUT_MS is strictly 30,000ms');
 
   const callHubCallerId = 'caller_b1';
   const callHubCalleeId = 'callee_b1';
@@ -249,11 +249,11 @@ async function runTests() {
     createdCallRes.error
   );
   if (createdCallRes.call) {
-    createdCallRes.call.startedAt = Date.now() - 46_000;
+    createdCallRes.call.startedAt = Date.now() - 31_000;
     const recoveredExpired = getActiveCallForUser(callHubCalleeId);
     assert(
       recoveredExpired === null && createdCallRes.call.status === 'missed',
-      'B3. getActiveCallForUser reaps ringing calls older than 45s into missed and returns null on reload'
+      'B3. getActiveCallForUser reaps ringing calls older than 30s into missed and returns null on reload'
     );
   }
 
@@ -284,7 +284,7 @@ async function runTests() {
     );
     assert(incomingCount === 0, 'B4. incoming_call not addressed to current user is ignored');
 
-    // Expired ringing incoming_call (>45s) should never trigger incoming call UI
+    // Expired ringing incoming_call (>30s) should never trigger incoming call UI
     rtcService.handleIncomingEvent(
       'incoming_call',
       {
@@ -293,11 +293,11 @@ async function runTests() {
         callee: { id: memberAId, nickname: 'Alice', avatar: '👤' },
         mediaKind: 'audio',
         status: 'ringing',
-        startedAt: Date.now() - 50_000,
+        startedAt: Date.now() - 35_000,
       },
       memberAId
     );
-    assert(incomingCount === 0, 'B5. Expired ringing incoming_call (>45s) never restores incoming banner');
+    assert(incomingCount === 0, 'B5. Expired ringing incoming_call (>30s) never restores incoming banner');
 
     // Non-ringing incoming_call should never trigger incoming call UI
     rtcService.handleIncomingEvent(
@@ -332,7 +332,7 @@ async function runTests() {
       {
         callId: 'call_valid_ringing',
         outcome: 'no_answer',
-        reason: 'Missed call (no answer after 45s)',
+        reason: 'Missed call (no answer after 30s)',
       },
       memberAId
     );

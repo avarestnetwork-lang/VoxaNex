@@ -36,7 +36,8 @@ export const PrivateMessagingPage: React.FC = () => {
   const { navigate } = useRouter();
   const { language, t } = useLanguage();
   const { user } = useAuth();
-  const { initiateCall } = useCall();
+  const { initiateCall, activeCall, isCallModalOpen } = useCall();
+  const isCallBusy = Boolean(activeCall) || isCallModalOpen;
 
   const [conversations, setConversations] = useState<DirectConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string>('');
@@ -444,7 +445,7 @@ export const PrivateMessagingPage: React.FC = () => {
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={isCurrentBlocked || !activeConversation.partnerId}
+                  disabled={isCurrentBlocked || !activeConversation.partnerId || isCallBusy}
                   onClick={() => {
                     initiateCall({
                       calleeId: activeConversation.partnerId,
@@ -463,7 +464,7 @@ export const PrivateMessagingPage: React.FC = () => {
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={isCurrentBlocked || !activeConversation.partnerId}
+                  disabled={isCurrentBlocked || !activeConversation.partnerId || isCallBusy}
                   onClick={() => {
                     initiateCall({
                       calleeId: activeConversation.partnerId,

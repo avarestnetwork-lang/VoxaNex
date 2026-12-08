@@ -61,6 +61,7 @@ import {
   getCallSession,
   getActiveCallForUser,
   getCallSignals,
+  getMissedCallsForUser,
   registerUserSignalingStream,
 } from './src/server/webrtcCallHub';
 import {
@@ -1473,6 +1474,16 @@ export function createExpressApp(dbEnvOverride?: {
 
     const call = getActiveCallForUser(auth.verifiedUserId);
     res.json({ success: true, call: call || null });
+  });
+
+  // Query Missed Calls for Callee (Express dev server parity)
+  app.get(['/api/webrtc/calls/missed', '/api/webrtc/call/missed'], async (req, res) => {
+    const auth = await requireRegisteredCallAuth(req, res);
+    if (!auth) return;
+    const rawSince = Number(req.query.since);
+    const sinceMs = Number.isFinite(rawSince) && rawSince > 0 ? rawSince : undefined;
+    const calls = getMissedCallsForUser(auth.verifiedUserId, sinceMs, 10);
+    res.json({ success: true, calls });
   });
 
   // Query Call Signals (Polling fallback / reconnect recovery)

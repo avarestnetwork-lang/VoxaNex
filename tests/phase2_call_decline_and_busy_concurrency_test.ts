@@ -31,8 +31,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import worker from '../src/worker';
 import { createGuestSession } from '../src/server/guestSessionManager';
-import { webrtcService } from '../src/services/webrtcService';
+import { webrtcService, WebRTCService, CALL_RING_TIMEOUT_MS } from '../src/services/webrtcService';
 import {
+  CALL_CONNECTING_STALE_TTL_MS,
   createDurableCallSession,
   acceptDurableCall,
   rejectDurableCall,
@@ -40,9 +41,11 @@ import {
   postDurableCallSignal,
   reapStaleCalls,
   getDurableCallById,
+  getMissedCallsForUserDurable,
 } from '../src/lib/callRegistry';
 import {
   formatCallOutcomeMessage,
+  formatMissedCallForCalleeMessage,
   mapCallServerErrorMessage,
 } from '../src/lib/callingPreferences';
 
@@ -257,12 +260,37 @@ function setupFetchMock() {
 
     // WebRTC signals table
     if (urlStr.includes('/rest/v1/webrtc_signals')) {
+      const u = new URL(urlStr);
       if (method === 'POST') {
+        const targetCall = CALL_SESSIONS_TABLE.find((c) => c.id === bodyData.call_id);
+        if (
+          targetCall &&
+          (targetCall.status !== 'active' ||
+            ['ended', 'rejected', 'missed', 'timed_out', 'failed', 'cancelled', 'declined'].includes(
+              String(targetCall.signaling_state || '').toLowerCase()
+            ))
+        ) {
+          return new Response(
+            JSON.stringify({
+              code: '23514',
+              message: 'Cannot add signaling data to a terminal call',
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         WEBRTC_SIGNALS_TABLE.push(bodyData);
         return new Response(JSON.stringify([bodyData]), { status: 201, headers: { 'Content-Type': 'application/json' } });
       }
       if (method === 'GET') {
-        return new Response(JSON.stringify(WEBRTC_SIGNALS_TABLE), {
+        const callEq = u.searchParams.get('call_id');
+        const recvEq = u.searchParams.get('receiver_id');
+        const createdGt = u.searchParams.get('created_at');
+        const createdGtMs = createdGt && createdGt.startsWith('gt.') ? new Date(createdGt.slice(3)).getTime() : null;
+        let rows = [...WEBRTC_SIGNALS_TABLE];
+        if (callEq && callEq.startsWith('eq.')) rows = rows.filter((s) => s.call_id === callEq.slice(3));
+        if (recvEq && recvEq.startsWith('eq.')) rows = rows.filter((s) => s.receiver_id === recvEq.slice(3));
+        if (createdGtMs !== null) rows = rows.filter((s) => new Date(s.created_at).getTime() > createdGtMs);
+        return new Response(JSON.stringify(rows), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -274,26 +302,58 @@ function setupFetchMock() {
       const u = new URL(urlStr);
       const idFilter = u.searchParams.get('id');
       const statusFilter = u.searchParams.get('status');
+      const calleeFilter = u.searchParams.get('callee_id');
+      const sigStateFilter = u.searchParams.get('signaling_state');
+      const startedAtParam = u.searchParams.get('started_at');
+      const endedAtParam = u.searchParams.get('ended_at');
       const orFilter = u.searchParams.get('or');
 
-      if (method === 'GET') {
-        let rows = [...CALL_SESSIONS_TABLE];
-        if (idFilter && idFilter.startsWith('eq.')) {
-          rows = rows.filter((r) => r.id === idFilter.slice(3));
+      const matchCallRow = (row: any): boolean => {
+        if (idFilter) {
+          if (idFilter.startsWith('eq.') && row.id !== idFilter.slice(3)) return false;
+          if (idFilter.startsWith('in.(')) {
+            const ids = idFilter.slice(4, -1).split(',');
+            if (!ids.includes(row.id)) return false;
+          }
         }
-        if (statusFilter && statusFilter.startsWith('eq.')) {
-          rows = rows.filter((r) => r.status === statusFilter.slice(3));
+        if (statusFilter && statusFilter.startsWith('eq.') && row.status !== statusFilter.slice(3)) return false;
+        if (calleeFilter && calleeFilter.startsWith('eq.') && row.callee_id !== calleeFilter.slice(3)) return false;
+        if (sigStateFilter && sigStateFilter.startsWith('in.(')) {
+          const allowedStates = sigStateFilter.slice(4, -1).split(',');
+          if (!allowedStates.includes(row.signaling_state)) return false;
+        } else if (sigStateFilter && sigStateFilter.startsWith('eq.') && row.signaling_state !== sigStateFilter.slice(3)) {
+          return false;
+        }
+        if (startedAtParam) {
+          const rowStartMs = new Date(row.started_at).getTime();
+          if (startedAtParam.startsWith('lte.') && rowStartMs > new Date(startedAtParam.slice(4)).getTime()) return false;
+          if (startedAtParam.startsWith('gt.') && rowStartMs <= new Date(startedAtParam.slice(3)).getTime()) return false;
+        }
+        if (endedAtParam && endedAtParam.startsWith('gt.')) {
+          const rowEndMs = row.ended_at ? new Date(row.ended_at).getTime() : 0;
+          if (rowEndMs <= new Date(endedAtParam.slice(3)).getTime()) return false;
         }
         if (orFilter) {
-          // crude check for initiator/callee
           const cleanOr = decodeURIComponent(orFilter);
-          rows = rows.filter((r) => {
-            return (
-              cleanOr.includes(r.initiator_id) ||
-              cleanOr.includes(r.callee_id)
-            );
-          });
+          if (cleanOr.includes('signaling_state.eq.missed') && cleanOr.includes('outcome.eq.no_answer')) {
+            if (row.signaling_state !== 'missed' && row.outcome !== 'no_answer') return false;
+          } else if (!cleanOr.includes(row.initiator_id) && !cleanOr.includes(row.callee_id)) {
+            return false;
+          }
         }
+        return true;
+      };
+
+      if (method === 'GET') {
+        let rows = CALL_SESSIONS_TABLE.filter(matchCallRow);
+        const orderParam = u.searchParams.get('order');
+        if (orderParam === 'ended_at.desc') {
+          rows = rows.sort((a, b) => new Date(b.ended_at || 0).getTime() - new Date(a.ended_at || 0).getTime());
+        } else if (orderParam === 'started_at.desc') {
+          rows = rows.sort((a, b) => new Date(b.started_at || 0).getTime() - new Date(a.started_at || 0).getTime());
+        }
+        const limitParam = u.searchParams.get('limit');
+        if (limitParam) rows = rows.slice(0, Number(limitParam));
         return new Response(JSON.stringify(rows), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
 
@@ -353,26 +413,10 @@ function setupFetchMock() {
       }
 
       if (method === 'PATCH') {
-        const cid = idFilter ? idFilter.slice(3) : null;
-        const sigStateFilter = u.searchParams.get('signaling_state');
-        const startedAtParam = u.searchParams.get('started_at');
-        const cutoffMs =
-          startedAtParam && startedAtParam.startsWith('lte.')
-            ? new Date(startedAtParam.slice(4)).getTime()
-            : null;
-        const orFilterStr = u.searchParams.get('or') ? decodeURIComponent(u.searchParams.get('or')!) : null;
-
         const updated: any[] = [];
         for (let i = 0; i < CALL_SESSIONS_TABLE.length; i++) {
           const row = CALL_SESSIONS_TABLE[i];
-          if (cid && row.id !== cid) continue;
-          if (statusFilter && statusFilter.startsWith('eq.') && row.status !== statusFilter.slice(3)) continue;
-          if (sigStateFilter && sigStateFilter.startsWith('in.(')) {
-            const allowedStates = sigStateFilter.slice(4, -1).split(',');
-            if (!allowedStates.includes(row.signaling_state)) continue;
-          }
-          if (cutoffMs !== null && new Date(row.started_at).getTime() > cutoffMs) continue;
-          if (orFilterStr && !orFilterStr.includes(row.initiator_id) && !orFilterStr.includes(row.callee_id)) continue;
+          if (!matchCallRow(row)) continue;
 
           CALL_SESSIONS_TABLE[i] = { ...row, ...bodyData };
           updated.push(CALL_SESSIONS_TABLE[i]);
@@ -434,13 +478,13 @@ async function runTests() {
   );
   const callerDeclineMsg = formatCallOutcomeMessage(declineRes.data!.outcome!, 'Bob', 'en');
   assert(
-    callerDeclineMsg === 'Bob is busy now',
-    '1c. Caller-facing message for declined call is "Bob is busy now"'
+    callerDeclineMsg === 'Bob is busy now.',
+    '1c. Caller-facing message for declined call is "Bob is busy now."'
   );
   const callerDeclineMsgBn = formatCallOutcomeMessage(declineRes.data!.outcome!, 'Bob', 'bn');
   assert(
-    callerDeclineMsgBn.includes('ব্যস্ত আছেন'),
-    '1d. Caller-facing Bengali message shows "Bob এখন ব্যস্ত আছেন"'
+    callerDeclineMsgBn === 'Bob এখন ব্যস্ত আছেন।',
+    '1d. Caller-facing Bengali message shows "Bob এখন ব্যস্ত আছেন।"'
   );
 
   // Test 2: User B is already connected elsewhere; User A sees connected to another call
@@ -479,13 +523,13 @@ async function runTests() {
     '2a. Calling user connected to another call returns 409 with code CALLEE_CONNECTED_ELSEWHERE'
   );
   assert(
-    callToConnectedB.error === 'Bob is connected to another call',
-    '2b. Caller sees "Bob is connected to another call"'
+    callToConnectedB.error === 'Bob is connected to another call.',
+    '2b. Caller sees "Bob is connected to another call."'
   );
   const connectedMsgBn = mapCallServerErrorMessage('CALLEE_CONNECTED_ELSEWHERE', undefined, 'bn', 'Bob');
   assert(
-    connectedMsgBn.includes('অন্য একটি কলে সংযুক্ত আছেন'),
-    '2c. Bengali translation shows "Bob অন্য একটি কলে সংযুক্ত আছেন"'
+    connectedMsgBn === 'Bob অন্য একটি কলে যুক্ত আছেন।',
+    '2c. Bengali translation shows "Bob অন্য একটি কলে যুক্ত আছেন।"'
   );
 
   // Test 3: User B accepts; normal calling flow proceeds (connecting -> accepted)
@@ -1331,7 +1375,8 @@ async function runTests() {
     '19b. Initiator reservation collision on call_active_reservations_pkey yields INITIATOR_BUSY, NEVER misclassified as CALLEE_BUSY'
   );
 
-  // Test 20: Stale connecting call (> 60s) is automatically reaped and does not lock participant permanently
+  // Test 20: Abandoned connecting call older than 180s with NO recent signals is reaped and does not lock participant permanently
+  WEBRTC_SIGNALS_TABLE = [];
   CALL_SESSIONS_TABLE = [
     {
       id: 'stale_connecting_call',
@@ -1342,7 +1387,7 @@ async function runTests() {
       media_kind: 'audio',
       status: 'active',
       signaling_state: 'connecting',
-      started_at: new Date(Date.now() - 75_000).toISOString(), // 75 seconds ago (> 60s)
+      started_at: new Date(Date.now() - (CALL_CONNECTING_STALE_TTL_MS + 15_000)).toISOString(),
     },
   ];
   RESERVATIONS_TABLE = [
@@ -1352,7 +1397,7 @@ async function runTests() {
   await reapStaleCalls(dbEnv, [USER_A, USER_B], Date.now());
   assert(
     CALL_SESSIONS_TABLE[0].status === 'ended',
-    '20. Stale connecting call older than 60s is automatically reaped to status ended'
+    '20. Abandoned connecting call older than 180s without recent signals is reaped to status ended'
   );
 
   // Test 21: Calls with terminal signaling state ('ended') but status 'active' are synchronized to ended
@@ -1447,6 +1492,292 @@ async function runTests() {
   assert(
     guestVideoResp.status === 403 && guestVideoJson.code === 'GUEST_VIDEO_CALL_FORBIDDEN',
     '22b. Guest video call is rejected with 403 GUEST_VIDEO_CALL_FORBIDDEN'
+  );
+
+  // ===========================================================================
+  // Phase 1 Hardening Scenarios: 30s Timeout, Missed Call Record, Races, Signal Isolation & Healthy Connecting Protection
+  // ===========================================================================
+
+  // Test 23: 30-second ringing timeout & User B durable missed-call notification/record
+  assert(CALL_RING_TIMEOUT_MS === 30_000, '23a. CALL_RING_TIMEOUT_MS equals exactly 30,000ms');
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  WEBRTC_SIGNALS_TABLE = [];
+  const t23Now = Date.now();
+  const ringCall23 = await createDurableCallSession(
+    dbEnv,
+    {
+      initiatorId: USER_A,
+      initiatorNickname: 'Alice',
+      initiatorAvatar: '👩',
+      calleeId: USER_B,
+      calleeNickname: 'Bob',
+      calleeAvatar: '👨',
+      mediaKind: 'video',
+      conversationId: CONV_AB,
+    },
+    t23Now
+  );
+  assert(Boolean(ringCall23.ok && ringCall23.data?.callId), '23b. Video call initiated cleanly at t=0');
+
+  // At 29s: still ringing, NOT timed out
+  const timedOutAt29 = await reapStaleCalls(dbEnv, [USER_A, USER_B], t23Now + 29_000);
+  assert(
+    timedOutAt29.length === 0 && CALL_SESSIONS_TABLE[0].status === 'active',
+    '23c. Call at 29s remains active/ringing and is NOT prematurely timed out'
+  );
+
+  // At 30.5s: expires -> missed / no_answer, reservations cleared, User B receives missed call via /calls/missed
+  const timedOutAt30 = await reapStaleCalls(dbEnv, [USER_A, USER_B], t23Now + 30_500);
+  const callerNoAnswerBn = formatCallOutcomeMessage('no_answer', 'Bob', 'bn');
+  const calleeMissedEn = formatMissedCallForCalleeMessage('Alice', 'video', 'en');
+  const calleeMissedBn = formatMissedCallForCalleeMessage('Alice', 'video', 'bn');
+
+  const userBJwt = createMockJwt(USER_B);
+  const missedReq = new Request('https://chatlustora.com/api/webrtc/calls/missed', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${userBJwt}` },
+  });
+  const missedResp = await worker.fetch(missedReq, workerEnv);
+  const missedJson: any = await missedResp.json();
+  const missedDurableRes = await getMissedCallsForUserDurable(dbEnv, USER_B, t23Now - 1000, 10, t23Now + 31_000);
+
+  assert(
+    timedOutAt30.length === 1 &&
+      timedOutAt30[0].status === 'missed' &&
+      timedOutAt30[0].outcome === 'no_answer' &&
+      RESERVATIONS_TABLE.length === 0 &&
+      callerNoAnswerBn === 'কেউ কলটি রিসিভ করেননি।' &&
+      calleeMissedEn === 'Missed video call from Alice.' &&
+      calleeMissedBn.includes('মিস করেছেন') &&
+      missedResp.status === 200 &&
+      missedJson.success &&
+      Array.isArray(missedJson.calls) &&
+      missedJson.calls.length === 1 &&
+      missedDurableRes.ok &&
+      missedDurableRes.data?.length === 1 &&
+      missedDurableRes.data[0].callId === ringCall23.data!.callId,
+    '23d. At 30s timeout resolves to missed/no_answer, clears locks, formats caller/callee messages, and serves User B via GET /api/webrtc/calls/missed'
+  );
+
+  // Late call_timeout event received by callee WebRTCService even after incoming banner was closed fires onMissedCall
+  const calleeSvc = new WebRTCService();
+  let missedEventFired: any = null;
+  calleeSvc.onMissedCall((mc) => {
+    missedEventFired = mc;
+  });
+  calleeSvc.handleIncomingEvent(
+    'call_timeout',
+    {
+      callId: ringCall23.data!.callId,
+      initiator: { id: USER_A, nickname: 'Alice', avatar: '👩' },
+      callee: { id: USER_B, nickname: 'Bob', avatar: '👨' },
+      mediaKind: 'video',
+      outcome: 'no_answer',
+    },
+    USER_B
+  );
+  assert(
+    missedEventFired?.callId === ringCall23.data!.callId && missedEventFired?.initiator?.nickname === 'Alice',
+    '23e. WebRTCService notifies callee via onMissedCall even when currentCall banner is closed'
+  );
+
+  // Test 24: Concurrent accept vs 30s timeout race fails cleanly in PostgreSQL filter
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const t24Start = Date.now() - 31_000;
+  const expiredUnreapedCall = {
+    id: 'ffffffff-1111-4111-8111-111111111111',
+    conversation_id: CONV_AB,
+    initiator_id: USER_A,
+    callee_id: USER_B,
+    mode: 'voice',
+    media_kind: 'audio',
+    status: 'active',
+    signaling_state: 'ringing',
+    started_at: new Date(t24Start).toISOString(),
+  };
+  CALL_SESSIONS_TABLE.push(expiredUnreapedCall);
+  RESERVATIONS_TABLE.push(
+    { participant_id: USER_A, call_id: expiredUnreapedCall.id, role: 'initiator' },
+    { participant_id: USER_B, call_id: expiredUnreapedCall.id, role: 'callee' }
+  );
+  const lateAcceptRace = await acceptDurableCall(dbEnv, expiredUnreapedCall.id, USER_B, t24Start + 31_000);
+  assert(
+    !lateAcceptRace.ok &&
+      lateAcceptRace.status === 409 &&
+      CALL_SESSIONS_TABLE[0].status === 'ended' &&
+      CALL_SESSIONS_TABLE[0].signaling_state === 'missed' &&
+      RESERVATIONS_TABLE.length === 0,
+    '24. Accept crossing 30s timeout boundary is atomically rejected (409) and session resolves cleanly to missed with cleared reservations'
+  );
+
+  // Test 25: Concurrent Caller Cancel vs Callee Accept race resolution
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const cancelAcceptRaceCall = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  const raceId = cancelAcceptRaceCall.data!.callId;
+  const [cancelFirst, acceptSecond] = await Promise.all([
+    endDurableCall(dbEnv, raceId, USER_A, 'Call cancelled'),
+    acceptDurableCall(dbEnv, raceId, USER_B),
+  ]);
+  assert(
+    cancelFirst.ok &&
+      cancelFirst.data?.outcome === 'cancelled' &&
+      !acceptSecond.ok &&
+      acceptSecond.status === 409 &&
+      RESERVATIONS_TABLE.length === 0,
+    '25. Concurrent cancel before accept results in cancelled call and blocks stale accept with 409'
+  );
+
+  // Test 26: Delayed signals rejected on terminal calls & ignored across call transitions in WebRTCService
+  const lateSigRes = await postDurableCallSignal(dbEnv, {
+    callId: raceId,
+    senderId: USER_A,
+    type: 'offer',
+    payload: { type: 'offer', sdp: 'v=0...' },
+  });
+  assert(
+    !lateSigRes.ok && lateSigRes.status === 409 && lateSigRes.code === 'CALL_ALREADY_TERMINAL',
+    '26a. Signaling on terminal call is rejected with 409 CALL_ALREADY_TERMINAL'
+  );
+
+  const isoClient = new WebRTCService();
+  const capturedSignals: any[] = [];
+  isoClient.onSignal((sig) => capturedSignals.push(sig));
+  isoClient.handleIncomingEvent(
+    'incoming_call',
+    {
+      callId: 'call_one_old',
+      initiator: { id: USER_A, nickname: 'Alice', avatar: '👩' },
+      callee: { id: USER_B, nickname: 'Bob', avatar: '👨' },
+      mediaKind: 'audio',
+      status: 'ringing',
+      startedAt: Date.now(),
+    },
+    USER_B
+  );
+  isoClient.handleIncomingEvent('call_ended', { callId: 'call_one_old', reason: 'Done' }, USER_B);
+  isoClient.handleIncomingEvent(
+    'incoming_call',
+    {
+      callId: 'call_two_new',
+      initiator: { id: USER_C, nickname: 'Charlie', avatar: '🧔' },
+      callee: { id: USER_B, nickname: 'Bob', avatar: '👨' },
+      mediaKind: 'audio',
+      status: 'ringing',
+      startedAt: Date.now(),
+    },
+    USER_B
+  );
+  // Replay delayed offer from Call 1 while Call 2 is active
+  isoClient.handleIncomingEvent(
+    'webrtc_signal',
+    {
+      id: 'sig_delayed_1',
+      callId: 'call_one_old',
+      senderId: USER_A,
+      receiverId: USER_B,
+      type: 'offer',
+      payload: { type: 'offer', sdp: 'stale' },
+      timestamp: new Date().toISOString(),
+    },
+    USER_B
+  );
+  assert(
+    capturedSignals.length === 0,
+    '26b. Delayed WebRTC signal from previous call is ignored and never leaks into active Call 2'
+  );
+
+  // Test 27, 28, 29: Healthy connecting calls (>60s and >180s with recent ICE signals) and active calls (>60s) are NOT terminated
+  const tNow = Date.now();
+  WEBRTC_SIGNALS_TABLE = [
+    {
+      id: 'sig_recent_ice',
+      call_id: 'slow_ice_with_signal',
+      sender_id: USER_A,
+      receiver_id: USER_B,
+      signal_type: 'ice_candidate',
+      payload: { candidate: 'cand' },
+      created_at: new Date(tNow - 20_000).toISOString(), // 20s ago (within 90s grace)
+    },
+  ];
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'healthy_connecting_90s',
+      conversation_id: CONV_AB,
+      initiator_id: USER_A,
+      callee_id: USER_B,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'connecting',
+      started_at: new Date(tNow - 90_000).toISOString(), // 90s connecting (< 180s)
+    },
+    {
+      id: 'slow_ice_with_signal',
+      conversation_id: CONV_BC,
+      initiator_id: USER_C,
+      callee_id: USER_D,
+      mode: 'video',
+      media_kind: 'video',
+      status: 'active',
+      signaling_state: 'connecting',
+      started_at: new Date(tNow - 210_000).toISOString(), // 210s connecting WITH recent ICE signal
+    },
+    {
+      id: 'healthy_active_30m',
+      conversation_id: CONV_DB,
+      initiator_id: USER_EVE,
+      callee_id: 'ffffffff-2222-4222-8222-222222222222',
+      mode: 'video',
+      media_kind: 'video',
+      status: 'active',
+      signaling_state: 'active',
+      started_at: new Date(tNow - 30 * 60_000).toISOString(), // 30 minutes active (< 2h)
+    },
+  ];
+  RESERVATIONS_TABLE = [];
+  await reapStaleCalls(dbEnv, [USER_A, USER_B, USER_C, USER_D, USER_EVE], tNow);
+  assert(
+    CALL_SESSIONS_TABLE[0].status === 'active' &&
+      CALL_SESSIONS_TABLE[1].status === 'active' &&
+      CALL_SESSIONS_TABLE[2].status === 'active',
+    '27-29. Connecting sessions at 90s (<180s), slow ICE connecting sessions >180s with recent signals, and active 30m calls are ALL protected'
+  );
+
+  // Test 30: Member -> Guest video rejection & UI zero-alert / undefined isGuest check
+  const memberToGuestVideoReq = new Request('https://chatlustora.com/api/webrtc/call/initiate', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${createMockJwt(USER_B)}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      calleeId: guestSess.id,
+      mediaKind: 'video',
+      conversationId: CONV_GUEST_B,
+    }),
+  });
+  const memberToGuestVideoResp = await worker.fetch(memberToGuestVideoReq, workerEnv);
+  const memberToGuestVideoJson: any = await memberToGuestVideoResp.json();
+  const paneSrc = fs.readFileSync(path.resolve('src/components/chat/PrivateChatPane.tsx'), 'utf-8');
+  assert(
+    memberToGuestVideoResp.status === 403 &&
+      memberToGuestVideoJson.code === 'GUEST_PARTNER_VIDEO_FORBIDDEN' &&
+      !paneSrc.includes('alert(') &&
+      paneSrc.includes('partner.isGuest === true') &&
+      paneSrc.includes('partnerIsGuest: partner.isGuest'),
+    '30. Member-to-guest video call blocked with GUEST_PARTNER_VIDEO_FORBIDDEN, PrivateChatPane removes window.alert & allows registered members when partner.isGuest is undefined'
   );
 
   console.log(`\n=== Phase 2 Calling & Concurrency Tests Complete: ${passed}/${total} Passed ===`);

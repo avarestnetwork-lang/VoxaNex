@@ -84,36 +84,20 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
 
-  const { initiateCall, activeCall, isCallModalOpen } = useCall();
+  const { initiateCall, activeCall, isCallModalOpen, showCallNotice } = useCall();
   const [isStartingCall, setIsStartingCall] = useState<'audio' | 'video' | null>(null);
 
   const isGuestUser = currentUser.isGuest === true;
-  const isPartnerVerifiedMember = partner.isGuest === false;
+  const isPartnerKnownGuest = partner.isGuest === true;
   const isCallBlocked = Boolean(activeCall) || isCallModalOpen || Boolean(isStartingCall);
   const canInitiateAudio = !isCallBlocked;
-  const canInitiateVideo = !isGuestUser && isPartnerVerifiedMember && !isCallBlocked;
+  const canInitiateVideo = !isGuestUser && !isPartnerKnownGuest && !isCallBlocked;
 
   const handleStartCall = async (mediaKind: 'audio' | 'video') => {
-    if (mediaKind === 'video') {
-      if (currentUser.isGuest) {
-        alert(
-          language === 'bn'
-            ? 'ভিডিও কলের জন্য একটি রেজিস্টার্ড অ্যাকাউন্ট প্রয়োজন। অনুগ্রহ করে ফ্রি রেজিস্টার করুন।'
-            : 'Video calls require a registered account. Please register to unlock video calls.'
-        );
-        return;
-      }
-      if (partner.isGuest !== false) {
-        alert(
-          language === 'bn'
-            ? 'অতিথি ব্যবহারকারীর সাথে ভিডিও কল সম্ভব নয়। অনুগ্রহ করে অডিও কল করুন।'
-            : 'Video calls are not available with guest participants. Please place an audio call instead.'
-        );
-        return;
-      }
-    }
-    if (activeCall || isCallModalOpen || isStartingCall) {
-      alert(language === 'bn' ? 'একটি কল ইতিমধ্যে চলছে বা প্রক্রিয়াধীন আছে।' : 'A call is already active or in progress.');
+    if (isCallBlocked) {
+      showCallNotice(
+        language === 'bn' ? 'একটি কল ইতিমধ্যে চলছে বা প্রক্রিয়াধীন আছে।' : 'A call is already active or in progress.'
+      );
       return;
     }
 
@@ -124,11 +108,12 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
       calleeAvatar: partner.avatar,
       mediaKind,
       conversationId: activeConversationId || conversationId,
+      partnerIsGuest: partner.isGuest,
     });
     setIsStartingCall(null);
 
-    if (!res.success) {
-      alert(res.error || (language === 'bn' ? 'কল শুরু করা ব্যর্থ হয়েছে' : 'Failed to start call'));
+    if (!res.success && res.error) {
+      showCallNotice(res.error, res.requiresRegistration);
     }
   };
 
@@ -455,7 +440,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
             title={
               isGuestUser
                 ? (language === 'bn' ? 'ভিডিও কলের জন্য রেজিস্ট্রেশন করুন' : 'Register to unlock video calls')
-                : !isPartnerVerifiedMember
+                : isPartnerKnownGuest
                 ? (language === 'bn' ? 'অতিথি পার্টনারের সাথে ভিডিও কল সম্ভব নয়' : 'Video calls unavailable with guest partner')
                 : canInitiateVideo
                 ? (language === 'bn' ? 'ভিডিও কল শুরু করুন' : 'Start video call')

@@ -27,6 +27,8 @@ import {
   leaveBroadcastViewerLease,
 } from './lib/broadcastRegistry';
 import {
+  CALL_RING_TIMEOUT_MS,
+  reapStaleCalls,
   createDurableCallSession,
   getDurableCallById,
   acceptDurableCall,
@@ -35,6 +37,7 @@ import {
   postDurableCallSignal,
   getActiveCallForUserDurable,
   getCallSignalsDurable,
+  getMissedCallsForUserDurable,
   ALLOWED_SIGNAL_TYPES,
   AllowedSignalType,
 } from './lib/callRegistry';
@@ -7853,7 +7856,8 @@ async function authorizeConversationAccess(
         url,
         guestSecretInfo,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
-        supabaseClient
+        supabaseClient,
+        env
       );
       if ('errorResponse' in authResult) return authResult.errorResponse;
       if (authResult.verifiedUserId !== targetUserId) {
@@ -7937,10 +7941,18 @@ async function authorizeConversationAccess(
 
     const emitTimedOutCallEvents = async (timedOutCalls?: any[]) => {
       if (!Array.isArray(timedOutCalls) || timedOutCalls.length === 0) return;
+      const ringTimeoutSec = Math.round(CALL_RING_TIMEOUT_MS / 1000);
       for (const tc of timedOutCalls) {
         const timeoutPayload = {
           callId: tc.callId,
-          reason: tc.endedReason || 'Missed call (no answer after 45s)',
+          conversationId: tc.conversationId,
+          initiator: tc.initiator,
+          callee: tc.callee,
+          mediaKind: tc.mediaKind || 'audio',
+          outcome: tc.outcome || 'no_answer',
+          startedAt: tc.startedAt,
+          endedAt: tc.endedAt,
+          reason: tc.endedReason || `Missed call (no answer after ${ringTimeoutSec}s)`,
           timestamp: new Date().toISOString(),
         };
         await Promise.all([
@@ -8321,6 +8333,51 @@ async function authorizeConversationAccess(
       }
 
       return jsonResponse({ success: true, call: activeRes.data || null });
+    }
+
+    // GET /api/webrtc/calls/missed (also /api/webrtc/call/missed before :callId match)
+    if (
+      (url.pathname === '/api/webrtc/calls/missed' || url.pathname === '/api/webrtc/call/missed') &&
+      request.method === 'GET'
+    ) {
+      const authResult = await authenticateRequest(
+        request,
+        url,
+        guestSecretInfo,
+        { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
+        supabaseClient,
+        env
+      );
+      if ('errorResponse' in authResult) return authResult.errorResponse;
+
+      const sinceParam = url.searchParams.get('since');
+      let sinceMs: number | undefined = undefined;
+      if (sinceParam) {
+        const asNum = Number(sinceParam);
+        if (Number.isFinite(asNum) && asNum > 0) {
+          sinceMs = asNum;
+        } else {
+          const asDate = Date.parse(sinceParam);
+          if (Number.isFinite(asDate) && asDate > 0) sinceMs = asDate;
+        }
+      }
+
+      const reaped = await reapStaleCalls(getCallDbEnv(), [authResult.verifiedUserId]);
+      await emitTimedOutCallEvents(reaped);
+
+      const missedRes = await getMissedCallsForUserDurable(
+        getCallDbEnv(),
+        authResult.verifiedUserId,
+        sinceMs
+      );
+      if (!missedRes.ok) {
+        return jsonResponse(
+          { success: false, code: missedRes.code, error: missedRes.error || 'Failed to load missed calls.' },
+          missedRes.status
+        );
+      }
+
+      return jsonResponse({ success: true, calls: missedRes.data || [] });
     }
 
     // GET /api/webrtc/call/:callId/signals

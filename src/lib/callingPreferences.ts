@@ -63,11 +63,13 @@ export function formatCallOutcomeMessage(
   switch (outcome) {
     case 'declined':
     case 'busy':
-      return language === 'bn' ? `${cleanName} এখন ব্যস্ত আছেন` : `${cleanName} is busy now`;
+      return language === 'bn' ? `${cleanName} এখন ব্যস্ত আছেন।` : `${cleanName} is busy now.`;
     case 'connected_elsewhere':
-      return language === 'bn' ? `${cleanName} অন্য একটি কলে সংযুক্ত আছেন` : `${cleanName} is connected to another call`;
+      return language === 'bn'
+        ? `${cleanName} অন্য একটি কলে যুক্ত আছেন।`
+        : `${cleanName} is connected to another call.`;
     case 'no_answer':
-      return language === 'bn' ? 'কোনো উত্তর নেই' : 'No answer';
+      return language === 'bn' ? 'কেউ কলটি রিসিভ করেননি।' : 'No answer';
     case 'cancelled':
       return language === 'bn' ? 'কল বাতিল করা হয়েছে' : 'Call cancelled';
     case 'failed':
@@ -77,6 +79,22 @@ export function formatCallOutcomeMessage(
     default:
       return language === 'bn' ? 'কল সমাপ্ত হয়েছে' : 'Call ended';
   }
+}
+
+export function formatMissedCallForCalleeMessage(
+  callerDisplayName: string = 'User',
+  mediaKind: CallMediaKind = 'audio',
+  language: AppLanguage = 'en'
+): string {
+  const cleanName = callerDisplayName?.trim() || (language === 'bn' ? 'ব্যবহারকারী' : 'User');
+  if (language === 'bn') {
+    return mediaKind === 'video'
+      ? `${cleanName}-এর ভিডিও কলটি মিস করেছেন।`
+      : `${cleanName}-এর অডিও কলটি মিস করেছেন।`;
+  }
+  return mediaKind === 'video'
+    ? `Missed video call from ${cleanName}.`
+    : `Missed audio call from ${cleanName}.`;
 }
 
 export function mapCallServerErrorMessage(
@@ -89,17 +107,19 @@ export function mapCallServerErrorMessage(
   switch (code) {
     case 'connected_elsewhere':
     case 'CALLEE_CONNECTED_ELSEWHERE':
-      return language === 'bn' ? `${cleanName} অন্য একটি কলে সংযুক্ত আছেন` : `${cleanName} is connected to another call`;
+      return language === 'bn'
+        ? `${cleanName} অন্য একটি কলে যুক্ত আছেন।`
+        : `${cleanName} is connected to another call.`;
     case 'declined':
     case 'busy':
     case 'CALLEE_BUSY':
-      return language === 'bn' ? `${cleanName} এখন ব্যস্ত আছেন` : `${cleanName} is busy now`;
+      return language === 'bn' ? `${cleanName} এখন ব্যস্ত আছেন।` : `${cleanName} is busy now.`;
     case 'INITIATOR_BUSY':
       return language === 'bn' ? 'আপনি ইতিমধ্যে একটি সক্রিয় কলে রয়েছেন।' : 'You are already in an active or pending call.';
     case 'cancelled':
       return language === 'bn' ? 'কল বাতিল করা হয়েছে' : 'Call cancelled';
     case 'no_answer':
-      return language === 'bn' ? 'কোনো উত্তর নেই' : 'No answer';
+      return language === 'bn' ? 'কেউ কলটি রিসিভ করেননি।' : 'No answer';
     case 'failed':
       return language === 'bn' ? 'সংযোগ ব্যর্থ হয়েছে' : 'Connection failed';
     case 'GUEST_VIDEO_CALL_FORBIDDEN':
