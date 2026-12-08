@@ -155,13 +155,25 @@ export function validateGuestToken(token: string): {
     const payloadJson = Buffer.from(base64Payload, 'base64url').toString('utf-8');
     const payload = JSON.parse(payloadJson);
 
-    if (Date.now() > payload.exp) {
+    if (
+      !payload ||
+      typeof payload.sid !== 'string' ||
+      !payload.sid ||
+      typeof payload.exp !== 'number' ||
+      !Number.isFinite(payload.exp) ||
+      Date.now() >= payload.exp
+    ) {
       return { valid: false, reason: 'Guest session has expired' };
+    }
+
+    const activeEntry = activeSessions.get(payload.sid);
+    if (activeEntry?.isRevoked) {
+      return { valid: false, reason: 'Guest session has been revoked by security policy' };
     }
 
     // Fallback to payload if not in activeSessions Map
     const payloadCountry = normalizeCountryCode(payload.cty ?? payload.country);
-    const session = activeSessions.get(payload.sid) || {
+    const session = activeEntry || {
         id: payload.sid,
         token,
         tokenHash,

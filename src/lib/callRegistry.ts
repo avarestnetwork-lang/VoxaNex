@@ -505,25 +505,90 @@ export async function validateCallParticipantsAuthorization(
   };
 }
 
-async function hasRecentSignalActivity(
+export type SignalActivityStatus = 'active' | 'inactive' | 'unverified';
+
+const MAX_SIGNAL_VERIFICATION_BATCH = 25;
+
+export async function checkRecentSignalActivityBatch(
+  db: { url: string; key: string },
+  callIds: string[],
+  nowMs: number,
+  graceMs: number = CALL_CONNECTING_SIGNAL_GRACE_MS
+): Promise<Map<string, SignalActivityStatus>> {
+  const statusMap = new Map<string, SignalActivityStatus>();
+  const cleanIds = Array.from(
+    new Set(callIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean))
+  ).slice(0, MAX_SIGNAL_VERIFICATION_BATCH);
+
+  if (cleanIds.length === 0) return statusMap;
+
+  for (const cid of cleanIds) {
+    statusMap.set(cid, 'unverified');
+  }
+
+  try {
+    const cutoffIso = new Date(nowMs - graceMs).toISOString();
+    const queryUrl =
+      cleanIds.length === 1
+        ? `${db.url}/rest/v1/webrtc_signals?call_id=eq.${encodeURIComponent(cleanIds[0])}&created_at=gt.${encodeURIComponent(cutoffIso)}&select=id,call_id&limit=1`
+        : `${db.url}/rest/v1/webrtc_signals?call_id=in.(${cleanIds.map((id) => encodeURIComponent(id)).join(',')})&created_at=gt.${encodeURIComponent(cutoffIso)}&select=id,call_id`;
+
+    const res = await fetch(queryUrl, { headers: getDbHeaders(db.key) });
+    if (!res || !res.ok) {
+      return statusMap;
+    }
+
+    let rows: unknown;
+    try {
+      rows = await res.json();
+    } catch {
+      return statusMap;
+    }
+
+    if (!Array.isArray(rows)) {
+      return statusMap;
+    }
+
+    if (cleanIds.length === 1) {
+      statusMap.set(cleanIds[0], rows.length > 0 ? 'active' : 'inactive');
+      return statusMap;
+    }
+
+    const activeCallIds = new Set<string>();
+    let hasUnidentifiableRows = false;
+    for (const row of rows) {
+      const cid = typeof (row as any)?.call_id === 'string' ? (row as any).call_id.trim() : '';
+      if (cid) {
+        activeCallIds.add(cid);
+      } else {
+        hasUnidentifiableRows = true;
+      }
+    }
+
+    for (const cid of cleanIds) {
+      if (activeCallIds.has(cid)) {
+        statusMap.set(cid, 'active');
+      } else if (!hasUnidentifiableRows) {
+        statusMap.set(cid, 'inactive');
+      }
+    }
+
+    return statusMap;
+  } catch {
+    return statusMap;
+  }
+}
+
+export async function checkRecentSignalActivity(
   db: { url: string; key: string },
   callId: string,
   nowMs: number,
   graceMs: number = CALL_CONNECTING_SIGNAL_GRACE_MS
-): Promise<boolean> {
-  if (!callId) return false;
-  try {
-    const cutoffIso = new Date(nowMs - graceMs).toISOString();
-    const res = await fetch(
-      `${db.url}/rest/v1/webrtc_signals?call_id=eq.${encodeURIComponent(callId)}&created_at=gt.${encodeURIComponent(cutoffIso)}&select=id&limit=1`,
-      { headers: getDbHeaders(db.key) }
-    );
-    if (!res.ok) return false;
-    const rows: any = await res.json().catch(() => []);
-    return Array.isArray(rows) && rows.length > 0;
-  } catch {
-    return false;
-  }
+): Promise<SignalActivityStatus> {
+  const cleanId = typeof callId === 'string' ? callId.trim() : '';
+  if (!cleanId) return 'unverified';
+  const batch = await checkRecentSignalActivityBatch(db, [cleanId], nowMs, graceMs);
+  return batch.get(cleanId) ?? 'unverified';
 }
 
 /**
@@ -600,26 +665,25 @@ export async function reapStaleCalls(
       }
     }
 
-    // 2. Clean up half-accepted/connecting calls stuck beyond connecting TTL (180s) ONLY if no recent signaling activity
+    // 2. Clean up half-accepted/connecting calls stuck beyond connecting TTL (180s)
+    // ONLY when signal verification succeeds and confirms no recent signaling activity.
     const connectingCandidateUrl =
       `${db.url}/rest/v1/call_sessions` +
       `?status=eq.active&signaling_state=in.(connecting,accepted)&started_at=lte.${encodeURIComponent(connectingCutoffIso)}` +
       userFilter +
-      `&select=id`;
+      `&select=id&limit=${MAX_SIGNAL_VERIFICATION_BATCH}`;
 
     const connCandRes = await fetch(connectingCandidateUrl, { headers: getDbHeaders(db.key) }).catch(() => null);
     if (connCandRes && connCandRes.ok) {
-      const candidates: any = await connCandRes.json().catch(() => []);
+      const candidates: any = await connCandRes.json().catch(() => null);
       if (Array.isArray(candidates) && candidates.length > 0) {
-        const staleConnectingIds: string[] = [];
-        for (const cand of candidates) {
-          const cid = typeof cand?.id === 'string' ? cand.id.trim() : '';
-          if (!cid) continue;
-          const activeSignal = await hasRecentSignalActivity(db, cid, nowMs);
-          if (!activeSignal) {
-            staleConnectingIds.push(cid);
-          }
-        }
+        const candidateIds = candidates
+          .map((cand: any) => (typeof cand?.id === 'string' ? cand.id.trim() : ''))
+          .filter(Boolean);
+        const signalStatusMap = await checkRecentSignalActivityBatch(db, candidateIds, nowMs);
+        const staleConnectingIds = candidateIds.filter(
+          (cid) => signalStatusMap.get(cid) === 'inactive'
+        );
         if (staleConnectingIds.length > 0) {
           const connectingPatchUrl =
             `${db.url}/rest/v1/call_sessions` +
@@ -807,6 +871,26 @@ async function reconcileOrphanedReservationsOnConflict(
       }
     }
 
+    const connectingCandidatesForSignalCheck: string[] = [];
+    for (const cid of callIds) {
+      const sess = sessionById.get(cid);
+      if (!sess || sess.status !== 'active') continue;
+      const startedMs = sess.started_at ? Date.parse(sess.started_at) : NaN;
+      const state = String(sess.signaling_state || '').trim().toLowerCase();
+      if (
+        (state === 'connecting' || state === 'accepted') &&
+        Number.isFinite(startedMs) &&
+        nowMs - startedMs >= CALL_CONNECTING_STALE_TTL_MS
+      ) {
+        connectingCandidatesForSignalCheck.push(cid);
+      }
+    }
+
+    const signalStatusMap =
+      connectingCandidatesForSignalCheck.length > 0
+        ? await checkRecentSignalActivityBatch(db, connectingCandidatesForSignalCheck, nowMs)
+        : new Map<string, SignalActivityStatus>();
+
     const orphanCallIds: string[] = [];
     const staleParticipantIds: string[] = [];
 
@@ -823,13 +907,11 @@ async function reconcileOrphanedReservationsOnConflict(
         (state === 'initiated' || state === 'ringing') &&
         Number.isFinite(startedMs) &&
         nowMs - startedMs >= CALL_RING_TIMEOUT_MS;
-      let isStaleConnecting =
+      const isStaleConnecting =
         (state === 'connecting' || state === 'accepted') &&
         Number.isFinite(startedMs) &&
-        nowMs - startedMs >= CALL_CONNECTING_STALE_TTL_MS;
-      if (isStaleConnecting && (await hasRecentSignalActivity(db, cid, nowMs))) {
-        isStaleConnecting = false;
-      }
+        nowMs - startedMs >= CALL_CONNECTING_STALE_TTL_MS &&
+        signalStatusMap.get(cid) === 'inactive';
       const isStaleActive =
         state === 'active' &&
         Number.isFinite(startedMs) &&
@@ -925,36 +1007,53 @@ export async function createDurableCallSession(
     };
   }
 
-  const isGenuinelyActiveRow = async (r: any): Promise<boolean> => {
-    if (!r || r.status !== 'active') return false;
-    const state = String(r.signaling_state || '').trim().toLowerCase();
-    if (['ended', 'rejected', 'missed', 'timed_out', 'failed', 'cancelled', 'declined'].includes(state)) {
-      return false;
-    }
-    const startedMs = r.started_at ? Date.parse(r.started_at) : NaN;
-    if (!Number.isFinite(startedMs)) return true;
-    const ageMs = nowMs - startedMs;
-    if ((state === 'initiated' || state === 'ringing') && ageMs >= CALL_RING_TIMEOUT_MS) {
-      return false;
-    }
-    if ((state === 'connecting' || state === 'accepted') && ageMs >= CALL_CONNECTING_STALE_TTL_MS) {
-      return await hasRecentSignalActivity(db, String(r.id || ''), nowMs);
-    }
-    if (state === 'active' && ageMs >= CALL_ACTIVE_STALE_TTL_MS) {
-      return false;
-    }
-    return true;
-  };
-
   const evaluateBusyRows = async (activeRows: any[]): Promise<CallRegistryResult<CallSessionData> | null> => {
     if (!Array.isArray(activeRows) || activeRows.length === 0) return null;
 
-    const genuineRows: any[] = [];
-    for (const row of activeRows) {
-      if (await isGenuinelyActiveRow(row)) {
-        genuineRows.push(row);
+    const connectingIdsToCheck: string[] = [];
+    for (const r of activeRows) {
+      if (!r || r.status !== 'active') continue;
+      const state = String(r.signaling_state || '').trim().toLowerCase();
+      const startedMs = r.started_at ? Date.parse(r.started_at) : NaN;
+      if (
+        (state === 'connecting' || state === 'accepted') &&
+        Number.isFinite(startedMs) &&
+        nowMs - startedMs >= CALL_CONNECTING_STALE_TTL_MS &&
+        typeof r.id === 'string' &&
+        r.id.trim()
+      ) {
+        connectingIdsToCheck.push(r.id.trim());
       }
     }
+
+    const signalStatusMap =
+      connectingIdsToCheck.length > 0
+        ? await checkRecentSignalActivityBatch(db, connectingIdsToCheck, nowMs)
+        : new Map<string, SignalActivityStatus>();
+
+    const isGenuinelyActiveRow = (r: any): boolean => {
+      if (!r || r.status !== 'active') return false;
+      const state = String(r.signaling_state || '').trim().toLowerCase();
+      if (['ended', 'rejected', 'missed', 'timed_out', 'failed', 'cancelled', 'declined'].includes(state)) {
+        return false;
+      }
+      const startedMs = r.started_at ? Date.parse(r.started_at) : NaN;
+      if (!Number.isFinite(startedMs)) return true;
+      const ageMs = nowMs - startedMs;
+      if ((state === 'initiated' || state === 'ringing') && ageMs >= CALL_RING_TIMEOUT_MS) {
+        return false;
+      }
+      if ((state === 'connecting' || state === 'accepted') && ageMs >= CALL_CONNECTING_STALE_TTL_MS) {
+        const cid = typeof r.id === 'string' ? r.id.trim() : '';
+        return signalStatusMap.get(cid) !== 'inactive';
+      }
+      if (state === 'active' && ageMs >= CALL_ACTIVE_STALE_TTL_MS) {
+        return false;
+      }
+      return true;
+    };
+
+    const genuineRows = activeRows.filter(isGenuinelyActiveRow);
     if (genuineRows.length === 0) return null;
 
     const initBusy = genuineRows.some(

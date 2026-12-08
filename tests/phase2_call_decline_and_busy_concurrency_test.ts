@@ -287,7 +287,12 @@ function setupFetchMock() {
         const createdGt = u.searchParams.get('created_at');
         const createdGtMs = createdGt && createdGt.startsWith('gt.') ? new Date(createdGt.slice(3)).getTime() : null;
         let rows = [...WEBRTC_SIGNALS_TABLE];
-        if (callEq && callEq.startsWith('eq.')) rows = rows.filter((s) => s.call_id === callEq.slice(3));
+        if (callEq && callEq.startsWith('eq.')) {
+          rows = rows.filter((s) => s.call_id === callEq.slice(3));
+        } else if (callEq && callEq.startsWith('in.(')) {
+          const cids = callEq.slice(4, -1).split(',');
+          rows = rows.filter((s) => cids.includes(s.call_id));
+        }
         if (recvEq && recvEq.startsWith('eq.')) rows = rows.filter((s) => s.receiver_id === recvEq.slice(3));
         if (createdGtMs !== null) rows = rows.filter((s) => new Date(s.created_at).getTime() > createdGtMs);
         return new Response(JSON.stringify(rows), {

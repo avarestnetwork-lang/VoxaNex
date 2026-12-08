@@ -223,7 +223,12 @@ export async function authenticateRequest(
       return { errorCode: 400, error: 'Conflicting guest authentication tokens in header and body.' };
     }
 
-    const authCheck = validateGuestToken(finalGuestToken);
+    let authCheck: ReturnType<typeof validateGuestToken>;
+    try {
+      authCheck = validateGuestToken(finalGuestToken);
+    } catch {
+      return { errorCode: 503, error: 'Server configuration error: Guest session authentication unavailable.' };
+    }
     if (!authCheck.valid || !authCheck.session) {
       return { errorCode: 401, error: `Unauthorized: ${authCheck.reason || 'Invalid or expired guest session token.'}` };
     }
@@ -1476,13 +1481,38 @@ export function createExpressApp(dbEnvOverride?: {
     res.json({ success: true, call: call || null });
   });
 
-  // Query Missed Calls for Callee (Express dev server parity)
+  // Query Missed Calls for Callee (supports both registered members & verified guests, matching Worker)
   app.get(['/api/webrtc/calls/missed', '/api/webrtc/call/missed'], async (req, res) => {
-    const auth = await requireRegisteredCallAuth(req, res);
-    if (!auth) return;
-    const rawSince = Number(req.query.since);
-    const sinceMs = Number.isFinite(rawSince) && rawSince > 0 ? rawSince : undefined;
-    const calls = getMissedCallsForUser(auth.verifiedUserId, sinceMs, 10);
+    const authResult = await authenticateRequest(req, dbEnv);
+    if ('errorCode' in authResult) {
+      return res.status(authResult.errorCode).json({ success: false, error: authResult.error });
+    }
+
+    const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+    const requestedCalleeId = typeof req.query.calleeId === 'string' ? req.query.calleeId.trim() : '';
+    if (
+      (requestedUserId && requestedUserId !== authResult.verifiedUserId) ||
+      (requestedCalleeId && requestedCalleeId !== authResult.verifiedUserId)
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Cannot query another user's missed calls.",
+      });
+    }
+
+    const sinceParam = typeof req.query.since === 'string' ? req.query.since : undefined;
+    let sinceMs: number | undefined = undefined;
+    if (sinceParam) {
+      const asNum = Number(sinceParam);
+      if (Number.isFinite(asNum) && asNum > 0) {
+        sinceMs = asNum;
+      } else {
+        const asDate = Date.parse(sinceParam);
+        if (Number.isFinite(asDate) && asDate > 0) sinceMs = asDate;
+      }
+    }
+
+    const calls = getMissedCallsForUser(authResult.verifiedUserId, sinceMs, 10);
     res.json({ success: true, calls });
   });
 

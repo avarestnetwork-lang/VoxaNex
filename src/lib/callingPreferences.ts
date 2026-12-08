@@ -295,3 +295,219 @@ export function evaluateIncomingCallAcceptGate(params: {
 
   return { allowed: true };
 }
+
+export const SEEN_MISSED_STORAGE_PREFIX = 'chatlustora_seen_missed_calls_';
+
+export interface MinimalStorageLike {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+}
+
+function resolveStorage(storage?: MinimalStorageLike | null): MinimalStorageLike | null {
+  if (storage) return storage;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function readSeenMissedCalls(
+  userId: string,
+  storage?: MinimalStorageLike | null
+): string[] {
+  if (!userId) return [];
+  try {
+    const store = resolveStorage(storage);
+    if (!store) return [];
+    const raw = store.getItem(`${SEEN_MISSED_STORAGE_PREFIX}${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function hasSeenMissedCall(
+  userId: string,
+  callId: string,
+  storage?: MinimalStorageLike | null
+): boolean {
+  if (!userId || !callId) return false;
+  return readSeenMissedCalls(userId, storage).includes(callId);
+}
+
+export function markMissedCallSeen(
+  userId: string,
+  callId: string,
+  storage?: MinimalStorageLike | null
+): void {
+  if (!userId || !callId) return;
+  try {
+    const store = resolveStorage(storage);
+    if (!store) return;
+    const prev = readSeenMissedCalls(userId, store);
+    if (prev.includes(callId)) return;
+    const next = [...prev.slice(-49), callId];
+    store.setItem(`${SEEN_MISSED_STORAGE_PREFIX}${userId}`, JSON.stringify(next));
+  } catch {
+    // Non-fatal storage error
+  }
+}
+
+export interface MissedCallNoticeEntry {
+  callId: string;
+  initiatorNickname: string;
+  mediaKind: CallMediaKind;
+  message: string;
+}
+
+export interface MissedCallNotificationState {
+  activeNotice: MissedCallNoticeEntry | null;
+  pendingQueue: Array<{
+    callId: string;
+    calleeId: string;
+    initiatorNickname: string;
+    mediaKind: CallMediaKind;
+  }>;
+  surfacedCallIds: Set<string>;
+}
+
+export function createMissedCallNotificationState(): MissedCallNotificationState {
+  return {
+    activeNotice: null,
+    pendingQueue: [],
+    surfacedCallIds: new Set<string>(),
+  };
+}
+
+function toQueueItem(
+  call: {
+    callId?: string;
+    callee?: { id?: string };
+    initiator?: { nickname?: string };
+    mediaKind?: CallMediaKind;
+  },
+  userId: string
+): {
+  callId: string;
+  calleeId: string;
+  initiatorNickname: string;
+  mediaKind: CallMediaKind;
+} | null {
+  const callId = typeof call?.callId === 'string' ? call.callId.trim() : '';
+  if (!callId || call?.callee?.id !== userId) return null;
+  return {
+    callId,
+    calleeId: userId,
+    initiatorNickname: call.initiator?.nickname || 'User',
+    mediaKind: call.mediaKind === 'video' ? 'video' : 'audio',
+  };
+}
+
+/**
+ * Integrates one or more missed calls (from hydration API or realtime SSE) into the
+ * sequential notification queue without marking queued calls as seen prematurely.
+ * Only the single call immediately surfaced into `activeNotice` is marked seen.
+ */
+export function ingestMissedCallsForUser(params: {
+  state: MissedCallNotificationState;
+  calls: Array<{
+    callId?: string;
+    callee?: { id?: string };
+    initiator?: { nickname?: string };
+    mediaKind?: CallMediaKind;
+  }>;
+  userId: string;
+  language: AppLanguage;
+  hasOtherActiveNotice?: boolean;
+  storage?: MinimalStorageLike | null;
+}): MissedCallNotificationState {
+  const { state, calls, userId, language, hasOtherActiveNotice = false, storage } = params;
+  if (!userId || !Array.isArray(calls) || calls.length === 0) {
+    return state;
+  }
+
+  const nextQueuedIds = new Set(state.pendingQueue.map((item) => item.callId));
+  const nextQueue = [...state.pendingQueue];
+
+  for (const rawCall of calls) {
+    const item = toQueueItem(rawCall, userId);
+    if (!item) continue;
+    if (state.surfacedCallIds.has(item.callId)) continue;
+    if (state.activeNotice?.callId === item.callId) continue;
+    if (nextQueuedIds.has(item.callId)) continue;
+    if (hasSeenMissedCall(userId, item.callId, storage)) continue;
+    nextQueuedIds.add(item.callId);
+    nextQueue.push(item);
+  }
+
+  if (state.activeNotice || hasOtherActiveNotice) {
+    return {
+      ...state,
+      pendingQueue: nextQueue,
+    };
+  }
+
+  return advanceNextMissedCallNotice({
+    state: {
+      ...state,
+      pendingQueue: nextQueue,
+    },
+    userId,
+    language,
+    storage,
+  });
+}
+
+/**
+ * Pops and marks seen ONLY the next single unseen missed call when surfacing it.
+ */
+export function advanceNextMissedCallNotice(params: {
+  state: MissedCallNotificationState;
+  userId: string;
+  language: AppLanguage;
+  storage?: MinimalStorageLike | null;
+}): MissedCallNotificationState {
+  const { state, userId, language, storage } = params;
+  const remaining = [...state.pendingQueue];
+
+  while (remaining.length > 0) {
+    const candidate = remaining.shift()!;
+    if (
+      state.surfacedCallIds.has(candidate.callId) ||
+      hasSeenMissedCall(userId, candidate.callId, storage)
+    ) {
+      continue;
+    }
+    const nextSurfaced = new Set(state.surfacedCallIds);
+    nextSurfaced.add(candidate.callId);
+    markMissedCallSeen(userId, candidate.callId, storage);
+
+    return {
+      activeNotice: {
+        callId: candidate.callId,
+        initiatorNickname: candidate.initiatorNickname,
+        mediaKind: candidate.mediaKind,
+        message: formatMissedCallForCalleeMessage(
+          candidate.initiatorNickname,
+          candidate.mediaKind,
+          language
+        ),
+      },
+      pendingQueue: remaining,
+      surfacedCallIds: nextSurfaced,
+    };
+  }
+
+  return {
+    ...state,
+    activeNotice: null,
+    pendingQueue: [],
+  };
+}
+

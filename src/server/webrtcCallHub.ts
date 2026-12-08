@@ -387,6 +387,7 @@ function handleCallTimeout(callId: string) {
   call.status = 'missed';
   call.endedAt = Date.now();
   call.endedReason = 'No answer (timed out)';
+  call.outcome = 'no_answer';
 
   userActiveCall.delete(call.initiator.id);
   userActiveCall.delete(call.callee.id);
