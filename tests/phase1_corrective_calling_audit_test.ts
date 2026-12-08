@@ -34,8 +34,10 @@ import * as path from 'path';
 import crypto from 'crypto';
 import worker from '../src/worker';
 import { createExpressApp } from '../server';
-import { createGuestSession, revokeGuestSession } from '../src/server/guestSessionManager';
+import { createGuestSession, revokeGuestSession, validateGuestToken, MAX_GUEST_SESSION_ID_LENGTH } from '../src/server/guestSessionManager';
 import { initiateCall, checkCallRateLimit } from '../src/server/webrtcCallHub';
+import { WebRTCService } from '../src/services/webrtcService';
+import { createCallNoticeHandler } from '../src/context/CallContext';
 import {
   CALL_CONNECTING_STALE_TTL_MS,
   CALL_RING_TIMEOUT_MS,
@@ -45,10 +47,10 @@ import {
 } from '../src/lib/callRegistry';
 import {
   advanceNextMissedCallNotice,
+  CallNoticePayload,
   createMissedCallNotificationState,
   hasSeenMissedCall,
   ingestMissedCallsForUser,
-  markMissedCallSeen,
   MinimalStorageLike,
 } from '../src/lib/callingPreferences';
 import { CallSessionData } from '../src/types';
@@ -930,6 +932,400 @@ async function runTests() {
           spoofHeaderJson.calls.every((c: any) => c.callee?.id === guest1.id) &&
           !spoofHeaderJson.calls.some((c: any) => c.callee?.id === MEMBER_B || c.callee?.id === guest2.id),
         '20. Client-supplied identity headers cannot override verified guest identity on Express'
+      );
+
+      // =========================================================================
+      // SECTION 4: FINAL CALLCONTEXT QUEUE & GUEST SID HARDENING (CASES 21–30)
+      // =========================================================================
+      console.log('\n--- Section 4: CallContext Runtime Queue & Guest SID Length Hardening ---');
+
+      const createCallContextHarness = (
+        userId: string,
+        initialLang: 'en' | 'bn' = 'en',
+        storage: MinimalStorageLike = createMemoryStorage()
+      ) => {
+        let activeCall: CallSessionData | null = null;
+        let isCallModalOpen = false;
+        let currentNotice: CallNoticePayload | null = null;
+        let pendingCount = 0;
+        let deviceError: string | null = null;
+        let currentLang: 'en' | 'bn' = initialLang;
+        const noticeHistory: Array<CallNoticePayload | null> = [];
+
+        const svc = new WebRTCService();
+        const handler = createCallNoticeHandler({
+          getUserId: () => userId,
+          getLanguage: () => currentLang,
+          onNoticeChange: (n) => {
+            currentNotice = n;
+            noticeHistory.push(n);
+          },
+          onPendingCountChange: (c) => {
+            pendingCount = c;
+          },
+          onDeviceError: (err) => {
+            deviceError = err;
+          },
+          storage,
+        });
+
+        svc.onMissedCall((missed) => {
+          handler.processMissedCalls([missed]);
+        });
+        svc.onCallStatus((call) => {
+          const isTerminal =
+            call.status === 'ended' ||
+            call.status === 'rejected' ||
+            call.status === 'missed' ||
+            call.status === 'failed';
+          activeCall = call;
+          if (isTerminal) {
+            handler.handleTerminalCallStatus(call);
+          } else if (call.status === 'connecting' || call.status === 'active') {
+            isCallModalOpen = true;
+          }
+        });
+
+        return {
+          svc,
+          handler,
+          storage,
+          setModalOpen: (open: boolean) => {
+            isCallModalOpen = open;
+          },
+          setActiveCall: (c: CallSessionData | null) => {
+            activeCall = c;
+          },
+          setLanguage: (lng: 'en' | 'bn') => {
+            currentLang = lng;
+          },
+          getState: () => ({
+            activeCall,
+            isCallModalOpen,
+            currentNotice,
+            pendingCount,
+            deviceError,
+            noticeHistory,
+            handlerState: handler.getState(),
+          }),
+        };
+      };
+
+      // Case 21: Dismissing a missed-call notice while a terminal activeCall object still exists advances the queue
+      const h21 = createCallContextHarness(MEMBER_B, 'en');
+      h21.handler.processMissedCalls([
+        mkMissed('cc_term_1', 'Alice', 'audio'),
+        mkMissed('cc_term_2', 'Charlie', 'video'),
+      ]);
+      h21.setActiveCall(mkMissed('cc_term_1', 'Alice', 'audio'));
+      const beforeDismiss21 = h21.getState();
+      const cc2SeenBeforeDismiss = hasSeenMissedCall(MEMBER_B, 'cc_term_2', h21.storage);
+      h21.handler.clearNotice();
+      const afterDismiss21 = h21.getState();
+      assert(
+        beforeDismiss21.currentNotice?.missedCallId === 'cc_term_1' &&
+          Boolean(beforeDismiss21.activeCall) &&
+          !cc2SeenBeforeDismiss &&
+          afterDismiss21.currentNotice?.missedCallId === 'cc_term_2' &&
+          afterDismiss21.currentNotice?.message === 'Missed video call from Charlie.' &&
+          hasSeenMissedCall(MEMBER_B, 'cc_term_2', h21.storage) &&
+          afterDismiss21.pendingCount === 0,
+        '21. Dismissing a missed-call notice while terminal activeCall exists advances queue cleanly'
+      );
+
+      // Case 22: Dismissing a missed-call notice while the call modal remains open advances the queue (EN & BN)
+      const h22 = createCallContextHarness(MEMBER_B, 'bn');
+      h22.setModalOpen(true);
+      h22.handler.processMissedCalls([
+        mkMissed('cc_modal_1', 'Alice', 'audio'),
+        mkMissed('cc_modal_2', 'Charlie', 'video'),
+      ]);
+      const beforeDismiss22 = h22.getState();
+      h22.handler.clearNotice();
+      const afterDismiss22 = h22.getState();
+      assert(
+        beforeDismiss22.isCallModalOpen === true &&
+          beforeDismiss22.currentNotice?.missedCallId === 'cc_modal_1' &&
+          afterDismiss22.isCallModalOpen === true &&
+          afterDismiss22.currentNotice?.missedCallId === 'cc_modal_2' &&
+          afterDismiss22.currentNotice?.message.includes('Charlie') &&
+          afterDismiss22.currentNotice?.message.includes('মিস করেছেন') &&
+          hasSeenMissedCall(MEMBER_B, 'cc_modal_2', h22.storage),
+        '22. Dismissing a missed-call notice while WebRTC call modal remains open advances queue (BN preserved)'
+      );
+
+      // Case 23: Dismissing an unrelated notice does NOT advance or discard a queued missed call
+      const h23 = createCallContextHarness(MEMBER_B, 'en');
+      h23.handler.setNotice({ message: 'Guest accounts cannot make video calls.', requiresRegistration: true });
+      h23.handler.processMissedCalls([mkMissed('cc_unrel_queued_1', 'Alice', 'audio')]);
+      const duringUnrelated23 = h23.getState();
+      h23.handler.clearNotice();
+      const afterDismissUnrelated23 = h23.getState();
+      assert(
+        duringUnrelated23.currentNotice?.message === 'Guest accounts cannot make video calls.' &&
+          duringUnrelated23.pendingCount === 1 &&
+          afterDismissUnrelated23.currentNotice === null &&
+          afterDismissUnrelated23.pendingCount === 1 &&
+          afterDismissUnrelated23.handlerState.missedState.pendingQueue[0]?.callId === 'cc_unrel_queued_1' &&
+          !hasSeenMissedCall(MEMBER_B, 'cc_unrel_queued_1', h23.storage),
+        '23. Dismissing an unrelated notice clears toast without advancing or discarding queued unseen missed call'
+      );
+
+      // Case 24: no_answer received through WebRTCService -> onCallStatus enters the sequential queue
+      const h24 = createCallContextHarness(MEMBER_B, 'en');
+      h24.svc.handleIncomingEvent(
+        'incoming_call',
+        {
+          callId: 'cc_status_queue_1',
+          conversationId: CONV_AB,
+          initiator: { id: MEMBER_A, nickname: 'Alice', avatar: '👩' },
+          callee: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+          mediaKind: 'video',
+          status: 'ringing',
+          startedAt: Date.now() - 5000,
+        },
+        MEMBER_B
+      );
+      h24.svc.handleIncomingEvent(
+        'call_timeout',
+        {
+          callId: 'cc_status_queue_1',
+          reason: 'No answer (timed out)',
+          outcome: 'no_answer',
+        },
+        MEMBER_B
+      );
+      // Immediately enqueue a 2nd missed call via onCallStatus before dismissing 1st
+      h24.svc.handleIncomingEvent(
+        'incoming_call',
+        {
+          callId: 'cc_status_queue_2',
+          conversationId: CONV_AB,
+          initiator: { id: MEMBER_C, nickname: 'Charlie', avatar: '🧔' },
+          callee: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+          mediaKind: 'audio',
+          status: 'ringing',
+          startedAt: Date.now() - 5000,
+        },
+        MEMBER_B
+      );
+      h24.svc.handleIncomingEvent(
+        'call_timeout',
+        {
+          callId: 'cc_status_queue_2',
+          reason: 'No answer (timed out)',
+          outcome: 'no_answer',
+        },
+        MEMBER_B
+      );
+      const mid24 = h24.getState();
+      assert(
+        mid24.currentNotice?.missedCallId === 'cc_status_queue_1' &&
+          hasSeenMissedCall(MEMBER_B, 'cc_status_queue_1', h24.storage) &&
+          !hasSeenMissedCall(MEMBER_B, 'cc_status_queue_2', h24.storage) &&
+          mid24.pendingCount === 1 &&
+          mid24.handlerState.missedState.pendingQueue[0]?.callId === 'cc_status_queue_2',
+        '24. no_answer received through onCallStatus enters unified sequential queue without marking queued calls seen'
+      );
+
+      // Case 25: Same missed call received via onCallStatus, onMissedCall, and API hydration appears ONLY once
+      const h25 = createCallContextHarness(MEMBER_B, 'en');
+      const dupCall = mkMissed('cc_dedup_all_1', 'Alice', 'video');
+      // Delivery 1: onCallStatus via terminal status
+      h25.handler.handleTerminalCallStatus({ ...dupCall, status: 'missed', outcome: 'no_answer' });
+      // Delivery 2: onMissedCall SSE path
+      h25.svc.handleIncomingEvent(
+        'call_timeout',
+        {
+          callId: 'cc_dedup_all_1',
+          conversationId: CONV_AB,
+          initiator: { id: MEMBER_A, nickname: 'Alice', avatar: '👩' },
+          callee: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+          mediaKind: 'video',
+          outcome: 'no_answer',
+        },
+        MEMBER_B
+      );
+      // Delivery 3: API hydration path
+      h25.handler.processMissedCalls([dupCall]);
+      const st25BeforeClear = h25.getState();
+      h25.handler.clearNotice();
+      const st25AfterClear = h25.getState();
+      const surfacedEventsCount25 = st25BeforeClear.noticeHistory.filter(
+        (n) => n?.missedCallId === 'cc_dedup_all_1'
+      ).length;
+      assert(
+        surfacedEventsCount25 === 1 &&
+          st25BeforeClear.pendingCount === 0 &&
+          st25AfterClear.currentNotice === null,
+        '25. Same missed call delivered via onCallStatus, onMissedCall, and hydration surfaces exactly once'
+      );
+
+      // Case 26: Rapid no_answer events queue deterministically in order without overwriting active notice + preserve other outcomes
+      const h26 = createCallContextHarness(MEMBER_B, 'en');
+      h26.handler.handleTerminalCallStatus({
+        ...mkMissed('cc_rapid_1', 'Alice', 'audio'),
+        status: 'missed',
+        outcome: 'no_answer',
+      });
+      h26.handler.handleTerminalCallStatus({
+        ...mkMissed('cc_rapid_2', 'Charlie', 'video'),
+        status: 'missed',
+        outcome: 'no_answer',
+      });
+      h26.handler.handleTerminalCallStatus({
+        ...mkMissed('cc_rapid_3', 'Dana', 'audio'),
+        status: 'missed',
+        outcome: 'no_answer',
+      });
+      const rapidFirst = h26.getState().currentNotice?.missedCallId;
+      const rapidQueueBeforeDismiss = h26.getState().handlerState.missedState.pendingQueue.map((x) => x.callId);
+      h26.handler.clearNotice();
+      const rapidSecond = h26.getState().currentNotice?.missedCallId;
+      h26.handler.clearNotice();
+      const rapidThird = h26.getState().currentNotice?.missedCallId;
+      h26.handler.clearNotice();
+      const rapidAfterAll = h26.getState().currentNotice;
+      // Also verify declined/cancelled/busy/connected_elsewhere/failed outcomes remain preserved
+      h26.handler.handleTerminalCallStatus({
+        ...mkMissed('cc_other_declined', 'Alice', 'audio'),
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_A, nickname: 'Alice', avatar: '👩' },
+        status: 'rejected',
+        outcome: 'declined',
+      });
+      const preservedDeclinedMsg = h26.getState().currentNotice?.message;
+      assert(
+        rapidFirst === 'cc_rapid_1' &&
+          rapidQueueBeforeDismiss.join(',') === 'cc_rapid_2,cc_rapid_3' &&
+          rapidSecond === 'cc_rapid_2' &&
+          rapidThird === 'cc_rapid_3' &&
+          rapidAfterAll === null &&
+          preservedDeclinedMsg === 'Alice is busy now.',
+        '26. Rapid no_answer events queue deterministically without overwrite and preserve declined/busy outcomes'
+      );
+
+      // Case 27: Caller-side no_answer displays caller-facing "No answer" and does NOT enter callee missed queue
+      const h27Caller = createCallContextHarness(MEMBER_A, 'en');
+      const callerNoAnswerCall: CallSessionData = {
+        callId: 'cc_caller_no_answer_1',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_A, nickname: 'Alice', avatar: '👩' },
+        callee: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        mediaKind: 'audio',
+        status: 'missed',
+        startedAt: now - 35_000,
+        endedAt: now - 5_000,
+        outcome: 'no_answer',
+      };
+      h27Caller.handler.handleTerminalCallStatus(callerNoAnswerCall);
+      const callerSt27 = h27Caller.getState();
+      h27Caller.setLanguage('bn');
+      h27Caller.handler.handleTerminalCallStatus({
+        ...callerNoAnswerCall,
+        callId: 'cc_caller_no_answer_2',
+      });
+      const callerSt27Bn = h27Caller.getState();
+      assert(
+        callerSt27.deviceError === 'No answer' &&
+          callerSt27.handlerState.missedState.activeNotice === null &&
+          callerSt27.handlerState.missedState.pendingQueue.length === 0 &&
+          !hasSeenMissedCall(MEMBER_A, 'cc_caller_no_answer_1', h27Caller.storage) &&
+          callerSt27Bn.currentNotice?.message === 'কেউ কলটি রিসিভ করেননি।' &&
+          !callerSt27Bn.currentNotice?.missedCallId,
+        '27. Caller-side no_answer displays "No answer" (EN/BN) without entering callee missed-call queue'
+      );
+
+      // Case 28: Valid existing guest session token remains accepted by validateGuestToken() and Express auth
+      const validExistingCheck = validateGuestToken(guest1.token);
+      assert(
+        MAX_GUEST_SESSION_ID_LENGTH === 36 &&
+          validExistingCheck.valid === true &&
+          validExistingCheck.session?.id === guest1.id &&
+          guest1.id.length === MAX_GUEST_SESSION_ID_LENGTH,
+        '28. Valid existing vx_gst_* guest session token remains accepted with 36-char UUID sid'
+      );
+
+      // Case 29: Empty, oversized, and malformed guest session IDs are rejected (validateGuestToken + Express 401)
+      const emptySidToken = createSignedGuestToken(GUEST_SECRET, {
+        sid: '',
+        nick: 'EmptySid',
+        av: '⚡',
+        lng: 'en',
+        v18: false,
+        dec18: true,
+        iat: now,
+        exp: now + 3600_000,
+      });
+      const oversizedSidToken = createSignedGuestToken(GUEST_SECRET, {
+        sid: `${guest1.id}-${'x'.repeat(32)}`, // 69 chars (> MAX_GUEST_SESSION_ID_LENGTH)
+        nick: 'OversizedSid',
+        av: '⚡',
+        lng: 'en',
+        v18: false,
+        dec18: true,
+        iat: now,
+        exp: now + 3600_000,
+      });
+      const malformedSidToken = createSignedGuestToken(GUEST_SECRET, {
+        sid: 'guest_non_uuid_12345',
+        nick: 'MalformedSid',
+        av: '⚡',
+        lng: 'en',
+        v18: false,
+        dec18: true,
+        iat: now,
+        exp: now + 3600_000,
+      });
+      const paddedSidToken = createSignedGuestToken(GUEST_SECRET, {
+        sid: ` ${guest1.id}`,
+        nick: 'PaddedSid',
+        av: '⚡',
+        lng: 'en',
+        v18: false,
+        dec18: true,
+        iat: now,
+        exp: now + 3600_000,
+      });
+      const emptySidRes = validateGuestToken(emptySidToken);
+      const oversizedSidRes = validateGuestToken(oversizedSidToken);
+      const malformedSidRes = validateGuestToken(malformedSidToken);
+      const paddedSidRes = validateGuestToken(paddedSidToken);
+      const oversizedHttpRes = await fetch(`${baseUrl}/api/webrtc/calls/missed`, {
+        headers: { Authorization: `Bearer ${oversizedSidToken}` },
+      });
+      const malformedHttpRes = await fetch(`${baseUrl}/api/webrtc/calls/missed`, {
+        headers: { Authorization: `Bearer ${malformedSidToken}` },
+      });
+      assert(
+        !emptySidRes.valid &&
+          !oversizedSidRes.valid &&
+          !malformedSidRes.valid &&
+          !paddedSidRes.valid &&
+          oversizedHttpRes.status === 401 &&
+          malformedHttpRes.status === 401,
+        '29. Empty, oversized (>36 chars), padded, and malformed guest session IDs rejected cleanly'
+      );
+
+      // Case 30: Expired and revoked guest tokens remain rejected (validateGuestToken + Express 401)
+      const boundaryExpiredToken = createSignedGuestToken(GUEST_SECRET, {
+        sid: '55555555-5555-4555-8555-555555555555',
+        nick: 'BoundaryExpired',
+        av: '⏳',
+        lng: 'en',
+        v18: false,
+        dec18: true,
+        iat: now - 86_400_000,
+        exp: now - 1,
+      });
+      const expiredCheck30 = validateGuestToken(boundaryExpiredToken);
+      const revokedCheck30 = validateGuestToken(guestToRevoke.token);
+      assert(
+        !expiredCheck30.valid &&
+          !revokedCheck30.valid &&
+          expiredReq.status === 401 &&
+          revokedReq.status === 401,
+        '30. Expired and revoked guest tokens remain rejected in both validateGuestToken and Express'
       );
     } finally {
       server.close();

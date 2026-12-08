@@ -1,4 +1,4 @@
-import { AppLanguage, CallMediaKind, CallOutcome, UserProfile } from '../types';
+import { AppLanguage, CallMediaKind, CallOutcome, CallSessionStatus, UserProfile } from '../types';
 
 export interface CallingPreferencesState {
   audioCallEnabled: boolean;
@@ -510,4 +510,166 @@ export function advanceNextMissedCallNotice(params: {
     pendingQueue: [],
   };
 }
+
+export interface CallNoticePayload {
+  message: string;
+  requiresRegistration?: boolean;
+  missedCallId?: string;
+}
+
+/**
+ * Dismisses the active notice cleanly:
+ * - Only advances `pendingQueue` when dismissing the queue's active missed-call notice.
+ * - Does not block advancement when a terminal call object or WebRTC call modal is still open.
+ * - Leaves `pendingQueue` intact (and unseen) when dismissing unrelated notices.
+ */
+export function dismissCallNoticeWithQueue(params: {
+  currentNotice: CallNoticePayload | null;
+  state: MissedCallNotificationState;
+  userId?: string | null;
+  language: AppLanguage;
+  storage?: MinimalStorageLike | null;
+}): {
+  nextNotice: CallNoticePayload | null;
+  nextState: MissedCallNotificationState;
+  advancedQueue: boolean;
+} {
+  const { currentNotice, state, userId, language, storage } = params;
+  const isQueueActiveNotice = Boolean(
+    userId &&
+      state.activeNotice &&
+      currentNotice?.missedCallId &&
+      currentNotice.missedCallId === state.activeNotice.callId
+  );
+
+  if (!isQueueActiveNotice) {
+    return {
+      nextNotice: null,
+      nextState: state.activeNotice ? { ...state, activeNotice: null } : state,
+      advancedQueue: false,
+    };
+  }
+
+  const clearedState: MissedCallNotificationState = {
+    ...state,
+    activeNotice: null,
+  };
+
+  if (userId && clearedState.pendingQueue.length > 0) {
+    const advancedState = advanceNextMissedCallNotice({
+      state: clearedState,
+      userId,
+      language,
+      storage,
+    });
+    if (advancedState.activeNotice) {
+      return {
+        nextNotice: {
+          message: advancedState.activeNotice.message,
+          missedCallId: advancedState.activeNotice.callId,
+        },
+        nextState: advancedState,
+        advancedQueue: true,
+      };
+    }
+    return {
+      nextNotice: null,
+      nextState: advancedState,
+      advancedQueue: false,
+    };
+  }
+
+  return {
+    nextNotice: null,
+    nextState: clearedState,
+    advancedQueue: false,
+  };
+}
+
+/**
+ * Resolves terminal call status updates cleanly:
+ * - Callee-side `no_answer` routes into the unified sequential missed-call queue without
+ *   overwriting an already surfaced notice or prematurely marking queued calls seen.
+ * - Caller-side `no_answer` and all non-missed terminal outcomes preserve standard
+ *   outcome messaging (`No answer`, `busy`, `connected_elsewhere`, `cancelled`, `failed`).
+ */
+export function resolveTerminalCallStatusNotice(params: {
+  call: {
+    callId: string;
+    conversationId?: string;
+    initiator: { id: string; nickname: string; avatar?: string };
+    callee: { id: string; nickname: string; avatar?: string };
+    mediaKind: CallMediaKind;
+    status: CallSessionStatus;
+    outcome?: CallOutcome | string;
+  };
+  currentUserId: string;
+  language: AppLanguage;
+  missedState: MissedCallNotificationState;
+  currentNotice: CallNoticePayload | null;
+  storage?: MinimalStorageLike | null;
+}): {
+  deviceError: string;
+  nextMissedState: MissedCallNotificationState;
+  nextNotice: CallNoticePayload | undefined;
+  enteredMissedQueue: boolean;
+} {
+  const { call, currentUserId, language, missedState, currentNotice, storage } = params;
+  const partnerName =
+    call.initiator.id === currentUserId ? call.callee.nickname : call.initiator.nickname;
+  const outcome =
+    call.outcome ||
+    (call.status === 'rejected'
+      ? 'declined'
+      : call.status === 'missed'
+      ? 'no_answer'
+      : call.status === 'failed'
+      ? 'failed'
+      : 'ended');
+
+  if (outcome === 'no_answer' && call.callee.id === currentUserId) {
+    const deviceError = formatMissedCallForCalleeMessage(
+      call.initiator.nickname,
+      call.mediaKind,
+      language
+    );
+    const prevActiveCallId = missedState.activeNotice?.callId;
+    const nextMissedState = ingestMissedCallsForUser({
+      state: missedState,
+      calls: [call],
+      userId: currentUserId,
+      language,
+      hasOtherActiveNotice: Boolean(currentNotice),
+      storage,
+    });
+    const shouldSurfaceNow = Boolean(
+      nextMissedState.activeNotice &&
+        nextMissedState.activeNotice.callId !== prevActiveCallId &&
+        !currentNotice
+    );
+    return {
+      deviceError,
+      nextMissedState,
+      nextNotice:
+        shouldSurfaceNow && nextMissedState.activeNotice
+          ? {
+              message: nextMissedState.activeNotice.message,
+              missedCallId: nextMissedState.activeNotice.callId,
+            }
+          : undefined,
+      enteredMissedQueue: true,
+    };
+  }
+
+  const outcomeMsg = formatCallOutcomeMessage(outcome, partnerName, language);
+  return {
+    deviceError: outcomeMsg,
+    nextMissedState: missedState.activeNotice
+      ? { ...missedState, activeNotice: null }
+      : missedState,
+    nextNotice: { message: outcomeMsg },
+    enteredMissedQueue: false,
+  };
+}
+
 

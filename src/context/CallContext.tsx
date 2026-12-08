@@ -9,12 +9,13 @@ import {
   formatCallOutcomeMessage,
   formatMissedCallForCalleeMessage,
   mapCallServerErrorMessage,
-  markMissedCallSeen,
-  hasSeenMissedCall,
   createMissedCallNotificationState,
   ingestMissedCallsForUser,
-  advanceNextMissedCallNotice,
+  dismissCallNoticeWithQueue,
+  resolveTerminalCallStatusNotice,
   MissedCallNotificationState,
+  CallNoticePayload,
+  MinimalStorageLike,
 } from '../lib/callingPreferences';
 import { CallSessionData, CallMediaKind, CallSessionStatus } from '../types';
 import { Button } from '../components/ui/Button';
@@ -42,7 +43,7 @@ interface CallContextType {
   micActive: boolean;
   connectionState: RTCPeerConnectionState;
   deviceError: string | null;
-  callNotice: { message: string; requiresRegistration?: boolean } | null;
+  callNotice: CallNoticePayload | null;
   showCallNotice: (message: string, requiresRegistration?: boolean) => void;
   clearCallNotice: () => void;
   initiateCall: (params: {
@@ -64,6 +65,120 @@ interface CallContextType {
   setIsCallModalOpen: (open: boolean) => void;
 }
 
+export interface CallNoticeHandlerOptions {
+  getUserId: () => string | null | undefined;
+  getLanguage: () => 'en' | 'bn';
+  onNoticeChange: (notice: CallNoticePayload | null) => void;
+  onPendingCountChange: (count: number) => void;
+  onDeviceError?: (msg: string | null) => void;
+  storage?: MinimalStorageLike | null;
+}
+
+/**
+ * Shared runtime notice & missed-call queue handler used directly by CallProvider
+ * and executable in unit/integration tests without duplicating business logic.
+ */
+export function createCallNoticeHandler(options: CallNoticeHandlerOptions) {
+  let currentNotice: CallNoticePayload | null = null;
+  let missedState: MissedCallNotificationState = createMissedCallNotificationState();
+
+  const syncPendingCount = () => {
+    options.onPendingCountChange(missedState.pendingQueue.length);
+  };
+
+  const setNotice = (nextNotice: CallNoticePayload | null) => {
+    currentNotice = nextNotice;
+    const matchesQueueActive =
+      Boolean(nextNotice?.missedCallId) &&
+      missedState.activeNotice?.callId === nextNotice?.missedCallId;
+    if (!matchesQueueActive && missedState.activeNotice) {
+      missedState = {
+        ...missedState,
+        activeNotice: null,
+      };
+    }
+    options.onNoticeChange(nextNotice);
+  };
+
+  const reset = () => {
+    missedState = createMissedCallNotificationState();
+    currentNotice = null;
+    options.onPendingCountChange(0);
+    options.onNoticeChange(null);
+  };
+
+  const processMissedCalls = (incomingMissed: CallSessionData[]) => {
+    const userId = options.getUserId();
+    if (!userId || !Array.isArray(incomingMissed) || incomingMissed.length === 0) return;
+    const prevActiveCallId = missedState.activeNotice?.callId;
+    const nextState = ingestMissedCallsForUser({
+      state: missedState,
+      calls: incomingMissed,
+      userId,
+      language: options.getLanguage(),
+      hasOtherActiveNotice: Boolean(currentNotice),
+      storage: options.storage,
+    });
+    missedState = nextState;
+    syncPendingCount();
+
+    if (
+      nextState.activeNotice &&
+      nextState.activeNotice.callId !== prevActiveCallId &&
+      !currentNotice
+    ) {
+      setNotice({
+        message: nextState.activeNotice.message,
+        missedCallId: nextState.activeNotice.callId,
+      });
+    }
+  };
+
+  const handleTerminalCallStatus = (call: CallSessionData) => {
+    const userId = options.getUserId();
+    if (!userId) return;
+    const resolution = resolveTerminalCallStatusNotice({
+      call,
+      currentUserId: userId,
+      language: options.getLanguage(),
+      missedState,
+      currentNotice,
+      storage: options.storage,
+    });
+    missedState = resolution.nextMissedState;
+    syncPendingCount();
+    options.onDeviceError?.(resolution.deviceError);
+    if (resolution.nextNotice) {
+      setNotice(resolution.nextNotice);
+    }
+  };
+
+  const clearNotice = () => {
+    const dismissal = dismissCallNoticeWithQueue({
+      currentNotice,
+      state: missedState,
+      userId: options.getUserId(),
+      language: options.getLanguage(),
+      storage: options.storage,
+    });
+    missedState = dismissal.nextState;
+    syncPendingCount();
+    setNotice(dismissal.nextNotice);
+  };
+
+  return {
+    setNotice,
+    clearNotice,
+    processMissedCalls,
+    handleTerminalCallStatus,
+    reset,
+    getState: () => ({
+      currentNotice,
+      missedState,
+    }),
+  };
+}
+
 const CallContext = createContext<CallContextType | undefined>(undefined);
 
 export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -81,7 +196,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [micActive, setMicActive] = useState(true);
   const [connectionState, setConnectionState] = useState<RTCPeerConnectionState>('new');
   const [deviceError, setDeviceError] = useState<string | null>(null);
-  const [callNotice, setCallNoticeState] = useState<{ message: string; requiresRegistration?: boolean } | null>(null);
+  const [callNotice, setCallNoticeState] = useState<CallNoticePayload | null>(null);
   const [pendingMissedCount, setPendingMissedCount] = useState(0);
   const [isCallModalOpen, setIsCallModalOpen] = useState(false);
   const [isCallingInProgress, setIsCallingInProgress] = useState(false);
@@ -91,26 +206,30 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const modalCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoOpenedCallIdRef = useRef<string | null>(null);
   const languageRef = useRef(language);
-  const callNoticeRef = useRef<{ message: string; requiresRegistration?: boolean } | null>(null);
-  const missedStateRef = useRef<MissedCallNotificationState>(createMissedCallNotificationState());
-
-  const setCallNotice = useCallback(
-    (nextNotice: { message: string; requiresRegistration?: boolean } | null) => {
-      callNoticeRef.current = nextNotice;
-      if (nextNotice === null && missedStateRef.current.activeNotice) {
-        missedStateRef.current = {
-          ...missedStateRef.current,
-          activeNotice: null,
-        };
-      }
-      setCallNoticeState(nextNotice);
-    },
-    []
-  );
+  const userIdRef = useRef<string | undefined>(user?.id);
 
   useEffect(() => {
     languageRef.current = language;
   }, [language]);
+
+  useEffect(() => {
+    userIdRef.current = user?.id;
+  }, [user?.id]);
+
+  const noticeHandlerRef = useRef<ReturnType<typeof createCallNoticeHandler> | null>(null);
+  if (!noticeHandlerRef.current) {
+    noticeHandlerRef.current = createCallNoticeHandler({
+      getUserId: () => userIdRef.current,
+      getLanguage: () => languageRef.current,
+      onNoticeChange: setCallNoticeState,
+      onPendingCountChange: setPendingMissedCount,
+      onDeviceError: setDeviceError,
+    });
+  }
+
+  const setCallNotice = useCallback((nextNotice: CallNoticePayload | null) => {
+    noticeHandlerRef.current?.setNotice(nextNotice);
+  }, []);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -124,33 +243,18 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCallStatus('idle');
       setIsCallModalOpen(false);
       setIsCallingInProgress(false);
-      setCallNotice(null);
-      setPendingMissedCount(0);
-      missedStateRef.current = createMissedCallNotificationState();
+      noticeHandlerRef.current?.reset();
       autoOpenedCallIdRef.current = null;
       return;
     }
 
     let cancelled = false;
-    missedStateRef.current = createMissedCallNotificationState();
-    setPendingMissedCount(0);
+    userIdRef.current = user.id;
+    noticeHandlerRef.current?.reset();
 
     const processMissedCalls = (incomingMissed: CallSessionData[]) => {
       if (cancelled || !Array.isArray(incomingMissed) || incomingMissed.length === 0) return;
-      const prevActiveCallId = missedStateRef.current.activeNotice?.callId;
-      const nextState = ingestMissedCallsForUser({
-        state: missedStateRef.current,
-        calls: incomingMissed,
-        userId: user.id,
-        language: languageRef.current,
-        hasOtherActiveNotice: Boolean(callNoticeRef.current),
-      });
-      missedStateRef.current = nextState;
-      setPendingMissedCount(nextState.pendingQueue.length);
-
-      if (nextState.activeNotice && nextState.activeNotice.callId !== prevActiveCallId && !callNoticeRef.current) {
-        setCallNotice({ message: nextState.activeNotice.message });
-      }
+      noticeHandlerRef.current?.processMissedCalls(incomingMissed);
     };
 
     const unsubIncoming = webrtcService.onIncomingCall((call) => {
@@ -176,6 +280,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     const unsubStatus = webrtcService.onCallStatus((call) => {
+      if (cancelled) return;
       const isTerminal =
         call.status === 'ended' ||
         call.status === 'rejected' ||
@@ -197,37 +302,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           durationTimerRef.current = null;
         }
 
-        const partnerName =
-          call.initiator.id === user?.id ? call.callee.nickname : call.initiator.nickname;
-        const outcome =
-          call.outcome ||
-          (call.status === 'rejected'
-            ? 'declined'
-            : call.status === 'missed'
-            ? 'no_answer'
-            : call.status === 'failed'
-            ? 'failed'
-            : 'ended');
-        const activeLang = languageRef.current;
-        let outcomeMsg: string;
-        if (outcome === 'no_answer' && call.callee.id === user.id) {
-          if (!hasSeenMissedCall(user.id, call.callId) && !missedStateRef.current.surfacedCallIds.has(call.callId)) {
-            const nextSurfaced = new Set(missedStateRef.current.surfacedCallIds);
-            nextSurfaced.add(call.callId);
-            markMissedCallSeen(user.id, call.callId);
-            missedStateRef.current = {
-              ...missedStateRef.current,
-              pendingQueue: missedStateRef.current.pendingQueue.filter((item) => item.callId !== call.callId),
-              surfacedCallIds: nextSurfaced,
-            };
-            setPendingMissedCount(missedStateRef.current.pendingQueue.length);
-          }
-          outcomeMsg = formatMissedCallForCalleeMessage(call.initiator.nickname, call.mediaKind, activeLang);
-        } else {
-          outcomeMsg = formatCallOutcomeMessage(outcome, partnerName, activeLang);
-        }
-        setDeviceError(outcomeMsg);
-        setCallNotice({ message: outcomeMsg });
+        noticeHandlerRef.current?.handleTerminalCallStatus(call);
 
         if (modalCloseTimerRef.current) {
           clearTimeout(modalCloseTimerRef.current);
@@ -601,29 +676,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const clearCallNotice = useCallback(() => {
-    if (user?.id && !activeCall && !isCallModalOpen && missedStateRef.current.pendingQueue.length > 0) {
-      const clearedState: MissedCallNotificationState = {
-        ...missedStateRef.current,
-        activeNotice: null,
-      };
-      const nextState = advanceNextMissedCallNotice({
-        state: clearedState,
-        userId: user.id,
-        language: languageRef.current,
-      });
-      missedStateRef.current = nextState;
-      setPendingMissedCount(nextState.pendingQueue.length);
-      if (nextState.activeNotice) {
-        setCallNotice({ message: nextState.activeNotice.message });
-        return;
-      }
-    }
-    missedStateRef.current = {
-      ...missedStateRef.current,
-      activeNotice: null,
-    };
-    setCallNotice(null);
-  }, [user?.id, activeCall, isCallModalOpen, setCallNotice]);
+    noticeHandlerRef.current?.clearNotice();
+  }, []);
 
   return (
     <CallContext.Provider
