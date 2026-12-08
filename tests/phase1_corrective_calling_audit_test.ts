@@ -1572,6 +1572,216 @@ async function runTests() {
           e2eCleared === null,
         '36. End-to-end WebRTCService pipeline preserves missed-call queue across terminal outcomes in EN & BN'
       );
+
+      // =========================================================================
+      // SECTION 6: ACTIVE MISSED-CALL PRESERVATION ACROSS UNRELATED WARNINGS (CASES 37–42)
+      // =========================================================================
+      console.log('\n--- Section 6: Preserving Active Missed Calls During Unrelated Warnings ---');
+
+      // Case 37: Active missed call -> requiresRegistration warning -> dismiss warning -> original missed call restored without duplicate seen write
+      let storage37Writes = 0;
+      const rawMap37 = new Map<string, string>();
+      const trackedStorage37: MinimalStorageLike = {
+        getItem: (k: string) => rawMap37.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storage37Writes++;
+          rawMap37.set(k, v);
+        },
+      };
+      const h37 = createCallContextHarness(MEMBER_B, 'en', trackedStorage37);
+      h37.handler.processMissedCalls([mkMissed('mc_warn_restore_1', 'Alice', 'audio')]);
+      const writesBeforeWarning37 = storage37Writes;
+      h37.handler.setNotice({
+        message: 'Video calling and camera features are available for registered members only.',
+        requiresRegistration: true,
+      });
+      const duringWarn37 = h37.getState();
+      h37.handler.clearNotice();
+      const afterDismissWarn37 = h37.getState();
+      h37.handler.clearNotice();
+      const afterDismissRestored37 = h37.getState();
+      assert(
+        duringWarn37.currentNotice?.requiresRegistration === true &&
+          duringWarn37.currentNotice?.missedCallId === undefined &&
+          afterDismissWarn37.currentNotice?.missedCallId === 'mc_warn_restore_1' &&
+          afterDismissRestored37.currentNotice === null &&
+          afterDismissWarn37.currentNotice?.message === 'Missed audio call from Alice.' &&
+          storage37Writes === writesBeforeWarning37 &&
+          hasSeenMissedCall(MEMBER_B, 'mc_warn_restore_1', trackedStorage37),
+        '37. Active missed call is preserved during requiresRegistration warning and restored on dismissal without extra seen writes'
+      );
+
+      // Case 38: Active missed call + 2nd pending missed call -> unrelated warning -> dismiss restores 1st then advances 2nd in FIFO
+      const h38 = createCallContextHarness(MEMBER_B, 'en');
+      h38.handler.processMissedCalls([
+        mkMissed('mc_fifo_w1', 'Alice', 'audio'),
+        mkMissed('mc_fifo_w2', 'Charlie', 'video'),
+      ]);
+      h38.handler.setNotice({
+        message: 'A call is already active or in progress.',
+        requiresRegistration: false,
+      });
+      const duringWarn38 = h38.getState();
+      const mc2UnseenDuringWarn38 = !hasSeenMissedCall(MEMBER_B, 'mc_fifo_w2', h38.storage);
+      h38.handler.clearNotice();
+      const restored38 = h38.getState();
+      const mc2StillUnseenAfterWarnDismiss38 = !hasSeenMissedCall(MEMBER_B, 'mc_fifo_w2', h38.storage);
+      h38.handler.clearNotice();
+      const advanced38 = h38.getState();
+      h38.handler.clearNotice();
+      const cleared38 = h38.getState().currentNotice;
+      assert(
+        duringWarn38.pendingCount === 1 &&
+          mc2UnseenDuringWarn38 &&
+          mc2StillUnseenAfterWarnDismiss38 &&
+          restored38.currentNotice?.missedCallId === 'mc_fifo_w1' &&
+          restored38.pendingCount === 1 &&
+          advanced38.currentNotice?.missedCallId === 'mc_fifo_w2' &&
+          advanced38.currentNotice?.message === 'Missed video call from Charlie.' &&
+          hasSeenMissedCall(MEMBER_B, 'mc_fifo_w2', h38.storage) &&
+          cleared38 === null,
+        '38. Active missed call + pending missed call restore and advance in strict FIFO order across warning dismissal'
+      );
+
+      // Case 39: New missed call arriving while warning is visible is appended safely without duplicating preserved active call
+      const h39 = createCallContextHarness(MEMBER_B, 'en');
+      h39.handler.processMissedCalls([mkMissed('mc_mid_w1', 'Alice', 'audio')]);
+      h39.handler.setNotice({
+        message: 'Video calling and camera features are available for registered members only.',
+        requiresRegistration: true,
+      });
+      // Re-deliver mc_mid_w1 (must be ignored) alongside new mc_mid_w2 while warning is visible
+      h39.handler.processMissedCalls([
+        mkMissed('mc_mid_w1', 'Alice', 'audio'),
+        mkMissed('mc_mid_w2', 'Charlie', 'video'),
+      ]);
+      // Deliver mc_mid_w3 via terminal status while warning is still visible
+      h39.handler.handleTerminalCallStatus({
+        ...mkMissed('mc_mid_w3', 'Dana', 'audio'),
+        status: 'missed',
+        outcome: 'no_answer',
+      });
+      const midWarn39 = h39.getState();
+      const unseenMid2DuringWarn = !hasSeenMissedCall(MEMBER_B, 'mc_mid_w2', h39.storage);
+      const unseenMid3DuringWarn = !hasSeenMissedCall(MEMBER_B, 'mc_mid_w3', h39.storage);
+      h39.handler.clearNotice();
+      const step39_1 = h39.getState().currentNotice;
+      h39.handler.clearNotice();
+      const step39_2 = h39.getState().currentNotice;
+      h39.handler.clearNotice();
+      const step39_3 = h39.getState().currentNotice;
+      h39.handler.clearNotice();
+      const step39_end = h39.getState().currentNotice;
+      assert(
+        midWarn39.currentNotice?.requiresRegistration === true &&
+          midWarn39.pendingCount === 2 &&
+          midWarn39.handlerState.missedState.pendingQueue.map((x) => x.callId).join(',') ===
+            'mc_mid_w2,mc_mid_w3' &&
+          unseenMid2DuringWarn &&
+          unseenMid3DuringWarn &&
+          step39_1?.missedCallId === 'mc_mid_w1' &&
+          step39_2?.missedCallId === 'mc_mid_w2' &&
+          step39_3?.missedCallId === 'mc_mid_w3' &&
+          hasSeenMissedCall(MEMBER_B, 'mc_mid_w2', h39.storage) &&
+          hasSeenMissedCall(MEMBER_B, 'mc_mid_w3', h39.storage) &&
+          step39_end === null,
+        '39. Missed calls arriving during warning append cleanly without replacing or duplicating preserved missed call'
+      );
+
+      // Case 40: Repeated unrelated warning updates do not lose or duplicate the preserved missed call
+      const h40 = createCallContextHarness(MEMBER_B, 'en');
+      h40.handler.processMissedCalls([mkMissed('mc_rep_w1', 'Alice', 'video')]);
+      h40.handler.setNotice({ message: 'Warning 1', requiresRegistration: true });
+      h40.handler.setNotice({ message: 'Warning 2', requiresRegistration: false });
+      h40.handler.setNotice({ message: 'Warning 3', requiresRegistration: true });
+      const duringRep40 = h40.getState();
+      h40.handler.clearNotice();
+      const restoredRep40 = h40.getState();
+      h40.handler.clearNotice();
+      const emptyRep40 = h40.getState().currentNotice;
+      const mcRepSurfacedCount = h40.getState().noticeHistory.filter((n) => n?.missedCallId === 'mc_rep_w1').length;
+      assert(
+        duringRep40.currentNotice?.message === 'Warning 3' &&
+          restoredRep40.currentNotice?.missedCallId === 'mc_rep_w1' &&
+          restoredRep40.currentNotice?.message === 'Missed video call from Alice.' &&
+          emptyRep40 === null &&
+          mcRepSurfacedCount === 2,
+        '40. Repeated warning updates preserve the interrupted missed call without losing or duplicating queued items'
+      );
+
+      // Case 41: Generic terminal outcomes arriving while warning + preserved missed call exist still wait behind ALL missed calls
+      const h41 = createCallContextHarness(MEMBER_B, 'en');
+      h41.handler.processMissedCalls([
+        mkMissed('mc_gen_w1', 'Alice', 'audio'),
+        mkMissed('mc_gen_w2', 'Charlie', 'video'),
+      ]);
+      h41.handler.setNotice({ message: 'Audio calling is disabled.', requiresRegistration: false });
+      h41.handler.handleTerminalCallStatus({
+        callId: 'gen_during_warn_1',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_C, nickname: 'Charlie', avatar: '🧔' },
+        mediaKind: 'audio',
+        status: 'rejected',
+        startedAt: now - 4_000,
+        endedAt: now,
+        outcome: 'busy',
+      });
+      h41.handler.handleTerminalCallStatus({
+        callId: 'gen_during_warn_2',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_A, nickname: 'Alice', avatar: '👩' },
+        mediaKind: 'audio',
+        status: 'rejected',
+        startedAt: now - 2_000,
+        endedAt: now,
+        outcome: 'connected_elsewhere',
+      });
+      const warnStillTop41 = h41.getState().currentNotice?.message;
+      h41.handler.clearNotice();
+      const step41_m1 = h41.getState().currentNotice;
+      h41.handler.clearNotice();
+      const step41_m2 = h41.getState().currentNotice;
+      h41.handler.clearNotice();
+      const step41_g1 = h41.getState().currentNotice;
+      h41.handler.clearNotice();
+      const step41_g2 = h41.getState().currentNotice;
+      h41.handler.clearNotice();
+      const step41_end = h41.getState().currentNotice;
+      assert(
+        warnStillTop41 === 'Audio calling is disabled.' &&
+          step41_m1?.missedCallId === 'mc_gen_w1' &&
+          step41_m2?.missedCallId === 'mc_gen_w2' &&
+          step41_g1?.genericCallId === 'gen_during_warn_1' &&
+          step41_g1?.message === 'Charlie is busy now.' &&
+          step41_g2?.genericCallId === 'gen_during_warn_2' &&
+          step41_g2?.message === 'Alice is connected to another call.' &&
+          step41_end === null,
+        '41. Generic terminal outcomes wait behind restored and pending missed calls when interrupted by warnings'
+      );
+
+      // Case 42: Bangla (bn) & English (en) messages remain accurate on warning dismissal restoration & subsequent advancement
+      const h42 = createCallContextHarness(MEMBER_B, 'bn');
+      h42.handler.processMissedCalls([
+        mkMissed('mc_bn_w1', 'Alice', 'audio'),
+        mkMissed('mc_bn_w2', 'Charlie', 'video'),
+      ]);
+      h42.handler.setNotice({
+        message: 'গেস্ট হিসেবে শুধুমাত্র অডিও কল করা যায়।',
+        requiresRegistration: true,
+      });
+      h42.handler.clearNotice();
+      const restoredBn42 = h42.getState().currentNotice;
+      h42.handler.clearNotice();
+      const advancedBn42 = h42.getState().currentNotice;
+      assert(
+        restoredBn42?.missedCallId === 'mc_bn_w1' &&
+          restoredBn42?.message === 'Alice-এর অডিও কলটি মিস করেছেন।' &&
+          advancedBn42?.missedCallId === 'mc_bn_w2' &&
+          advancedBn42?.message === 'Charlie-এর ভিডিও কলটি মিস করেছেন।',
+        '42. Bengali missed-call messages remain intact across warning restoration and FIFO advancement'
+      );
     } finally {
       server.close();
     }

@@ -374,6 +374,7 @@ export interface GenericCallNoticeEntry {
 
 export interface MissedCallNotificationState {
   activeNotice: MissedCallNoticeEntry | null;
+  suspendedActiveNotice?: MissedCallNoticeEntry | null;
   pendingQueue: Array<{
     callId: string;
     calleeId: string;
@@ -388,6 +389,7 @@ export interface MissedCallNotificationState {
 export function createMissedCallNotificationState(): MissedCallNotificationState {
   return {
     activeNotice: null,
+    suspendedActiveNotice: null,
     pendingQueue: [],
     surfacedCallIds: new Set<string>(),
     genericNoticeQueue: [],
@@ -450,6 +452,7 @@ export function ingestMissedCallsForUser(params: {
     if (!item) continue;
     if (state.surfacedCallIds.has(item.callId)) continue;
     if (state.activeNotice?.callId === item.callId) continue;
+    if (state.suspendedActiveNotice?.callId === item.callId) continue;
     if (nextQueuedIds.has(item.callId)) continue;
     if (hasSeenMissedCall(userId, item.callId, storage)) continue;
     nextQueuedIds.add(item.callId);
@@ -563,6 +566,29 @@ export function dismissCallNoticeWithQueue(params: {
   );
 
   if (!isQueueActiveNotice) {
+    if (state.suspendedActiveNotice) {
+      const restoredNotice: MissedCallNoticeEntry = {
+        ...state.suspendedActiveNotice,
+        message: formatMissedCallForCalleeMessage(
+          state.suspendedActiveNotice.initiatorNickname,
+          state.suspendedActiveNotice.mediaKind,
+          language
+        ),
+      };
+      return {
+        nextNotice: {
+          message: restoredNotice.message,
+          missedCallId: restoredNotice.callId,
+        },
+        nextState: {
+          ...state,
+          activeNotice: restoredNotice,
+          suspendedActiveNotice: null,
+        },
+        advancedQueue: false,
+      };
+    }
+
     if (currentNotice?.genericCallId) {
       const baseState: MissedCallNotificationState = state.activeNotice
         ? { ...state, activeNotice: null }
@@ -780,7 +806,7 @@ export function resolveTerminalCallStatusNotice(params: {
   }
 
   const hasActiveMissedNotice = Boolean(
-    missedState.activeNotice || currentNotice?.missedCallId
+    missedState.activeNotice || missedState.suspendedActiveNotice || currentNotice?.missedCallId
   );
 
   if (hasActiveMissedNotice) {

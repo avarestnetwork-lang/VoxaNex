@@ -88,14 +88,26 @@ export function createCallNoticeHandler(options: CallNoticeHandlerOptions) {
 
   const setNotice = (nextNotice: CallNoticePayload | null) => {
     currentNotice = nextNotice;
-    const matchesQueueActive =
-      Boolean(nextNotice?.missedCallId) &&
-      missedState.activeNotice?.callId === nextNotice?.missedCallId;
-    if (!matchesQueueActive && missedState.activeNotice) {
-      missedState = {
-        ...missedState,
-        activeNotice: null,
-      };
+    if (nextNotice === null) {
+      if (missedState.activeNotice || missedState.suspendedActiveNotice) {
+        missedState = {
+          ...missedState,
+          activeNotice: null,
+          suspendedActiveNotice: null,
+        };
+      }
+    } else {
+      const matchesQueueActive =
+        Boolean(nextNotice.missedCallId) &&
+        missedState.activeNotice?.callId === nextNotice.missedCallId;
+      if (!matchesQueueActive && missedState.activeNotice) {
+        missedState = {
+          ...missedState,
+          activeNotice: null,
+          suspendedActiveNotice:
+            missedState.suspendedActiveNotice ?? missedState.activeNotice,
+        };
+      }
     }
     options.onNoticeChange(nextNotice);
   };
