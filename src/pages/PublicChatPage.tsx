@@ -86,6 +86,9 @@ import {
   Film,
 } from 'lucide-react';
 
+export const BROADCAST_POLL_INTERVAL_EMPTY_MS = 15000;
+export const BROADCAST_POLL_INTERVAL_ACTIVE_MS = 6000;
+
 interface ExtendedChatMessage extends ChatMessage {
   status?: 'sending' | 'delivered' | 'failed';
   mediaUrl?: string;
@@ -932,21 +935,40 @@ export const PublicChatPage: React.FC = () => {
     return () => clearInterval(timer);
   }, [activeRoom.id, roomBroadcasts, language]);
 
-  // Poll / fetch live broadcasts in current room & clean up active broadcast if room changes
+  // Poll / fetch live broadcasts in current room with adaptive polling, in-flight deduplication, and AbortController cancellation
   useEffect(() => {
     let cancel = false;
+    let abortController: AbortController | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
+
     setViewerBroadcastEnded(false);
     announcementTrackerRef.current.clear();
     setBroadcastAnnouncements([]);
 
+    const capturedRoomId = activeRoom.id;
+
     async function loadBroadcasts() {
-      const res = await broadcastService.fetchRoomBroadcasts(activeRoom.id);
-      if (cancel) return;
+      if (cancel || activeRoomIdRef.current !== capturedRoomId || inFlight) return;
+      inFlight = true;
+      if (abortController) {
+        abortController.abort();
+      }
+      abortController = new AbortController();
+
+      const res = await broadcastService.fetchRoomBroadcasts(capturedRoomId, abortController.signal);
+      inFlight = false;
+
+      if (cancel || activeRoomIdRef.current !== capturedRoomId) return;
 
       setSfuConfigured(res.sfuConfigured);
+      let hasActive = false;
+
       if (res.success) {
         const list = res.broadcasts || [];
         setRoomBroadcasts(list);
+        hasActive = list.some((b) => b.status === 'live');
+
         const myActive = list.find((b) => b.broadcasterId === user.id && b.status === 'live') || null;
         if (myActive) {
           myActiveBroadcastRef.current = myActive;
@@ -956,14 +978,12 @@ export const PublicChatPage: React.FC = () => {
           activeViewerBroadcastRef.current.broadcasterId !== user.id ||
           activeViewerBroadcastRef.current.status === 'live'
         ) {
-          // Only clear if not actively connecting a brand new broadcast
           if (myActiveBroadcastRef.current?.status === 'live') {
             myActiveBroadcastRef.current = null;
           }
           setIsMyBroadcastActive(false);
         }
 
-        // Detect if a broadcast currently being watched by a viewer has ended/expired or updated viewerCount
         const currentlyWatching = activeViewerBroadcastRef.current;
         if (currentlyWatching) {
           const matched = list.find((b) => b.id === currentlyWatching.id);
@@ -1001,16 +1021,28 @@ export const PublicChatPage: React.FC = () => {
           }
         }
       }
+
+      const nextInterval = hasActive ? BROADCAST_POLL_INTERVAL_ACTIVE_MS : BROADCAST_POLL_INTERVAL_EMPTY_MS;
+      if (!cancel && activeRoomIdRef.current === capturedRoomId) {
+        timerId = setTimeout(loadBroadcasts, nextInterval);
+      }
     }
 
     loadBroadcasts();
-    const interval = setInterval(loadBroadcasts, 7000);
+
     return () => {
       cancel = true;
-      clearInterval(interval);
+      if (abortController) {
+        abortController.abort();
+        abortController = null;
+      }
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
       announcementTrackerRef.current.clear();
       setBroadcastAnnouncements([]);
-      // End active broadcast if broadcaster switches rooms or navigates away
+
       const activeOwn = myActiveBroadcastRef.current;
       if (activeOwn && activeOwn.broadcasterId === user.id) {
         myActiveBroadcastRef.current = null;

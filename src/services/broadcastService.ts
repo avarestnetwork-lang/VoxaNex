@@ -496,11 +496,11 @@ class BroadcastService {
     };
   }
 
-  public async fetchRoomBroadcasts(roomId: string): Promise<RoomBroadcastsResponse> {
+  public async fetchRoomBroadcasts(roomId: string, signal?: AbortSignal): Promise<RoomBroadcastsResponse> {
     if (!roomId) return { success: true, sfuConfigured: false, broadcasts: [] };
     try {
       const headers = await this.getHeaders();
-      const res = await fetch(`/api/broadcast/room/${encodeURIComponent(roomId)}`, { headers });
+      const res = await fetch(`/api/broadcast/room/${encodeURIComponent(roomId)}`, { headers, signal });
       const data = await res.json().catch(() => null);
       if (data && typeof data === 'object' && Array.isArray(data.broadcasts)) {
         return {
@@ -519,7 +519,10 @@ class BroadcastService {
         };
       }
       return { success: false, statusCode: res.status, sfuConfigured: false, broadcasts: [] };
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { success: false, sfuConfigured: false, broadcasts: [] };
+      }
       console.warn('[BroadcastService] Failed to fetch room broadcasts:', err);
     }
     return { success: false, sfuConfigured: false, broadcasts: [] };
