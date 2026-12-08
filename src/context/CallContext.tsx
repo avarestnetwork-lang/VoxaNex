@@ -23,6 +23,7 @@ import {
   normalizeCallerTune,
   normalizeRingtone,
   loadStoredCallAudioPreferences,
+  speakIncomingCallAnnouncement,
 } from '../lib/callAudio';
 import { Button } from '../components/ui/Button';
 import { AvatarView } from '../components/common/AvatarView';
@@ -363,23 +364,54 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Synchronize caller tune & incoming ringtone with live call state
+  const speechCancelRef = useRef<(() => void) | null>(null);
+
+  // Synchronize caller tune & incoming ringtone with live call state & speech announcement
   useEffect(() => {
     if (!audioControllerRef.current) return;
     const storedAudioPrefs = loadStoredCallAudioPreferences(user?.id, user?.isGuest);
     const effectiveCallerTune = normalizeCallerTune(user?.callerTune ?? storedAudioPrefs.callerTune, 'default');
     const effectiveRingtone = normalizeRingtone(user?.ringtone ?? storedAudioPrefs.ringtone, 'default');
 
-    syncCallAudioForSessionState({
-      hasActiveSession,
-      userId: user?.id,
-      incomingCall,
-      activeCall,
-      callStatus,
-      callerTune: effectiveCallerTune,
-      ringtone: effectiveRingtone,
-      controller: audioControllerRef.current,
-    });
+    const isCalleeIncomingRinging =
+      Boolean(incomingCall) &&
+      incomingCall?.callee?.id === user?.id &&
+      incomingCall?.status === 'ringing';
+
+    if (speechCancelRef.current) {
+      speechCancelRef.current();
+      speechCancelRef.current = null;
+    }
+
+    if (isCalleeIncomingRinging && incomingCall && effectiveRingtone !== 'off' && hasActiveSession && user?.id) {
+      speechCancelRef.current = speakIncomingCallAnnouncement({
+        callerName: incomingCall.initiator.nickname,
+        mediaKind: incomingCall.mediaKind,
+        language: languageRef.current,
+        onComplete: () => {
+          if (incomingCall && audioControllerRef.current) {
+            audioControllerRef.current.startRingtone(incomingCall.callId, effectiveRingtone);
+          }
+        },
+      });
+      return () => {
+        if (speechCancelRef.current) {
+          speechCancelRef.current();
+          speechCancelRef.current = null;
+        }
+      };
+    } else {
+      syncCallAudioForSessionState({
+        hasActiveSession,
+        userId: user?.id,
+        incomingCall,
+        activeCall,
+        callStatus,
+        callerTune: effectiveCallerTune,
+        ringtone: effectiveRingtone,
+        controller: audioControllerRef.current,
+      });
+    }
   }, [
     hasActiveSession,
     user?.id,
@@ -405,9 +437,13 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [audioAutoplayBlocked, unlockCallAudio]);
 
-  // Dispose audio resources on CallProvider unmount
+  // Dispose audio and speech resources on CallProvider unmount
   useEffect(() => {
     return () => {
+      if (speechCancelRef.current) {
+        speechCancelRef.current();
+        speechCancelRef.current = null;
+      }
       audioControllerRef.current?.dispose();
     };
   }, []);

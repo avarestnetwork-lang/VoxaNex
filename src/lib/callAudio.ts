@@ -695,3 +695,75 @@ export function getSharedCallAudioController() {
   }
   return sharedController;
 }
+
+export function speakIncomingCallAnnouncement(params: {
+  callerName: string;
+  mediaKind: 'audio' | 'video';
+  language: 'en' | 'bn';
+  onComplete?: () => void;
+}): (() => void) {
+  if (typeof window === 'undefined' || !window.speechSynthesis) {
+    params.onComplete?.();
+    return () => {};
+  }
+
+  try {
+    window.speechSynthesis.cancel();
+    const cleanName = (params.callerName || '').trim() || (params.language === 'bn' ? 'অতিথি ব্যবহারকারী' : 'Guest user');
+    const text =
+      params.language === 'bn'
+        ? `আপনার কাছে ${cleanName} এর একটি ${params.mediaKind === 'video' ? 'ভিডিও' : 'অডিও'} কল এসেছে।`
+        : `You have an incoming ${params.mediaKind} call from ${cleanName}.`;
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = params.language === 'bn' ? 'bn-BD' : 'en-US';
+    utterance.rate = 1.05;
+    utterance.pitch = 1.15;
+    utterance.volume = 1.0;
+
+    const voices = window.speechSynthesis.getVoices();
+    if (voices && voices.length > 0) {
+      const preferred =
+        voices.find(
+          (v) =>
+            (params.language === 'bn' ? v.lang.startsWith('bn') : v.lang.startsWith('en')) &&
+            (v.name.toLowerCase().includes('female') ||
+              v.name.toLowerCase().includes('woman') ||
+              v.name.toLowerCase().includes('zira') ||
+              v.name.toLowerCase().includes('sara') ||
+              v.name.toLowerCase().includes('google'))
+        ) ||
+        voices.find((v) => (params.language === 'bn' ? v.lang.startsWith('bn') : v.lang.startsWith('en'))) ||
+        voices[0];
+      if (preferred) {
+        utterance.voice = preferred;
+      }
+    }
+
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      params.onComplete?.();
+    };
+
+    utterance.onend = finish;
+    utterance.onerror = finish;
+
+    const safetyTimer = setTimeout(finish, 4500);
+
+    window.speechSynthesis.speak(utterance);
+
+    return () => {
+      clearTimeout(safetyTimer);
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+      finish();
+    };
+  } catch {
+    params.onComplete?.();
+    return () => {};
+  }
+}
+
