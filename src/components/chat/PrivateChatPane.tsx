@@ -89,23 +89,28 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
 
   const isGuestUser = currentUser.isGuest === true;
   const isPartnerVerifiedMember = partner.isGuest === false;
-  const canInitiateCalls = !isGuestUser && isPartnerVerifiedMember;
-  const callDisabledReason = isGuestUser
-    ? (language === 'bn' ? 'অতিথি ব্যবহারকারীরা কল করতে পারবেন না।' : 'Guests cannot initiate calls.')
-    : !isPartnerVerifiedMember
-    ? (language === 'bn' ? 'অতিথি বা যাচাই না করা ব্যবহারকারীকে কল করা সম্ভব নয়।' : 'Cannot call unverified or guest partner.')
-    : activeCall || isCallModalOpen
-    ? (language === 'bn' ? 'একটি কল ইতিমধ্যে চলছে।' : 'A call is already active.')
-    : null;
+  const isCallBlocked = Boolean(activeCall) || isCallModalOpen || Boolean(isStartingCall);
+  const canInitiateAudio = !isCallBlocked;
+  const canInitiateVideo = !isGuestUser && isPartnerVerifiedMember && !isCallBlocked;
 
   const handleStartCall = async (mediaKind: 'audio' | 'video') => {
-    if (currentUser.isGuest) {
-      alert(language === 'bn' ? 'অতিথি ব্যবহারকারীরা কল করতে পারবেন না। অনুগ্রহ করে রেজিস্টার্ড অ্যাকাউন্ট ব্যবহার করুন।' : 'Guest users cannot initiate audio or video calls. Please register an account.');
-      return;
-    }
-    if (partner.isGuest !== false) {
-      alert(language === 'bn' ? 'অতিথি বা যাচাই না করা ব্যবহারকারীকে কল করা সম্ভব নয়।' : 'Cannot initiate call: Partner must be a registered verified member.');
-      return;
+    if (mediaKind === 'video') {
+      if (currentUser.isGuest) {
+        alert(
+          language === 'bn'
+            ? 'ভিডিও কলের জন্য একটি রেজিস্টার্ড অ্যাকাউন্ট প্রয়োজন। অনুগ্রহ করে ফ্রি রেজিস্টার করুন।'
+            : 'Video calls require a registered account. Please register to unlock video calls.'
+        );
+        return;
+      }
+      if (partner.isGuest !== false) {
+        alert(
+          language === 'bn'
+            ? 'অতিথি ব্যবহারকারীর সাথে ভিডিও কল সম্ভব নয়। অনুগ্রহ করে অডিও কল করুন।'
+            : 'Video calls are not available with guest participants. Please place an audio call instead.'
+        );
+        return;
+      }
     }
     if (activeCall || isCallModalOpen || isStartingCall) {
       alert(language === 'bn' ? 'একটি কল ইতিমধ্যে চলছে বা প্রক্রিয়াধীন আছে।' : 'A call is already active or in progress.');
@@ -426,28 +431,36 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            disabled={!canInitiateCalls || Boolean(isStartingCall) || Boolean(activeCall) || isCallModalOpen}
+            disabled={!canInitiateAudio}
             onClick={() => handleStartCall('audio')}
             className={`p-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 flex items-center justify-center ${
               isStartingCall === 'audio'
                 ? 'bg-cyan-600 text-white border-cyan-500 animate-pulse'
                 : 'border-slate-800 bg-[#101729] text-cyan-400 hover:text-white hover:bg-slate-800 hover:border-cyan-500/50'
             }`}
-            title={canInitiateCalls ? 'Start audio call' : (callDisabledReason || 'Calls unavailable')}
+            title={canInitiateAudio ? (language === 'bn' ? 'অডিও কল শুরু করুন' : 'Start audio call') : (language === 'bn' ? 'কল ইতিমধ্যে চলছে' : 'A call is already active')}
             aria-label="Start audio call"
           >
             <Phone className="w-4 h-4" />
           </button>
           <button
             type="button"
-            disabled={!canInitiateCalls || Boolean(isStartingCall) || Boolean(activeCall) || isCallModalOpen}
+            disabled={!canInitiateVideo}
             onClick={() => handleStartCall('video')}
             className={`p-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 flex items-center justify-center ${
               isStartingCall === 'video'
                 ? 'bg-violet-600 text-white border-violet-500 animate-pulse'
                 : 'border-slate-800 bg-[#101729] text-violet-400 hover:text-white hover:bg-slate-800 hover:border-violet-500/50'
             }`}
-            title={canInitiateCalls ? 'Start video call' : (callDisabledReason || 'Calls unavailable')}
+            title={
+              isGuestUser
+                ? (language === 'bn' ? 'ভিডিও কলের জন্য রেজিস্ট্রেশন করুন' : 'Register to unlock video calls')
+                : !isPartnerVerifiedMember
+                ? (language === 'bn' ? 'অতিথি পার্টনারের সাথে ভিডিও কল সম্ভব নয়' : 'Video calls unavailable with guest partner')
+                : canInitiateVideo
+                ? (language === 'bn' ? 'ভিডিও কল শুরু করুন' : 'Start video call')
+                : (language === 'bn' ? 'কল ইতিমধ্যে চলছে' : 'A call is already active')
+            }
             aria-label="Start video call"
           >
             <Video className="w-4 h-4" />

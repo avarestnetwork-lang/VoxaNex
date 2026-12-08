@@ -99,6 +99,8 @@ const MOCK_KEY = 'mock_key_concurrency_secret';
 let CALL_SESSIONS_TABLE: any[] = [];
 let RESERVATIONS_TABLE: any[] = [];
 let WEBRTC_SIGNALS_TABLE: any[] = [];
+let CUSTOM_CONV_PARTS: any[] = [];
+let CUSTOM_GUEST_SESSIONS: any[] = [];
 let MANUAL_RESERVATION_POST_COUNT = 0;
 let MANUAL_RESERVATION_DELETE_COUNT = 0;
 const REALTIME_EVENTS: Array<{ topic: string; event: string; payload: any }> = [];
@@ -163,6 +165,19 @@ function setupFetchMock() {
     if (urlStr.includes('/rest/v1/guest_sessions')) {
       const u = new URL(urlStr);
       const idFilter = u.searchParams.get('id');
+      const hashFilter = u.searchParams.get('session_token_hash');
+      if (hashFilter && hashFilter.startsWith('eq.')) {
+        const hashVal = hashFilter.slice(3);
+        const matched = CUSTOM_GUEST_SESSIONS.filter((g) => g.session_token_hash === hashVal);
+        return new Response(JSON.stringify(matched), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (idFilter && idFilter.startsWith('eq.')) {
+        const gid = idFilter.slice(3);
+        const matched = CUSTOM_GUEST_SESSIONS.filter((g) => g.id === gid);
+        if (matched.length > 0) {
+          return new Response(JSON.stringify(matched), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+      }
       const guestId = idFilter?.startsWith('eq.')
         ? idFilter.slice(3)
         : idFilter?.startsWith('in.(')
@@ -193,6 +208,7 @@ function setupFetchMock() {
         { conversation_id: CONV_BC, user_id: USER_C, guest_id: null },
         { conversation_id: CONV_DB, user_id: USER_D, guest_id: null },
         { conversation_id: CONV_DB, user_id: USER_B, guest_id: null },
+        ...CUSTOM_CONV_PARTS,
       ];
       const matched = convId ? parts.filter((p) => p.conversation_id === convId) : parts;
       return new Response(JSON.stringify(matched), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -313,10 +329,13 @@ function setupFetchMock() {
             (r) => r.participant_id === bodyData.initiator_id || r.participant_id === bodyData.callee_id
           )
         ) {
+          const conflictingPart = RESERVATIONS_TABLE.find(
+            (r) => r.participant_id === bodyData.initiator_id || r.participant_id === bodyData.callee_id
+          )?.participant_id;
           return new Response(
             JSON.stringify({
               code: '23505',
-              message: 'duplicate key value violates unique constraint "call_active_reservations_pkey"',
+              message: `duplicate key value violates unique constraint "call_active_reservations_pkey" Key (participant_id)=(${conflictingPart}) already exists.`,
             }),
             { status: 409, headers: { 'Content-Type': 'application/json' } }
           );
@@ -1231,6 +1250,203 @@ async function runTests() {
       migrationSql.includes('INSERT INTO public.call_active_reservations (participant_id, call_id, role, reserved_at)') &&
       migrationSql.indexOf('Preflight Failure') < migrationSql.indexOf('CREATE TABLE IF NOT EXISTS public.call_active_reservations'),
     '18. Migration 20261202000003 runs preflight duplicate audit before DDL, enforces unique constraints/triggers, and deterministically backfills active calls'
+  );
+
+  // ===========================================================================
+  // Part F.14 — Root-Cause Regression & Fix Verification Tests
+  // ===========================================================================
+  console.log('\n--- PART F.14: ROOT-CAUSE REGRESSION & FIX VERIFICATION TESTS ---');
+
+  // Test 19a: Orphaned initiator reservation (pointing to missing/ended session) is safely reconciled so caller is never locked out
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_A, call_id: 'dangling_session_a', role: 'initiator' },
+  ];
+  const orphanRecoveryCall = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  assert(
+    orphanRecoveryCall.ok && orphanRecoveryCall.data?.status === 'ringing',
+    '19a. Orphaned initiator reservation is safely reconciled and does not cause false CALLEE_BUSY or permanent lockout'
+  );
+
+  // Test 19b: When initiator reservation collides on call_active_reservations_pkey during a race, it yields INITIATOR_BUSY, NEVER CALLEE_BUSY
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_A, call_id: 'race_active_session_a', role: 'initiator' },
+  ];
+  const baseFetch19 = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    if (urlStr.includes('/rest/v1/call_sessions') && init?.method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          code: '23505',
+          message: `duplicate key value violates unique constraint "call_active_reservations_pkey" Key (participant_id)=(${USER_A}) already exists.`,
+        }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (urlStr.includes('/rest/v1/call_sessions?id=in.')) {
+      // Pretend the colliding session is genuinely active so reconciliation leaves it intact
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'race_active_session_a',
+            status: 'active',
+            signaling_state: 'ringing',
+            started_at: new Date().toISOString(),
+            initiator_id: USER_A,
+            callee_id: USER_C,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return baseFetch19(input, init);
+  };
+  const callerAReservationConflict = await createDurableCallSession(dbEnv, {
+    initiatorId: USER_A,
+    initiatorNickname: 'Alice',
+    initiatorAvatar: '👩',
+    calleeId: USER_B,
+    calleeNickname: 'Bob',
+    calleeAvatar: '👨',
+    mediaKind: 'audio',
+    conversationId: CONV_AB,
+  });
+  setupFetchMock();
+  assert(
+    !callerAReservationConflict.ok &&
+      callerAReservationConflict.status === 409 &&
+      callerAReservationConflict.code === 'INITIATOR_BUSY' &&
+      callerAReservationConflict.error === 'You are already in an active or pending call.',
+    '19b. Initiator reservation collision on call_active_reservations_pkey yields INITIATOR_BUSY, NEVER misclassified as CALLEE_BUSY'
+  );
+
+  // Test 20: Stale connecting call (> 60s) is automatically reaped and does not lock participant permanently
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'stale_connecting_call',
+      conversation_id: CONV_AB,
+      initiator_id: USER_A,
+      callee_id: USER_B,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'connecting',
+      started_at: new Date(Date.now() - 75_000).toISOString(), // 75 seconds ago (> 60s)
+    },
+  ];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_A, call_id: 'stale_connecting_call', role: 'initiator' },
+    { participant_id: USER_B, call_id: 'stale_connecting_call', role: 'callee' },
+  ];
+  await reapStaleCalls(dbEnv, [USER_A, USER_B], Date.now());
+  assert(
+    CALL_SESSIONS_TABLE[0].status === 'ended',
+    '20. Stale connecting call older than 60s is automatically reaped to status ended'
+  );
+
+  // Test 21: Calls with terminal signaling state ('ended') but status 'active' are synchronized to ended
+  CALL_SESSIONS_TABLE = [
+    {
+      id: 'desynced_terminal_call',
+      conversation_id: CONV_AB,
+      initiator_id: USER_A,
+      callee_id: USER_B,
+      mode: 'voice',
+      media_kind: 'audio',
+      status: 'active',
+      signaling_state: 'ended',
+      started_at: new Date().toISOString(),
+    },
+  ];
+  RESERVATIONS_TABLE = [
+    { participant_id: USER_A, call_id: 'desynced_terminal_call', role: 'initiator' },
+    { participant_id: USER_B, call_id: 'desynced_terminal_call', role: 'callee' },
+  ];
+  await reapStaleCalls(dbEnv, [USER_A, USER_B], Date.now());
+  assert(
+    CALL_SESSIONS_TABLE[0].status === 'ended',
+    '21. Session with terminal signaling_state and status active is safely synchronized to status ended'
+  );
+
+  // Test 22: Guest audio calling via Worker /api/webrtc/call/initiate is supported; guest video is rejected
+  CALL_SESSIONS_TABLE = [];
+  RESERVATIONS_TABLE = [];
+  const CONV_GUEST_B = '44444444-dddd-4ddd-8ddd-444444444444';
+  const guestSessRes = createGuestSession({
+    nickname: 'GuestCaller',
+    avatar: '⚡',
+    languagePref: 'en',
+    is18Verified: true,
+    ageDeclarationAccepted: true,
+    ipAddress: '127.0.0.1',
+  });
+  const guestSess = guestSessRes.session!;
+  CUSTOM_GUEST_SESSIONS = [
+    {
+      id: guestSess.id,
+      session_token_hash: guestSess.tokenHash,
+      nickname: guestSess.nickname,
+      avatar: guestSess.avatar,
+      is_revoked: false,
+      expires_at: new Date(guestSess.expiresAt).toISOString(),
+    },
+  ];
+  CUSTOM_CONV_PARTS = [
+    { conversation_id: CONV_GUEST_B, user_id: null, guest_id: guestSess.id },
+    { conversation_id: CONV_GUEST_B, user_id: USER_B, guest_id: null },
+  ];
+  const guestAudioReq = new Request('https://chatlustora.com/api/webrtc/call/initiate', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${guestSess.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      calleeId: USER_B,
+      mediaKind: 'audio',
+      conversationId: CONV_GUEST_B,
+    }),
+  });
+  const guestAudioResp = await worker.fetch(guestAudioReq, workerEnv);
+  const guestAudioJson: any = await guestAudioResp.json();
+  assert(
+    guestAudioResp.status === 200 && guestAudioJson.success && guestAudioJson.call?.mediaKind === 'audio',
+    '22a. Guest user successfully initiates audio call via Worker'
+  );
+
+  // End the guest call before testing video rejection
+  if (guestAudioJson.call?.callId) {
+    await endDurableCall(dbEnv, guestAudioJson.call.callId, guestSess.id, 'Done');
+  }
+
+  const guestVideoReq = new Request('https://chatlustora.com/api/webrtc/call/initiate', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${guestSess.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      calleeId: USER_B,
+      mediaKind: 'video',
+      conversationId: CONV_GUEST_B,
+    }),
+  });
+  const guestVideoResp = await worker.fetch(guestVideoReq, workerEnv);
+  const guestVideoJson: any = await guestVideoResp.json();
+  assert(
+    guestVideoResp.status === 403 && guestVideoJson.code === 'GUEST_VIDEO_CALL_FORBIDDEN',
+    '22b. Guest video call is rejected with 403 GUEST_VIDEO_CALL_FORBIDDEN'
   );
 
   console.log(`\n=== Phase 2 Calling & Concurrency Tests Complete: ${passed}/${total} Passed ===`);

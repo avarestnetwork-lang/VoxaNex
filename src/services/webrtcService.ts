@@ -838,6 +838,7 @@ export class WebRTCService {
         method: 'POST',
         headers,
         body: JSON.stringify({ callId, calleeId, reason }),
+        keepalive: true,
       });
       const data = (await res.json()) as { success?: boolean };
       this.cleanupPeerConnection();
@@ -862,6 +863,7 @@ export class WebRTCService {
         method: 'POST',
         headers,
         body: JSON.stringify({ callId, userId, reason }),
+        keepalive: true,
       });
       const data = (await res.json()) as { success?: boolean };
       this.cleanupPeerConnection();

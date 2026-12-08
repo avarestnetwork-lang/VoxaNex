@@ -1,7 +1,7 @@
 import { CallMediaKind, CallOutcome, CallSessionData, CallSessionStatus, WebRTCSignal } from '../types';
 
 export const CALL_RING_TIMEOUT_MS = 45_000;
-export const CALL_CONNECTING_STALE_TTL_MS = 10 * 60 * 1000;
+export const CALL_CONNECTING_STALE_TTL_MS = 60_000;
 export const CALL_ACTIVE_STALE_TTL_MS = 2 * 60 * 60 * 1000;
 
 export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -520,6 +520,22 @@ export async function reapStaleCalls(
   const timedOutCalls: CallSessionData[] = [];
 
   try {
+    // 0. Transition any sessions in terminal signaling state to status: ended so triggers clean reservations
+    const terminalPatchUrl =
+      `${db.url}/rest/v1/call_sessions` +
+      `?status=eq.active&signaling_state=in.(ended,rejected,missed,timed_out,failed,cancelled,declined)` +
+      userFilter;
+
+    await fetch(terminalPatchUrl, {
+      method: 'PATCH',
+      headers: getDbHeaders(db.key, { Prefer: 'return=minimal' }),
+      body: JSON.stringify({
+        status: 'ended',
+        ended_at: nowIso,
+        ended_reason: 'Terminal signaling state synchronization',
+      }),
+    }).catch(() => {});
+
     // 1. Transition expired ringing calls to missed
     const ringPatchUrl =
       `${db.url}/rest/v1/call_sessions` +
@@ -550,7 +566,7 @@ export async function reapStaleCalls(
       }
     }
 
-    // 2. Clean up half-accepted/connecting calls stuck beyond 10 minutes
+    // 2. Clean up half-accepted/connecting calls stuck beyond connecting TTL (60s)
     const connectingPatchUrl =
       `${db.url}/rest/v1/call_sessions` +
       `?status=eq.active&signaling_state=in.(connecting,accepted)&started_at=lte.${encodeURIComponent(connectingCutoffIso)}` +
@@ -563,11 +579,11 @@ export async function reapStaleCalls(
         status: 'ended',
         signaling_state: 'ended',
         ended_at: nowIso,
-        ended_reason: 'Session expired (stale)',
+        ended_reason: 'Session expired (stale connecting)',
       }),
     }).catch(() => {});
 
-    // 3. Clean up zombie active calls older than active TTL
+    // 3. Clean up zombie active calls older than active TTL (2 hours)
     const activePatchUrl =
       `${db.url}/rest/v1/call_sessions` +
       `?status=eq.active&signaling_state=eq.active&started_at=lte.${encodeURIComponent(activeCutoffIso)}` +
@@ -580,7 +596,7 @@ export async function reapStaleCalls(
         status: 'ended',
         signaling_state: 'ended',
         ended_at: nowIso,
-        ended_reason: 'Session expired (stale)',
+        ended_reason: 'Session expired (stale active)',
       }),
     }).catch(() => {});
   } catch {
@@ -745,7 +761,8 @@ async function reconcileOrphanedReservationsOnConflict(
         continue;
       }
       const startedMs = sess.started_at ? Date.parse(sess.started_at) : NaN;
-      const state = String(sess.signaling_state || '');
+      const state = String(sess.signaling_state || '').trim().toLowerCase();
+      const isTerminalState = ['ended', 'rejected', 'missed', 'timed_out', 'failed', 'cancelled', 'declined'].includes(state);
       const isExpiredRing =
         (state === 'initiated' || state === 'ringing') &&
         Number.isFinite(startedMs) &&
@@ -759,7 +776,8 @@ async function reconcileOrphanedReservationsOnConflict(
         Number.isFinite(startedMs) &&
         nowMs - startedMs >= CALL_ACTIVE_STALE_TTL_MS;
 
-      if (isExpiredRing || isStaleConnecting || isStaleActive) {
+      if (isTerminalState || isExpiredRing || isStaleConnecting || isStaleActive) {
+        orphanCallIds.push(cid);
         if (sess.initiator_id) staleParticipantIds.push(String(sess.initiator_id));
         if (sess.callee_id) staleParticipantIds.push(String(sess.callee_id));
       }
@@ -848,10 +866,34 @@ export async function createDurableCallSession(
     };
   }
 
+  const isGenuinelyActiveRow = (r: any): boolean => {
+    if (!r || r.status !== 'active') return false;
+    const state = String(r.signaling_state || '').trim().toLowerCase();
+    if (['ended', 'rejected', 'missed', 'timed_out', 'failed', 'cancelled', 'declined'].includes(state)) {
+      return false;
+    }
+    const startedMs = r.started_at ? Date.parse(r.started_at) : NaN;
+    if (!Number.isFinite(startedMs)) return true;
+    const ageMs = nowMs - startedMs;
+    if ((state === 'initiated' || state === 'ringing') && ageMs >= CALL_RING_TIMEOUT_MS) {
+      return false;
+    }
+    if ((state === 'connecting' || state === 'accepted') && ageMs >= CALL_CONNECTING_STALE_TTL_MS) {
+      return false;
+    }
+    if (state === 'active' && ageMs >= CALL_ACTIVE_STALE_TTL_MS) {
+      return false;
+    }
+    return true;
+  };
+
   const evaluateBusyRows = (activeRows: any[]): CallRegistryResult<CallSessionData> | null => {
     if (!Array.isArray(activeRows) || activeRows.length === 0) return null;
 
-    const initBusy = activeRows.some(
+    const genuineRows = activeRows.filter(isGenuinelyActiveRow);
+    if (genuineRows.length === 0) return null;
+
+    const initBusy = genuineRows.some(
       (r: any) => r.initiator_id === params.initiatorId || r.callee_id === params.initiatorId
     );
     if (initBusy) {
@@ -865,7 +907,7 @@ export async function createDurableCallSession(
       };
     }
 
-    const calleeRow = activeRows.find(
+    const calleeRow = genuineRows.find(
       (r: any) => r.initiator_id === params.calleeId || r.callee_id === params.calleeId
     );
     if (calleeRow) {
@@ -1005,7 +1047,82 @@ export async function createDurableCallSession(
         }
 
         if (isConflict) {
-          if (lowerErr.includes('uq_call_sessions_active_initiator')) {
+          const initLower = params.initiatorId.toLowerCase();
+          const calleeLower = params.calleeId.toLowerCase();
+
+          const isInitiatorCollision =
+            lowerErr.includes('uq_call_sessions_active_initiator') ||
+            lowerErr.includes(initLower);
+
+          const isCalleeCollision =
+            lowerErr.includes('uq_call_sessions_active_callee') ||
+            lowerErr.includes(calleeLower);
+
+          if (isInitiatorCollision && !isCalleeCollision) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'INITIATOR_BUSY',
+              outcome: 'busy',
+              error: 'You are already in an active or pending call.',
+              timedOutCalls,
+            };
+          }
+
+          if (isCalleeCollision && !isInitiatorCollision) {
+            const calleeName = resolvedCallee.nickname || params.calleeNickname || 'User';
+            return {
+              ok: false,
+              status: 409,
+              code: 'CALLEE_BUSY',
+              outcome: 'busy',
+              error: `${calleeName} is busy now`,
+              timedOutCalls,
+            };
+          }
+
+          // If the DB error did not mention either UUID explicitly, inspect call_active_reservations
+          // to determine which participant actually holds the reservation
+          try {
+            const checkResUrl =
+              `${db.url}/rest/v1/call_active_reservations` +
+              `?participant_id=in.(${encodeURIComponent(params.initiatorId)},${encodeURIComponent(params.calleeId)})` +
+              `&select=participant_id,role`;
+            const checkRes = await fetch(checkResUrl, { headers: getDbHeaders(db.key) }).catch(() => null);
+            if (checkRes && checkRes.ok) {
+              const resRows: any = await checkRes.json().catch(() => []);
+              if (Array.isArray(resRows)) {
+                const hasInit = resRows.some((r: any) => r?.participant_id === params.initiatorId);
+                const hasCallee = resRows.some((r: any) => r?.participant_id === params.calleeId);
+
+                if (hasInit) {
+                  return {
+                    ok: false,
+                    status: 409,
+                    code: 'INITIATOR_BUSY',
+                    outcome: 'busy',
+                    error: 'You are already in an active or pending call.',
+                    timedOutCalls,
+                  };
+                }
+                if (hasCallee) {
+                  const calleeName = resolvedCallee.nickname || params.calleeNickname || 'User';
+                  return {
+                    ok: false,
+                    status: 409,
+                    code: 'CALLEE_BUSY',
+                    outcome: 'busy',
+                    error: `${calleeName} is busy now`,
+                    timedOutCalls,
+                  };
+                }
+              }
+            }
+          } catch {
+            // fallback below
+          }
+
+          if (isInitiatorCollision) {
             return {
               ok: false,
               status: 409,
@@ -1292,6 +1409,13 @@ export async function rejectDurableCall(
 
   // Idempotent terminal check
   if (call.status === 'ended' || call.status === 'rejected' || call.status === 'missed' || call.status === 'failed') {
+    const envCheck = validateDbEnv(dbEnv);
+    if (envCheck.ok) {
+      await fetch(
+        `${envCheck.url}/rest/v1/call_active_reservations?call_id=eq.${encodeURIComponent(callId)}`,
+        { method: 'DELETE', headers: getDbHeaders(envCheck.key, { Prefer: 'return=minimal' }) }
+      ).catch(() => null);
+    }
     return {
       ok: true,
       status: 200,
