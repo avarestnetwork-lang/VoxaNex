@@ -366,6 +366,12 @@ export interface MissedCallNoticeEntry {
   message: string;
 }
 
+export interface GenericCallNoticeEntry {
+  callId: string;
+  message: string;
+  requiresRegistration?: boolean;
+}
+
 export interface MissedCallNotificationState {
   activeNotice: MissedCallNoticeEntry | null;
   pendingQueue: Array<{
@@ -375,6 +381,8 @@ export interface MissedCallNotificationState {
     mediaKind: CallMediaKind;
   }>;
   surfacedCallIds: Set<string>;
+  genericNoticeQueue?: GenericCallNoticeEntry[];
+  handledGenericCallIds?: Set<string>;
 }
 
 export function createMissedCallNotificationState(): MissedCallNotificationState {
@@ -382,6 +390,8 @@ export function createMissedCallNotificationState(): MissedCallNotificationState
     activeNotice: null,
     pendingQueue: [],
     surfacedCallIds: new Set<string>(),
+    genericNoticeQueue: [],
+    handledGenericCallIds: new Set<string>(),
   };
 }
 
@@ -489,6 +499,7 @@ export function advanceNextMissedCallNotice(params: {
     markMissedCallSeen(userId, candidate.callId, storage);
 
     return {
+      ...state,
       activeNotice: {
         callId: candidate.callId,
         initiatorNickname: candidate.initiatorNickname,
@@ -515,13 +526,18 @@ export interface CallNoticePayload {
   message: string;
   requiresRegistration?: boolean;
   missedCallId?: string;
+  genericCallId?: string;
 }
 
 /**
  * Dismisses the active notice cleanly:
- * - Only advances `pendingQueue` when dismissing the queue's active missed-call notice.
- * - Does not block advancement when a terminal call object or WebRTC call modal is still open.
- * - Leaves `pendingQueue` intact (and unseen) when dismissing unrelated notices.
+ * - When dismissing an active missed-call notice, immediately surfaces the next pending
+ *   missed call if any; once no missed calls remain, surfaces the next queued generic
+ *   terminal notice (if any), otherwise clears the notice.
+ * - Does not block advancement when a terminal call object or WebRTC call modal is open.
+ * - When dismissing a queued generic notice, advances any remaining queued generic
+ *   notices without touching `pendingQueue`.
+ * - Leaves `pendingQueue` intact (and unseen) when dismissing unrelated warnings.
  */
 export function dismissCallNoticeWithQueue(params: {
   currentNotice: CallNoticePayload | null;
@@ -535,6 +551,10 @@ export function dismissCallNoticeWithQueue(params: {
   advancedQueue: boolean;
 } {
   const { currentNotice, state, userId, language, storage } = params;
+  const currentGenericQueue = Array.isArray(state.genericNoticeQueue)
+    ? state.genericNoticeQueue
+    : [];
+
   const isQueueActiveNotice = Boolean(
     userId &&
       state.activeNotice &&
@@ -543,6 +563,47 @@ export function dismissCallNoticeWithQueue(params: {
   );
 
   if (!isQueueActiveNotice) {
+    if (currentNotice?.genericCallId) {
+      const baseState: MissedCallNotificationState = state.activeNotice
+        ? { ...state, activeNotice: null }
+        : state;
+
+      if (userId && baseState.pendingQueue.length > 0) {
+        const advancedState = advanceNextMissedCallNotice({
+          state: baseState,
+          userId,
+          language,
+          storage,
+        });
+        if (advancedState.activeNotice) {
+          return {
+            nextNotice: {
+              message: advancedState.activeNotice.message,
+              missedCallId: advancedState.activeNotice.callId,
+            },
+            nextState: advancedState,
+            advancedQueue: true,
+          };
+        }
+      }
+
+      if (currentGenericQueue.length > 0) {
+        const [nextGeneric, ...remainingGeneric] = currentGenericQueue;
+        return {
+          nextNotice: {
+            message: nextGeneric.message,
+            requiresRegistration: nextGeneric.requiresRegistration,
+            genericCallId: nextGeneric.callId,
+          },
+          nextState: {
+            ...baseState,
+            genericNoticeQueue: remainingGeneric,
+          },
+          advancedQueue: false,
+        };
+      }
+    }
+
     return {
       nextNotice: null,
       nextState: state.activeNotice ? { ...state, activeNotice: null } : state,
@@ -572,9 +633,40 @@ export function dismissCallNoticeWithQueue(params: {
         advancedQueue: true,
       };
     }
+    if (currentGenericQueue.length > 0) {
+      const [nextGeneric, ...remainingGeneric] = currentGenericQueue;
+      return {
+        nextNotice: {
+          message: nextGeneric.message,
+          requiresRegistration: nextGeneric.requiresRegistration,
+          genericCallId: nextGeneric.callId,
+        },
+        nextState: {
+          ...advancedState,
+          genericNoticeQueue: remainingGeneric,
+        },
+        advancedQueue: false,
+      };
+    }
     return {
       nextNotice: null,
       nextState: advancedState,
+      advancedQueue: false,
+    };
+  }
+
+  if (currentGenericQueue.length > 0) {
+    const [nextGeneric, ...remainingGeneric] = currentGenericQueue;
+    return {
+      nextNotice: {
+        message: nextGeneric.message,
+        requiresRegistration: nextGeneric.requiresRegistration,
+        genericCallId: nextGeneric.callId,
+      },
+      nextState: {
+        ...clearedState,
+        genericNoticeQueue: remainingGeneric,
+      },
       advancedQueue: false,
     };
   }
@@ -590,8 +682,10 @@ export function dismissCallNoticeWithQueue(params: {
  * Resolves terminal call status updates cleanly:
  * - Callee-side `no_answer` routes into the unified sequential missed-call queue without
  *   overwriting an already surfaced notice or prematurely marking queued calls seen.
- * - Caller-side `no_answer` and all non-missed terminal outcomes preserve standard
- *   outcome messaging (`No answer`, `busy`, `connected_elsewhere`, `cancelled`, `failed`).
+ * - Caller-side `no_answer` and non-missed terminal outcomes (`declined`, `busy`,
+ *   `connected_elsewhere`, `cancelled`, `failed`, `ended`) NEVER overwrite an active
+ *   missed-call notice: they queue safely in `genericNoticeQueue` (deduplicated by
+ *   `callId`) and display only after pending missed calls are dismissed.
  */
 export function resolveTerminalCallStatusNotice(params: {
   call: {
@@ -662,12 +756,60 @@ export function resolveTerminalCallStatusNotice(params: {
   }
 
   const outcomeMsg = formatCallOutcomeMessage(outcome, partnerName, language);
+  const cleanCallId = typeof call.callId === 'string' ? call.callId.trim() : '';
+  const dedupeKey = cleanCallId || `outcome:${outcome}:${outcomeMsg}`;
+  const prevHandledIds = missedState.handledGenericCallIds ?? new Set<string>();
+  const prevGenericQueue = Array.isArray(missedState.genericNoticeQueue)
+    ? missedState.genericNoticeQueue
+    : [];
+
+  if (prevHandledIds.has(dedupeKey)) {
+    return {
+      deviceError: outcomeMsg,
+      nextMissedState: missedState,
+      nextNotice: undefined,
+      enteredMissedQueue: false,
+    };
+  }
+
+  const nextHandledIds = new Set(prevHandledIds);
+  nextHandledIds.add(dedupeKey);
+  if (nextHandledIds.size > 200) {
+    const oldest = nextHandledIds.values().next().value;
+    if (oldest) nextHandledIds.delete(oldest);
+  }
+
+  const hasActiveMissedNotice = Boolean(
+    missedState.activeNotice || currentNotice?.missedCallId
+  );
+
+  if (hasActiveMissedNotice) {
+    const alreadyQueued = prevGenericQueue.some((entry) => entry.callId === dedupeKey);
+    const nextGenericQueue = alreadyQueued
+      ? prevGenericQueue
+      : [...prevGenericQueue, { callId: dedupeKey, message: outcomeMsg }];
+    return {
+      deviceError: outcomeMsg,
+      nextMissedState: {
+        ...missedState,
+        genericNoticeQueue: nextGenericQueue,
+        handledGenericCallIds: nextHandledIds,
+      },
+      nextNotice: undefined,
+      enteredMissedQueue: false,
+    };
+  }
+
   return {
     deviceError: outcomeMsg,
-    nextMissedState: missedState.activeNotice
-      ? { ...missedState, activeNotice: null }
-      : missedState,
-    nextNotice: { message: outcomeMsg },
+    nextMissedState: {
+      ...missedState,
+      handledGenericCallIds: nextHandledIds,
+    },
+    nextNotice: {
+      message: outcomeMsg,
+      genericCallId: dedupeKey,
+    },
     enteredMissedQueue: false,
   };
 }

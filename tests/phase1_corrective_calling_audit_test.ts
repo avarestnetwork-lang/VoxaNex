@@ -1327,6 +1327,251 @@ async function runTests() {
           revokedReq.status === 401,
         '30. Expired and revoked guest tokens remain rejected in both validateGuestToken and Express'
       );
+
+      // =========================================================================
+      // SECTION 5: MISSED-CALL QUEUE INTEGRITY ACROSS TERMINAL CALL OUTCOMES (CASES 31–36)
+      // =========================================================================
+      console.log('\n--- Section 5: Missed-Call Queue Integrity Across Terminal Call Outcomes ---');
+
+      // Case 31: Missed-call notice stays active (and is not re-marked seen) when a second call produces `busy`
+      let storage31Writes = 0;
+      const rawMap31 = new Map<string, string>();
+      const trackedStorage31: MinimalStorageLike = {
+        getItem: (k: string) => rawMap31.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storage31Writes++;
+          rawMap31.set(k, v);
+        },
+      };
+      const h31 = createCallContextHarness(MEMBER_B, 'en', trackedStorage31);
+      h31.handler.processMissedCalls([
+        mkMissed('mc_busy_keep_1', 'Alice', 'audio'),
+        mkMissed('mc_busy_keep_2', 'Charlie', 'video'),
+      ]);
+      const writesAfterMissed31 = storage31Writes;
+      h31.handler.handleTerminalCallStatus({
+        callId: 'other_busy_call_1',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_C, nickname: 'Charlie', avatar: '🧔' },
+        mediaKind: 'audio',
+        status: 'rejected',
+        startedAt: now - 5_000,
+        endedAt: now,
+        outcome: 'busy',
+      });
+      const st31AfterBusy = h31.getState();
+      assert(
+        st31AfterBusy.currentNotice?.missedCallId === 'mc_busy_keep_1' &&
+          st31AfterBusy.currentNotice?.message === 'Missed audio call from Alice.' &&
+          st31AfterBusy.handlerState.missedState.activeNotice?.callId === 'mc_busy_keep_1' &&
+          st31AfterBusy.pendingCount === 1 &&
+          !hasSeenMissedCall(MEMBER_B, 'mc_busy_keep_2', trackedStorage31) &&
+          storage31Writes === writesAfterMissed31 &&
+          st31AfterBusy.handlerState.missedState.genericNoticeQueue?.length === 1 &&
+          st31AfterBusy.handlerState.missedState.genericNoticeQueue?.[0]?.message === 'Charlie is busy now.',
+        '31. Missed-call notice stays active without extra seen writes when another call ends as busy'
+      );
+
+      // Case 32: Missed-call notice stays active across declined, connected_elsewhere, cancelled, failed, and caller no_answer
+      const h32 = createCallContextHarness(MEMBER_B, 'en');
+      h32.handler.processMissedCalls([mkMissed('mc_outcomes_1', 'Alice', 'video')]);
+      const terminalCases32: Array<{ callId: string; status: CallSessionData['status']; outcome: CallSessionData['outcome'] }> = [
+        { callId: 't_declined', status: 'rejected', outcome: 'declined' },
+        { callId: 't_elsewhere', status: 'rejected', outcome: 'connected_elsewhere' },
+        { callId: 't_cancelled', status: 'ended', outcome: 'cancelled' },
+        { callId: 't_failed', status: 'failed', outcome: 'failed' },
+        { callId: 't_caller_no_ans', status: 'missed', outcome: 'no_answer' },
+      ];
+      for (const tc of terminalCases32) {
+        h32.handler.handleTerminalCallStatus({
+          callId: tc.callId,
+          conversationId: CONV_AB,
+          initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+          callee: { id: MEMBER_C, nickname: 'Charlie', avatar: '🧔' },
+          mediaKind: 'audio',
+          status: tc.status,
+          startedAt: now - 4_000,
+          endedAt: now,
+          outcome: tc.outcome,
+        });
+      }
+      const st32 = h32.getState();
+      assert(
+        st32.currentNotice?.missedCallId === 'mc_outcomes_1' &&
+          st32.currentNotice?.message === 'Missed video call from Alice.' &&
+          st32.handlerState.missedState.activeNotice?.callId === 'mc_outcomes_1' &&
+          st32.handlerState.missedState.genericNoticeQueue?.map((g) => g.callId).join(',') ===
+            't_declined,t_elsewhere,t_cancelled,t_failed,t_caller_no_ans',
+        '32. Active missed-call notice stays intact across declined, connected_elsewhere, cancelled, failed, and caller no_answer'
+      );
+
+      // Case 33: Dismissing active missed call advances remaining pending missed calls FIRST, then drains queued generic notices in order
+      const h33 = createCallContextHarness(MEMBER_B, 'en');
+      h33.handler.processMissedCalls([
+        mkMissed('mc_pri_1', 'Alice', 'audio'),
+        mkMissed('mc_pri_2', 'Charlie', 'video'),
+      ]);
+      h33.handler.handleTerminalCallStatus({
+        callId: 'gen_pri_1',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_C, nickname: 'Charlie', avatar: '🧔' },
+        mediaKind: 'audio',
+        status: 'rejected',
+        startedAt: now - 5_000,
+        endedAt: now,
+        outcome: 'connected_elsewhere',
+      });
+      h33.handler.handleTerminalCallStatus({
+        callId: 'gen_pri_2',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_A, nickname: 'Alice', avatar: '👩' },
+        mediaKind: 'audio',
+        status: 'failed',
+        startedAt: now - 3_000,
+        endedAt: now,
+        outcome: 'failed',
+      });
+      const step0 = h33.getState().currentNotice;
+      h33.handler.clearNotice();
+      const step1 = h33.getState().currentNotice;
+      h33.handler.clearNotice();
+      const step2 = h33.getState().currentNotice;
+      h33.handler.clearNotice();
+      const step3 = h33.getState().currentNotice;
+      h33.handler.clearNotice();
+      const step4 = h33.getState().currentNotice;
+      assert(
+        step0?.missedCallId === 'mc_pri_1' &&
+          step1?.missedCallId === 'mc_pri_2' &&
+          step2?.genericCallId === 'gen_pri_1' &&
+          step2?.message === 'Charlie is connected to another call.' &&
+          step3?.genericCallId === 'gen_pri_2' &&
+          step3?.message === 'Connection failed' &&
+          step4 === null &&
+          hasSeenMissedCall(MEMBER_B, 'mc_pri_1', h33.storage) &&
+          hasSeenMissedCall(MEMBER_B, 'mc_pri_2', h33.storage),
+        '33. Dismissing missed calls advances remaining missed calls before draining queued generic notices in FIFO order'
+      );
+
+      // Case 34: Repeated terminal events for the same callId do not create duplicate generic notices (both queued & idle)
+      const h34 = createCallContextHarness(MEMBER_B, 'en');
+      h34.handler.processMissedCalls([mkMissed('mc_dup_guard_1', 'Alice', 'audio')]);
+      const repeatedGenericCall: CallSessionData = {
+        callId: 'dup_term_call_1',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_C, nickname: 'Charlie', avatar: '🧔' },
+        mediaKind: 'audio',
+        status: 'rejected',
+        startedAt: now - 5_000,
+        endedAt: now,
+        outcome: 'declined',
+      };
+      // Repeated while missed call is active
+      h34.handler.handleTerminalCallStatus(repeatedGenericCall);
+      h34.handler.handleTerminalCallStatus({ ...repeatedGenericCall, outcome: 'busy' });
+      const queuedGenericCount34 = h34.getState().handlerState.missedState.genericNoticeQueue?.length;
+      // Dismiss missed call -> shows dup_term_call_1 once
+      h34.handler.clearNotice();
+      const shownOnce34 = h34.getState().currentNotice;
+      // Dismiss generic notice -> clears to null
+      h34.handler.clearNotice();
+      // Replay same callId while idle -> must not re-create notice
+      h34.handler.handleTerminalCallStatus(repeatedGenericCall);
+      const afterReplayIdle34 = h34.getState().currentNotice;
+      // Fresh idle callId repeated twice -> emits only once in noticeHistory
+      const freshIdleCall: CallSessionData = { ...repeatedGenericCall, callId: 'dup_term_idle_2', outcome: 'cancelled', status: 'ended' };
+      h34.handler.handleTerminalCallStatus(freshIdleCall);
+      const historyCountBeforeDup = h34.getState().noticeHistory.filter((n) => n?.genericCallId === 'dup_term_idle_2').length;
+      h34.handler.handleTerminalCallStatus(freshIdleCall);
+      const historyCountAfterDup = h34.getState().noticeHistory.filter((n) => n?.genericCallId === 'dup_term_idle_2').length;
+      assert(
+        queuedGenericCount34 === 1 &&
+          shownOnce34?.genericCallId === 'dup_term_call_1' &&
+          afterReplayIdle34 === null &&
+          historyCountBeforeDup === 1 &&
+          historyCountAfterDup === 1,
+        '34. Duplicate terminal events for the same callId never create duplicate generic notices (queued or idle)'
+      );
+
+      // Case 35: Dismissing an unrelated registration/restriction warning does not consume or mark seen queued missed calls
+      const h35 = createCallContextHarness(MEMBER_B, 'en');
+      h35.handler.setNotice({
+        message: 'Video calling and camera features are available for registered members only.',
+        requiresRegistration: true,
+      });
+      h35.handler.processMissedCalls([
+        mkMissed('mc_reg_safe_1', 'Alice', 'audio'),
+        mkMissed('mc_reg_safe_2', 'Charlie', 'video'),
+      ]);
+      const beforeRegDismiss35 = h35.getState();
+      h35.handler.clearNotice();
+      const afterRegDismiss35 = h35.getState();
+      assert(
+        beforeRegDismiss35.currentNotice?.requiresRegistration === true &&
+          beforeRegDismiss35.pendingCount === 2 &&
+          afterRegDismiss35.currentNotice === null &&
+          afterRegDismiss35.pendingCount === 2 &&
+          !hasSeenMissedCall(MEMBER_B, 'mc_reg_safe_1', h35.storage) &&
+          !hasSeenMissedCall(MEMBER_B, 'mc_reg_safe_2', h35.storage),
+        '35. Dismissing unrelated requiresRegistration warning leaves pending missed calls intact and unseen'
+      );
+
+      // Case 36: End-to-end WebRTCService event pipeline preserves missed-call queue across concurrent call outcomes (EN & BN)
+      const h36 = createCallContextHarness(MEMBER_B, 'bn');
+      // 1. Incoming missed call mc_e2e_1 via call_timeout
+      h36.svc.handleIncomingEvent(
+        'incoming_call',
+        {
+          callId: 'mc_e2e_1',
+          conversationId: CONV_AB,
+          initiator: { id: MEMBER_A, nickname: 'Alice', avatar: '👩' },
+          callee: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+          mediaKind: 'audio',
+          status: 'ringing',
+          startedAt: Date.now() - 5000,
+        },
+        MEMBER_B
+      );
+      h36.svc.handleIncomingEvent('call_timeout', { callId: 'mc_e2e_1', outcome: 'no_answer' }, MEMBER_B);
+      // 2. Hydration brings mc_e2e_2
+      h36.handler.processMissedCalls([mkMissed('mc_e2e_2', 'Charlie', 'video')]);
+      // 3. Another active outgoing call (Bob -> Charlie) ends with call_rejected / busy through WebRTCService SSE
+      (h36.svc as any).currentCall = {
+        callId: 'e2e_out_busy_1',
+        conversationId: CONV_AB,
+        initiator: { id: MEMBER_B, nickname: 'Bob', avatar: '👨' },
+        callee: { id: MEMBER_C, nickname: 'Charlie', avatar: '🧔' },
+        mediaKind: 'audio',
+        status: 'ringing',
+        startedAt: Date.now() - 2000,
+      };
+      (h36.svc as any).handleIncomingEvent(
+        'call_rejected',
+        { callId: 'e2e_out_busy_1', outcome: 'busy', reason: 'Busy' },
+        MEMBER_B
+      );
+      const e2eMid = h36.getState();
+      h36.handler.clearNotice();
+      const e2eSecondMissed = h36.getState().currentNotice;
+      h36.handler.clearNotice();
+      const e2eQueuedBusy = h36.getState().currentNotice;
+      h36.handler.clearNotice();
+      const e2eCleared = h36.getState().currentNotice;
+      assert(
+        e2eMid.currentNotice?.missedCallId === 'mc_e2e_1' &&
+          e2eMid.currentNotice?.message.includes('Alice') &&
+          e2eMid.pendingCount === 1 &&
+          e2eSecondMissed?.missedCallId === 'mc_e2e_2' &&
+          e2eSecondMissed?.message.includes('Charlie') &&
+          e2eQueuedBusy?.genericCallId === 'e2e_out_busy_1' &&
+          e2eQueuedBusy?.message === 'Charlie এখন ব্যস্ত আছেন।' &&
+          e2eCleared === null,
+        '36. End-to-end WebRTCService pipeline preserves missed-call queue across terminal outcomes in EN & BN'
+      );
     } finally {
       server.close();
     }
