@@ -17,7 +17,13 @@ import {
   CallNoticePayload,
   MinimalStorageLike,
 } from '../lib/callingPreferences';
-import { CallSessionData, CallMediaKind, CallSessionStatus } from '../types';
+import { CallSessionData, CallMediaKind, CallSessionStatus, CallerTuneId, RingtoneId } from '../types';
+import {
+  createCallAudioController,
+  normalizeCallerTune,
+  normalizeRingtone,
+  loadStoredCallAudioPreferences,
+} from '../lib/callAudio';
 import { Button } from '../components/ui/Button';
 import { AvatarView } from '../components/common/AvatarView';
 import {
@@ -31,6 +37,8 @@ import {
   MicOff,
   AlertTriangle,
   UserPlus,
+  Volume2,
+  Maximize2,
   X,
 } from 'lucide-react';
 
@@ -44,6 +52,8 @@ interface CallContextType {
   connectionState: RTCPeerConnectionState;
   deviceError: string | null;
   callNotice: CallNoticePayload | null;
+  audioAutoplayBlocked: boolean;
+  unlockCallAudio: () => Promise<boolean>;
   showCallNotice: (message: string, requiresRegistration?: boolean) => void;
   clearCallNotice: () => void;
   initiateCall: (params: {
@@ -191,6 +201,95 @@ export function createCallNoticeHandler(options: CallNoticeHandlerOptions) {
   };
 }
 
+/**
+ * Coordinates caller tune vs incoming ringtone strictly from live call lifecycle state:
+ * - Caller tune plays ONLY for the caller while their outgoing call is in `ringing` state.
+ * - Ringtone plays ONLY for the callee while a genuine incoming call is in `ringing` state.
+ * - Any accepted (`connecting` / `active`), terminal, or signed-out state stops all call tones immediately.
+ */
+export function syncCallAudioForSessionState(params: {
+  hasActiveSession: boolean;
+  userId?: string | null;
+  incomingCall: CallSessionData | null;
+  activeCall: CallSessionData | null;
+  callStatus: CallSessionStatus;
+  callerTune?: CallerTuneId | null;
+  ringtone?: RingtoneId | null;
+  controller: Pick<
+    ReturnType<typeof createCallAudioController>,
+    'startCallerTune' | 'startRingtone' | 'stopAll'
+  >;
+  nowMs?: number;
+}): 'idle' | 'caller_tune' | 'ringtone' {
+  const {
+    hasActiveSession,
+    userId,
+    incomingCall,
+    activeCall,
+    callStatus,
+    callerTune,
+    ringtone,
+    controller,
+    nowMs = Date.now(),
+  } = params;
+
+  if (!hasActiveSession || !userId) {
+    controller.stopAll();
+    return 'idle';
+  }
+
+  const hasLiveActiveCall =
+    Boolean(activeCall) &&
+    (callStatus === 'connecting' ||
+      callStatus === 'active' ||
+      activeCall?.status === 'connecting' ||
+      activeCall?.status === 'active');
+
+  if (hasLiveActiveCall) {
+    controller.stopAll();
+    return 'idle';
+  }
+
+  const isCallerOutgoingRinging =
+    Boolean(activeCall) &&
+    activeCall?.initiator?.id === userId &&
+    activeCall?.status === 'ringing' &&
+    callStatus === 'ringing';
+
+  if (isCallerOutgoingRinging && activeCall) {
+    const cleanCallerTune = normalizeCallerTune(callerTune, 'default');
+    if (cleanCallerTune === 'off') {
+      controller.stopAll();
+      return 'idle';
+    }
+    controller.startCallerTune(activeCall.callId, cleanCallerTune);
+    return 'caller_tune';
+  }
+
+  const isIncomingTimedOut =
+    typeof incomingCall?.startedAt === 'number' &&
+    nowMs - incomingCall.startedAt >= CALL_RING_TIMEOUT_MS;
+
+  const isCalleeIncomingRinging =
+    Boolean(incomingCall) &&
+    incomingCall?.callee?.id === userId &&
+    incomingCall?.status === 'ringing' &&
+    !isIncomingTimedOut;
+
+  if (isCalleeIncomingRinging && incomingCall) {
+    const cleanRingtone = normalizeRingtone(ringtone, 'default');
+    if (cleanRingtone === 'off') {
+      controller.stopAll();
+      return 'idle';
+    }
+    controller.startRingtone(incomingCall.callId, cleanRingtone);
+    return 'ringtone';
+  }
+
+  controller.stopAll();
+  return 'idle';
+}
+
 const CallContext = createContext<CallContextType | undefined>(undefined);
 
 export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -212,11 +311,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [pendingMissedCount, setPendingMissedCount] = useState(0);
   const [isCallModalOpen, setIsCallModalOpen] = useState(false);
   const [isCallingInProgress, setIsCallingInProgress] = useState(false);
+  const [isAcceptingIncoming, setIsAcceptingIncoming] = useState(false);
+  const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
 
   const [callDuration, setCallDuration] = useState(0);
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const modalCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoOpenedCallIdRef = useRef<string | null>(null);
+  const acceptingCallIdRef = useRef<string | null>(null);
   const languageRef = useRef(language);
   const userIdRef = useRef<string | undefined>(user?.id);
 
@@ -227,6 +329,20 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     userIdRef.current = user?.id;
   }, [user?.id]);
+
+  const audioControllerRef = useRef<ReturnType<typeof createCallAudioController> | null>(null);
+  if (!audioControllerRef.current) {
+    audioControllerRef.current = createCallAudioController({
+      onAutoplayBlockedChange: (blocked) => {
+        setAudioAutoplayBlocked(blocked);
+      },
+    });
+  }
+
+  const unlockCallAudio = useCallback(async (): Promise<boolean> => {
+    if (!audioControllerRef.current) return false;
+    return audioControllerRef.current.unlockAudio();
+  }, []);
 
   const noticeHandlerRef = useRef<ReturnType<typeof createCallNoticeHandler> | null>(null);
   if (!noticeHandlerRef.current) {
@@ -247,14 +363,66 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
 
+  // Synchronize caller tune & incoming ringtone with live call state
+  useEffect(() => {
+    if (!audioControllerRef.current) return;
+    const storedAudioPrefs = loadStoredCallAudioPreferences(user?.id, user?.isGuest);
+    const effectiveCallerTune = normalizeCallerTune(user?.callerTune ?? storedAudioPrefs.callerTune, 'default');
+    const effectiveRingtone = normalizeRingtone(user?.ringtone ?? storedAudioPrefs.ringtone, 'default');
+
+    syncCallAudioForSessionState({
+      hasActiveSession,
+      userId: user?.id,
+      incomingCall,
+      activeCall,
+      callStatus,
+      callerTune: effectiveCallerTune,
+      ringtone: effectiveRingtone,
+      controller: audioControllerRef.current,
+    });
+  }, [
+    hasActiveSession,
+    user?.id,
+    user?.isGuest,
+    user?.callerTune,
+    user?.ringtone,
+    incomingCall,
+    activeCall,
+    callStatus,
+  ]);
+
+  // Recover seamlessly if browser blocked audio autoplay on first notification render
+  useEffect(() => {
+    if (!audioAutoplayBlocked || typeof window === 'undefined') return;
+    const handleFirstGesture = () => {
+      void unlockCallAudio();
+    };
+    window.addEventListener('pointerdown', handleFirstGesture, { passive: true });
+    window.addEventListener('keydown', handleFirstGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleFirstGesture);
+      window.removeEventListener('keydown', handleFirstGesture);
+    };
+  }, [audioAutoplayBlocked, unlockCallAudio]);
+
+  // Dispose audio resources on CallProvider unmount
+  useEffect(() => {
+    return () => {
+      audioControllerRef.current?.dispose();
+    };
+  }, []);
+
   // Subscribe to SSE incoming calls & signals when user has an active registered or guest session
   useEffect(() => {
     if (!user || !user.id || !hasActiveSession) {
+      audioControllerRef.current?.stopAll();
       setActiveCall(null);
       setIncomingCall(null);
       setCallStatus('idle');
       setIsCallModalOpen(false);
       setIsCallingInProgress(false);
+      setIsAcceptingIncoming(false);
+      acceptingCallIdRef.current = null;
       noticeHandlerRef.current?.reset();
       autoOpenedCallIdRef.current = null;
       return;
@@ -566,12 +734,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
    */
   const handleAcceptIncomingCall = useCallback(async () => {
     if (!incomingCall) return;
+    const targetCall = incomingCall;
+    if (acceptingCallIdRef.current === targetCall.callId) return;
 
     const gate = evaluateIncomingCallAcceptGate({
       currentUser: user,
       hasActiveSession,
-      mediaKind: incomingCall.mediaKind,
-      initiatorIsGuest: incomingCall.initiator?.isGuest,
+      mediaKind: targetCall.mediaKind,
+      initiatorIsGuest: targetCall.initiator?.isGuest,
       language,
     });
 
@@ -586,6 +756,10 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
+    acceptingCallIdRef.current = targetCall.callId;
+    setIsAcceptingIncoming(true);
+    audioControllerRef.current?.stopAll();
+
     if (modalCloseTimerRef.current) {
       clearTimeout(modalCloseTimerRef.current);
       modalCloseTimerRef.current = null;
@@ -595,51 +769,63 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCallNotice(null);
     setCallDuration(0);
 
-    const mediaRes = await webrtcService.acquireLocalMedia({
-      video: incomingCall.mediaKind === 'video',
-      audio: true,
-    });
+    try {
+      const mediaRes = await webrtcService.acquireLocalMedia({
+        video: targetCall.mediaKind === 'video',
+        audio: true,
+      });
 
-    if (!mediaRes.success) {
-      setDeviceError(mediaRes.error || 'Unable to access microphone/camera.');
-      await webrtcService.rejectCall(incomingCall.callId, user.id, 'Permission denied');
-      setIncomingCall(null);
-      return;
-    }
-
-    setLocalStream(mediaRes.stream || null);
-    setCameraActive(incomingCall.mediaKind === 'video');
-    setMicActive(true);
-
-    await webrtcService.initPeerConnection(incomingCall.callId, user.id);
-
-    const res = await webrtcService.acceptCall(incomingCall.callId, user.id);
-    if (res.success && res.call) {
-      autoOpenedCallIdRef.current = res.call.callId;
-      setActiveCall(res.call);
-      setCallStatus('connecting');
-      setIncomingCall(null);
-      setIsCallModalOpen(true);
-    } else {
-      const mappedError = mapCallServerErrorMessage(res.code, res.error, language);
-      const needsReg = res.code === 'GUEST_VIDEO_CALL_FORBIDDEN';
-      setDeviceError(mappedError);
-      setCallNotice({ message: mappedError, requiresRegistration: needsReg });
-      if (needsReg) {
-        router?.navigate('/user/register');
+      if (!mediaRes.success) {
+        setLocalStream(null);
+        setDeviceError(mediaRes.error || 'Unable to access microphone/camera.');
+        await webrtcService.rejectCall(targetCall.callId, user.id, 'Permission denied');
+        setIncomingCall((prev) => (prev?.callId === targetCall.callId ? null : prev));
+        return;
       }
-      setIncomingCall(null);
-      webrtcService.cleanupPeerConnection();
+
+      setLocalStream(mediaRes.stream || null);
+      setCameraActive(targetCall.mediaKind === 'video');
+      setMicActive(true);
+
+      await webrtcService.initPeerConnection(targetCall.callId, user.id);
+
+      const res = await webrtcService.acceptCall(targetCall.callId, user.id);
+      if (res.success && res.call) {
+        autoOpenedCallIdRef.current = res.call.callId;
+        setActiveCall(res.call);
+        setCallStatus('connecting');
+        setIncomingCall((prev) => (prev?.callId === targetCall.callId ? null : prev));
+        setIsCallModalOpen(true);
+      } else {
+        const mappedError = mapCallServerErrorMessage(res.code, res.error, language);
+        const needsReg = res.code === 'GUEST_VIDEO_CALL_FORBIDDEN';
+        setDeviceError(mappedError);
+        setCallNotice({ message: mappedError, requiresRegistration: needsReg });
+        if (needsReg) {
+          router?.navigate('/user/register');
+        }
+        setIncomingCall((prev) => (prev?.callId === targetCall.callId ? null : prev));
+        setLocalStream(null);
+        setRemoteStream(null);
+        webrtcService.cleanupPeerConnection();
+      }
+    } finally {
+      if (acceptingCallIdRef.current === targetCall.callId) {
+        acceptingCallIdRef.current = null;
+      }
+      setIsAcceptingIncoming(false);
     }
-  }, [incomingCall, user, hasActiveSession, language, router]);
+  }, [incomingCall, user, hasActiveSession, language, router, setCallNotice]);
 
   /**
    * Recipient rejects call
    */
   const handleRejectIncomingCall = useCallback(async () => {
     if (!incomingCall) return;
-    await webrtcService.rejectCall(incomingCall.callId, user.id, 'Call declined');
-    setIncomingCall(null);
+    const targetCallId = incomingCall.callId;
+    audioControllerRef.current?.stopAll();
+    setIncomingCall((prev) => (prev?.callId === targetCallId ? null : prev));
+    await webrtcService.rejectCall(targetCallId, user.id, 'Call declined');
   }, [incomingCall, user.id]);
 
   /**
@@ -647,6 +833,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
    */
   const handleEndCall = useCallback(
     async (reason = 'Call hung up') => {
+      audioControllerRef.current?.stopAll();
       const call = activeCall || incomingCall;
       if (call) {
         const finalReason =
@@ -654,6 +841,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await webrtcService.endCall(call.callId, user.id, finalReason);
       }
       webrtcService.cleanupPeerConnection();
+      acceptingCallIdRef.current = null;
+      setIsAcceptingIncoming(false);
       setActiveCall(null);
       setIncomingCall(null);
       setCallStatus('ended');
@@ -691,6 +880,15 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     noticeHandlerRef.current?.clearNotice();
   }, []);
 
+  const isMinimizedCallVisible = Boolean(
+    !isCallModalOpen &&
+      activeCall &&
+      (callStatus === 'ringing' || callStatus === 'connecting' || callStatus === 'active')
+  );
+
+  const minimizedPartner =
+    activeCall && activeCall.initiator.id === user.id ? activeCall.callee : activeCall?.initiator;
+
   return (
     <CallContext.Provider
       value={{
@@ -703,6 +901,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         connectionState,
         deviceError,
         callNotice,
+        audioAutoplayBlocked,
+        unlockCallAudio,
         showCallNotice: (message: string, requiresRegistration?: boolean) =>
           setCallNotice({ message, requiresRegistration }),
         clearCallNotice,
@@ -721,17 +921,17 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       {/* Hidden Audio Element for reliable remote audio playback */}
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
-      {/* Calling Restriction / Registration Prompt Toast */}
+      {/* Calling Restriction / Registration Prompt / Missed-Call Toast */}
       {callNotice && (
         <div
           role="alert"
           data-testid="call-notice-toast"
-          className="fixed top-6 left-1/2 -translate-x-1/2 z-[90] max-w-md w-[calc(100vw-24px)] bg-[#0d1424] border border-amber-500/60 rounded-2xl p-4 shadow-2xl text-white"
+          className="fixed top-4 left-3 right-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-[95] sm:w-[420px] max-w-[calc(100vw-24px)] bg-[#0d1424]/95 backdrop-blur-md border border-amber-500/60 rounded-2xl p-4 shadow-2xl text-white"
         >
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0 space-y-2">
-              <p className="text-xs leading-relaxed text-amber-100">{callNotice.message}</p>
+              <p className="text-xs leading-relaxed text-amber-100 break-words">{callNotice.message}</p>
               {pendingMissedCount > 0 && (
                 <p className="text-[11px] text-amber-300/80">
                   {language === 'bn'
@@ -766,19 +966,33 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         </div>
       )}
 
-      {/* Incoming Call Banner */}
+      {/* Stable Floating Incoming Call Notification */}
       {incomingCall && (
-        <div className="fixed top-6 right-6 z-[80] max-w-sm w-full bg-[#0d1424] border-2 border-cyan-500 rounded-2xl p-5 shadow-2xl shadow-cyan-950/80 animate-bounce duration-1000">
+        <div
+          key={incomingCall.callId}
+          role="dialog"
+          aria-label="Incoming call"
+          data-testid="incoming-call-banner"
+          className={`fixed ${
+            callNotice ? 'top-28 sm:top-6' : 'top-4 sm:top-6'
+          } left-3 right-3 sm:left-auto sm:right-6 z-[85] sm:w-[360px] max-w-[calc(100vw-24px)] bg-[#0d1424]/95 backdrop-blur-md border-2 border-cyan-500/80 rounded-2xl p-4 sm:p-5 shadow-2xl shadow-cyan-950/70 transition-opacity duration-200`}
+        >
           <div className="flex items-center gap-3 mb-3">
             <AvatarView
               avatar={incomingCall.initiator.avatar}
               nickname={incomingCall.initiator.nickname}
-              className="w-12 h-12 rounded-2xl bg-cyan-950 border border-cyan-500 text-2xl shrink-0"
+              className="w-12 h-12 rounded-2xl bg-cyan-950 border border-cyan-500/70 text-2xl shrink-0"
             />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 text-xs font-mono text-cyan-400 uppercase tracking-wider">
-                <PhoneIncoming className="w-3.5 h-3.5 animate-pulse" />
-                <span>Incoming {incomingCall.mediaKind === 'video' ? 'Video' : 'Audio'} Call</span>
+                <PhoneIncoming className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  {language === 'bn'
+                    ? incomingCall.mediaKind === 'video'
+                      ? 'ইনকামিং ভিডিও কল'
+                      : 'ইনকামিং অডিও কল'
+                    : `Incoming ${incomingCall.mediaKind === 'video' ? 'Video' : 'Audio'} Call`}
+                </span>
               </div>
               <h3 className="text-base font-bold text-white truncate">
                 {incomingCall.initiator.nickname}
@@ -786,17 +1000,28 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
             </div>
           </div>
 
+          {audioAutoplayBlocked && normalizeRingtone(user.ringtone, 'default') !== 'off' && (
+            <button
+              type="button"
+              onClick={() => void unlockCallAudio()}
+              className="w-full mb-3 px-3 py-1.5 rounded-lg bg-cyan-950/70 border border-cyan-500/40 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-900/70 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span>{language === 'bn' ? 'রিংটোন শুনতে ট্যাপ করুন' : 'Tap to enable ringtone sound'}</span>
+            </button>
+          )}
+
           {user.isGuest && incomingCall.mediaKind === 'video' ? (
-            <p className="text-xs text-amber-300 bg-amber-950/40 border border-amber-500/40 rounded-lg p-2.5 mb-4">
+            <p className="text-xs text-amber-300 bg-amber-950/40 border border-amber-500/40 rounded-lg p-2.5 mb-3.5">
               {language === 'bn'
                 ? 'গেস্ট অ্যাকাউন্টে ভিডিও কল গ্রহণ করা যায় না। ভিডিও কল করতে ফ্রি অ্যাকাউন্ট তৈরি করুন।'
                 : 'Guest accounts cannot accept video calls. Register a free account to unlock video calls.'}
             </p>
           ) : (
-            <p className="text-xs text-slate-400 mb-4">
+            <p className="text-xs text-slate-300 mb-3.5">
               {language === 'bn'
-                ? 'একটি নতুন কল এসেছে। রিসিভ করতে সম্মতি দিন।'
-                : 'Incoming 1-on-1 WebRTC call session. Click Accept to establish peer connection.'}
+                ? 'একটি নতুন কল এসেছে। রিসিভ করতে গ্রহণ করুন চাপুন।'
+                : 'Incoming 1-on-1 call. Accept to connect or decline to dismiss.'}
             </p>
           )}
 
@@ -807,34 +1032,130 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 size="md"
                 className="flex-1"
                 onClick={() => {
+                  audioControllerRef.current?.stopAll();
                   setIncomingCall(null);
                   router?.navigate('/user/register');
                 }}
               >
-                <UserPlus className="w-4 h-4 mr-1.5" />
+                <UserPlus className="w-4 h-4 mr-1.5 shrink-0" />
                 <span>{language === 'bn' ? 'রেজিস্টার করুন' : 'Register'}</span>
               </Button>
             ) : (
               <Button
                 variant="accent"
                 size="md"
-                className="flex-1 bg-emerald-600 hover:bg-emerald-500"
+                disabled={isAcceptingIncoming}
+                className="flex-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60"
                 onClick={handleAcceptIncomingCall}
               >
-                <PhoneCall className="w-4 h-4 mr-1.5" />
-                <span>{language === 'bn' ? 'গ্রহণ করুন' : 'Accept'}</span>
+                <PhoneCall className="w-4 h-4 mr-1.5 shrink-0" />
+                <span>
+                  {isAcceptingIncoming
+                    ? language === 'bn'
+                      ? 'সংযুক্ত হচ্ছে...'
+                      : 'Connecting...'
+                    : language === 'bn'
+                    ? 'গ্রহণ করুন'
+                    : 'Accept'}
+                </span>
               </Button>
             )}
             <Button
               variant="danger"
               size="md"
+              disabled={isAcceptingIncoming}
               className="flex-1"
               onClick={handleRejectIncomingCall}
             >
-              <PhoneOff className="w-4 h-4 mr-1.5" />
+              <PhoneOff className="w-4 h-4 mr-1.5 shrink-0" />
               <span>{language === 'bn' ? 'প্রত্যাখ্যান' : 'Decline'}</span>
             </Button>
           </div>
+        </div>
+      )}
+
+      {/* Stable Floating Minimized Outgoing / Active Call Card */}
+      {isMinimizedCallVisible && activeCall && !incomingCall && (
+        <div
+          key={`mini_${activeCall.callId}`}
+          role="region"
+          aria-label="Ongoing call controls"
+          data-testid="floating-active-call-banner"
+          className={`fixed ${
+            callNotice ? 'top-28 sm:top-6' : 'top-4 sm:top-6'
+          } left-3 right-3 sm:left-auto sm:right-6 z-[80] sm:w-[360px] max-w-[calc(100vw-24px)] bg-[#0d1424]/95 backdrop-blur-md border border-slate-700/90 rounded-2xl p-4 shadow-2xl text-white`}
+        >
+          <div className="flex items-center gap-3">
+            <AvatarView
+              avatar={minimizedPartner?.avatar || '👤'}
+              nickname={minimizedPartner?.nickname || 'User'}
+              className="w-10 h-10 rounded-xl bg-slate-800 border border-slate-700 text-lg shrink-0"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-[11px] font-mono text-cyan-400 uppercase tracking-wider">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    callStatus === 'active' || connectionState === 'connected'
+                      ? 'bg-emerald-400'
+                      : callStatus === 'ringing'
+                      ? 'bg-amber-400'
+                      : 'bg-cyan-400'
+                  }`}
+                />
+                <span className="truncate tabular-nums">
+                  {callStatus === 'ringing'
+                    ? language === 'bn'
+                      ? 'কল বাজছে...'
+                      : 'Ringing partner...'
+                    : callStatus === 'connecting' || connectionState === 'connecting'
+                    ? language === 'bn'
+                      ? 'সংযুক্ত হচ্ছে...'
+                      : 'Connecting...'
+                    : language === 'bn'
+                    ? `সংযুক্ত · ${formatTimer(callDuration)}`
+                    : `Connected · ${formatTimer(callDuration)}`}
+                </span>
+              </div>
+              <h4 className="text-sm font-bold text-white truncate">
+                {minimizedPartner?.nickname || 'User'}
+              </h4>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setIsCallModalOpen(true)}
+                title={language === 'bn' ? 'কল উইন্ডো খুলুন' : 'Restore call window'}
+                aria-label={language === 'bn' ? 'কল উইন্ডো খুলুন' : 'Restore call window'}
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() =>
+                  void handleEndCall(callStatus === 'ringing' ? 'Call cancelled' : 'User pressed End Call')
+                }
+                title={callStatus === 'ringing' ? 'Cancel Call' : 'End Call'}
+                aria-label={callStatus === 'ringing' ? 'Cancel Call' : 'End Call'}
+              >
+                <PhoneOff className="w-3.5 h-3.5" />
+              </Button>
+            </div>
+          </div>
+          {audioAutoplayBlocked &&
+            callStatus === 'ringing' &&
+            activeCall.initiator.id === user.id &&
+            normalizeCallerTune(user.callerTune, 'default') !== 'off' && (
+              <button
+                type="button"
+                onClick={() => void unlockCallAudio()}
+                className="w-full mt-3 px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-semibold text-cyan-300 hover:bg-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{language === 'bn' ? 'কলার টিউন চালু করতে ট্যাপ করুন' : 'Tap to enable caller tune'}</span>
+              </button>
+            )}
         </div>
       )}
 
@@ -866,7 +1187,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                         callStatus === 'active' || connectionState === 'connected'
                           ? 'bg-emerald-400 animate-pulse'
                           : callStatus === 'ringing'
-                          ? 'bg-amber-400 animate-ping'
+                          ? 'bg-amber-400 animate-pulse'
                           : 'bg-cyan-400'
                       }`}
                     />
@@ -916,9 +1237,22 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
               </div>
 
               <div className="flex items-center gap-2">
+                {audioAutoplayBlocked &&
+                  callStatus === 'ringing' &&
+                  activeCall.initiator.id === user.id &&
+                  normalizeCallerTune(user.callerTune, 'default') !== 'off' && (
+                    <button
+                      type="button"
+                      onClick={() => void unlockCallAudio()}
+                      className="px-2.5 py-1 text-xs rounded-lg bg-cyan-950/70 border border-cyan-500/40 text-cyan-200 hover:bg-cyan-900/70 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>{language === 'bn' ? 'টিউন শুনুন' : 'Enable Tune'}</span>
+                    </button>
+                  )}
                 <button
                   onClick={() => setIsCallModalOpen(false)}
-                  className="px-3 py-1 text-xs rounded-lg border border-slate-800 text-slate-400 hover:text-white"
+                  className="px-3 py-1 text-xs rounded-lg border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
                   title="Minimize window"
                 >
                   Minimize

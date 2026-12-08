@@ -8,6 +8,15 @@ import {
 } from '../services/authService';
 import { guestSessionService } from '../services/guestSessionService';
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
+import {
+  clearGuestStoredCallAudioPreferences,
+  isValidCallerTuneId,
+  isValidRingtoneId,
+  loadStoredCallAudioPreferences,
+  normalizeCallerTune,
+  normalizeRingtone,
+  saveStoredCallAudioPreferences,
+} from '../lib/callAudio';
 
 export type PasswordRecoveryStatus = 'idle' | 'processing' | 'ready' | 'invalid' | 'completed';
 
@@ -76,6 +85,8 @@ const createDefaultVisitorProfile = (): UserProfile => ({
   notificationSounds: true,
   audioCallEnabled: true,
   videoCallEnabled: false,
+  callerTune: 'default',
+  ringtone: 'default',
   createdAt: new Date().toISOString(),
 });
 
@@ -102,6 +113,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           isGuest,
           audioCallEnabled: parsed?.audioCallEnabled !== false,
           videoCallEnabled: isGuest ? false : parsed?.videoCallEnabled === true,
+          callerTune: normalizeCallerTune(parsed?.callerTune, 'default'),
+          ringtone: normalizeRingtone(parsed?.ringtone, 'default'),
         };
       }
     } catch {
@@ -218,6 +231,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!isMounted || restoreSeqRef.current !== currentSeq) return true;
 
       if (check.valid && check.session) {
+        const storedAudioPrefs = loadStoredCallAudioPreferences(check.session?.id, true);
         setUser((prev) => ({
           ...prev,
           id: check.session?.id || prev.id,
@@ -229,6 +243,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           gender: check.session?.gender as UserGender,
           audioCallEnabled: prev.audioCallEnabled !== false,
           videoCallEnabled: false,
+          callerTune: storedAudioPrefs.callerTune,
+          ringtone: storedAudioPrefs.ringtone,
         }));
         setHasActiveSession(true);
         return true;
@@ -536,6 +552,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     if (res.success && res.session) {
       ++restoreSeqRef.current;
+      const guestAudioPrefs = loadStoredCallAudioPreferences(res.session.id, true);
       const nextGuest: UserProfile = {
         id: res.session.id,
         nickname: res.session.nickname,
@@ -550,6 +567,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         notificationSounds: true,
         audioCallEnabled: true,
         videoCallEnabled: false,
+        callerTune: guestAudioPrefs.callerTune,
+        ringtone: guestAudioPrefs.ringtone,
         createdAt: new Date().toISOString(),
       };
       latestUserRef.current = nextGuest;
@@ -559,8 +578,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } else {
       if (import.meta.env.DEV) {
         ++restoreSeqRef.current;
+        const devGuestId = `guest_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const guestAudioPrefs = loadStoredCallAudioPreferences(devGuestId, true);
         const devGuest: UserProfile = {
-          id: `guest_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          id: devGuestId,
           nickname: chosenNick,
           isGuest: true,
           is18Verified: false,
@@ -573,6 +594,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           notificationSounds: true,
           audioCallEnabled: true,
           videoCallEnabled: false,
+          callerTune: guestAudioPrefs.callerTune,
+          ringtone: guestAudioPrefs.ringtone,
           createdAt: new Date().toISOString(),
         };
         latestUserRef.current = devGuest;
@@ -709,6 +732,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: err?.message || 'Failed to sign out from server.' };
       }
     } else {
+      clearGuestStoredCallAudioPreferences(user.id);
       const revokeRes = await guestSessionService.revokeSession();
       if (!revokeRes.success) {
         return {
@@ -743,6 +767,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       normalizedPrefs.nickname = cleanNick;
     }
 
+    if (normalizedPrefs.callerTune !== undefined) {
+      if (!isValidCallerTuneId(normalizedPrefs.callerTune)) {
+        return { success: false, error: 'Invalid caller tune selection.' };
+      }
+    }
+    if (normalizedPrefs.ringtone !== undefined) {
+      if (!isValidRingtoneId(normalizedPrefs.ringtone)) {
+        return { success: false, error: 'Invalid ringtone selection.' };
+      }
+    }
+
     if (user.isGuest && normalizedPrefs.videoCallEnabled === true) {
       return {
         success: false,
@@ -756,6 +791,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!res.success) {
         return { success: false, error: res.error || 'Failed to save profile changes.' };
       }
+    } else if (normalizedPrefs.callerTune !== undefined || normalizedPrefs.ringtone !== undefined) {
+      saveStoredCallAudioPreferences(
+        user.id,
+        {
+          ...(normalizedPrefs.callerTune !== undefined ? { callerTune: normalizedPrefs.callerTune } : {}),
+          ...(normalizedPrefs.ringtone !== undefined ? { ringtone: normalizedPrefs.ringtone } : {}),
+        },
+        true
+      );
     }
 
     setUser((prev) => ({

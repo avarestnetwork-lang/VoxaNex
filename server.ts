@@ -15,6 +15,7 @@ import {
   cleanupExpiredSessions,
 } from './src/server/guestSessionManager';
 import { adminAuthMiddleware, parseCookies } from './src/server/adminAuthMiddleware';
+import { isValidCallerTuneId, isValidRingtoneId } from './src/lib/callAudio';
 import { handleWorkerAdminGovernanceRoute, recordAdminAuditLog } from './src/lib/adminGovernance';
 import {
   handleAdminVideoPlatformRoute,
@@ -3111,6 +3112,31 @@ export function createExpressApp(dbEnvOverride?: {
         }
       }
 
+      if (updates.safeFilterEnabled !== undefined) {
+        if (typeof updates.safeFilterEnabled !== 'boolean') {
+          return res.status(400).json({ success: false, error: 'Bad Request: safeFilterEnabled must be boolean.' });
+        }
+        allowedUpdates.safe_filter_enabled = updates.safeFilterEnabled;
+      }
+      if (updates.notificationSounds !== undefined) {
+        if (typeof updates.notificationSounds !== 'boolean') {
+          return res.status(400).json({ success: false, error: 'Bad Request: notificationSounds must be boolean.' });
+        }
+        allowedUpdates.notification_sounds = updates.notificationSounds;
+      }
+      if (updates.audioCallEnabled !== undefined) {
+        if (typeof updates.audioCallEnabled !== 'boolean') {
+          return res.status(400).json({ success: false, error: 'Bad Request: audioCallEnabled must be boolean.' });
+        }
+        allowedUpdates.audio_call_enabled = updates.audioCallEnabled;
+      }
+      if (updates.videoCallEnabled !== undefined) {
+        if (typeof updates.videoCallEnabled !== 'boolean') {
+          return res.status(400).json({ success: false, error: 'Bad Request: videoCallEnabled must be boolean.' });
+        }
+        allowedUpdates.video_call_enabled = updates.videoCallEnabled;
+      }
+
       const metadataUpdates: Record<string, unknown> = {};
       let hasMetadataUpdates = false;
       if (updates.country !== undefined) {
@@ -3133,6 +3159,20 @@ export function createExpressApp(dbEnvOverride?: {
           return res.status(400).json({ success: false, error: 'Bad Request: showCountry must be boolean.' });
         }
         metadataUpdates.showCountry = updates.showCountry;
+        hasMetadataUpdates = true;
+      }
+      if (updates.callerTune !== undefined) {
+        if (!isValidCallerTuneId(updates.callerTune)) {
+          return res.status(400).json({ success: false, error: 'Bad Request: Invalid callerTune selection.' });
+        }
+        metadataUpdates.callerTune = updates.callerTune;
+        hasMetadataUpdates = true;
+      }
+      if (updates.ringtone !== undefined) {
+        if (!isValidRingtoneId(updates.ringtone)) {
+          return res.status(400).json({ success: false, error: 'Bad Request: Invalid ringtone selection.' });
+        }
+        metadataUpdates.ringtone = updates.ringtone;
         hasMetadataUpdates = true;
       }
 

@@ -41,6 +41,7 @@ import {
   ALLOWED_SIGNAL_TYPES,
   AllowedSignalType,
 } from './lib/callRegistry';
+import { isValidCallerTuneId, isValidRingtoneId } from './lib/callAudio';
 import {
   buildAuditFailureResponse,
   GOVERNANCE_MIGRATION_FILE,
@@ -7649,6 +7650,20 @@ async function authorizeConversationAccess(
           metadataUpdates.showCountry = updates.showCountry;
           hasMetadataUpdates = true;
         }
+        if (updates.callerTune !== undefined) {
+          if (!isValidCallerTuneId(updates.callerTune)) {
+            return jsonResponse({ success: false, error: 'Bad Request: Invalid callerTune selection.' }, 400);
+          }
+          metadataUpdates.callerTune = updates.callerTune;
+          hasMetadataUpdates = true;
+        }
+        if (updates.ringtone !== undefined) {
+          if (!isValidRingtoneId(updates.ringtone)) {
+            return jsonResponse({ success: false, error: 'Bad Request: Invalid ringtone selection.' }, 400);
+          }
+          metadataUpdates.ringtone = updates.ringtone;
+          hasMetadataUpdates = true;
+        }
 
         if (Object.keys(allowedUpdates).length <= 1 && !hasMetadataUpdates) {
           return jsonResponse({ success: false, error: 'Bad Request: No valid profile fields provided.' }, 400);
@@ -7745,17 +7760,21 @@ async function authorizeConversationAccess(
           }
         }
 
+        const prefResponse: Record<string, unknown> = {
+          ...(updatedRow
+            ? {
+                audioCallEnabled: updatedRow.audio_call_enabled !== false,
+                videoCallEnabled: updatedRow.video_call_enabled !== false,
+              }
+            : {}),
+          ...(metadataUpdates.callerTune !== undefined ? { callerTune: metadataUpdates.callerTune } : {}),
+          ...(metadataUpdates.ringtone !== undefined ? { ringtone: metadataUpdates.ringtone } : {}),
+        };
+
         return jsonResponse({
           success: true,
           message: 'Profile updated successfully.',
-          ...(updatedRow
-            ? {
-                preferences: {
-                  audioCallEnabled: updatedRow.audio_call_enabled !== false,
-                  videoCallEnabled: updatedRow.video_call_enabled !== false,
-                },
-              }
-            : {}),
+          ...(Object.keys(prefResponse).length > 0 ? { preferences: prefResponse } : {}),
         });
       } catch (err: any) {
         return jsonResponse({ success: false, error: 'Malformed profile update request.' }, 400);

@@ -1,6 +1,14 @@
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 import { UserProfile, AppLanguage } from '../types';
 import { normalizeCountryCode } from '../utils/profilePrivacy';
+import {
+  isValidCallerTuneId,
+  isValidRingtoneId,
+  loadStoredCallAudioPreferences,
+  normalizeCallerTune,
+  normalizeRingtone,
+  saveStoredCallAudioPreferences,
+} from '../lib/callAudio';
 
 export interface AuthResponse {
   success: boolean;
@@ -790,6 +798,7 @@ export const authService = {
              const fallbackCountry = normalizeCountryCode(user.user_metadata?.country ?? user.user_metadata?.cty);
              const fallbackShowCountry =
                user.user_metadata?.showCountry !== false && user.user_metadata?.show_country !== false;
+             const localAudioPrefs = loadStoredCallAudioPreferences(user.id, false);
              return {
                id: user.id,
                nickname: user.user_metadata?.nickname || user.email?.split('@')[0] || 'User',
@@ -806,6 +815,11 @@ export const authService = {
                notificationSounds: true,
                audioCallEnabled: true,
                videoCallEnabled: true,
+               callerTune: normalizeCallerTune(
+                 user.user_metadata?.callerTune ?? user.user_metadata?.caller_tune,
+                 localAudioPrefs.callerTune
+               ),
+               ringtone: normalizeRingtone(user.user_metadata?.ringtone, localAudioPrefs.ringtone),
                createdAt: user.created_at,
              };
           }
@@ -847,6 +861,16 @@ export const authService = {
         metadata?.show_age !== false &&
         data.show_age !== false;
 
+      const localAudioPrefs = loadStoredCallAudioPreferences(data.id, false);
+      const resolvedCallerTune = normalizeCallerTune(
+        metadata?.callerTune ?? metadata?.caller_tune ?? authUser?.user_metadata?.callerTune,
+        localAudioPrefs.callerTune
+      );
+      const resolvedRingtone = normalizeRingtone(
+        metadata?.ringtone ?? authUser?.user_metadata?.ringtone,
+        localAudioPrefs.ringtone
+      );
+
       return {
         id: data.id,
         nickname: data.nickname,
@@ -871,6 +895,8 @@ export const authService = {
         notificationSounds: Boolean(data.notification_sounds),
         audioCallEnabled: data.audio_call_enabled !== false,
         videoCallEnabled: data.video_call_enabled !== false,
+        callerTune: resolvedCallerTune,
+        ringtone: resolvedRingtone,
         role: data.role || 'user',
         createdAt: data.created_at,
       };
@@ -939,6 +965,18 @@ export const authService = {
       if (typeof updates.showCountry === 'boolean') {
         supportedUpdates.showCountry = updates.showCountry;
       }
+      if (updates.callerTune !== undefined) {
+        if (!isValidCallerTuneId(updates.callerTune)) {
+          return { success: false, error: 'Invalid caller tune selection.' };
+        }
+        supportedUpdates.callerTune = updates.callerTune;
+      }
+      if (updates.ringtone !== undefined) {
+        if (!isValidRingtoneId(updates.ringtone)) {
+          return { success: false, error: 'Invalid ringtone selection.' };
+        }
+        supportedUpdates.ringtone = updates.ringtone;
+      }
 
       // Route via authoritative Worker audit layer
       const res = await fetch('/api/auth/profile/update', {
@@ -1004,7 +1042,10 @@ export const authService = {
       }
 
       if (
-        (supportedUpdates.country !== undefined || supportedUpdates.showCountry !== undefined) &&
+        (supportedUpdates.country !== undefined ||
+          supportedUpdates.showCountry !== undefined ||
+          supportedUpdates.callerTune !== undefined ||
+          supportedUpdates.ringtone !== undefined) &&
         typeof supabase.auth?.updateUser === 'function'
       ) {
         await supabase.auth
@@ -1012,9 +1053,26 @@ export const authService = {
             data: {
               ...(supportedUpdates.country !== undefined ? { country: supportedUpdates.country || null } : {}),
               ...(supportedUpdates.showCountry !== undefined ? { showCountry: supportedUpdates.showCountry } : {}),
+              ...(supportedUpdates.callerTune !== undefined ? { callerTune: supportedUpdates.callerTune } : {}),
+              ...(supportedUpdates.ringtone !== undefined ? { ringtone: supportedUpdates.ringtone } : {}),
             },
           })
           .catch(() => {});
+      }
+
+      if (supportedUpdates.callerTune !== undefined || supportedUpdates.ringtone !== undefined) {
+        saveStoredCallAudioPreferences(
+          sessionUserId || userId,
+          {
+            ...(supportedUpdates.callerTune !== undefined
+              ? { callerTune: supportedUpdates.callerTune as UserProfile['callerTune'] }
+              : {}),
+            ...(supportedUpdates.ringtone !== undefined
+              ? { ringtone: supportedUpdates.ringtone as UserProfile['ringtone'] }
+              : {}),
+          },
+          false
+        );
       }
 
       return { success: true };

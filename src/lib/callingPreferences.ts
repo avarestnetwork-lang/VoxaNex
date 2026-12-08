@@ -142,6 +142,35 @@ export function mapCallServerErrorMessage(
       return language === 'bn'
         ? 'এই সদস্য তাঁর প্রোফাইলে ভিডিও কলিং বন্ধ করে রেখেছেন।'
         : 'This member has disabled incoming video calls in their calling preferences.';
+    case 'CALL_REGISTRY_SCHEMA_MISSING':
+      return language === 'bn'
+        ? 'কলিং ডেটাবেস টেবিল এখনও কনফিগার করা হয়নি। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।'
+        : 'Calling service database tables are missing or not provisioned yet.';
+    case 'CALL_REGISTRY_SCHEMA_CACHE_ERROR':
+      return language === 'bn'
+        ? 'কল ডেটাবেসের স্কিমা ক্যাশ সাময়িকভাবে সিঙ্কে নেই। কিছুক্ষণ পরে আবার চেষ্টা করুন।'
+        : 'Calling database schema cache needs to be refreshed. Please try again in a moment.';
+    case 'CALL_REGISTRY_COLUMN_MISMATCH':
+      return language === 'bn'
+        ? 'কলিং ডেটাবেসের কলাম কনফিগারেশনে অসামঞ্জস্য রয়েছে।'
+        : 'Calling database schema mismatch detected. Please contact support.';
+    case 'CALL_REGISTRY_PERMISSION_DENIED':
+      return language === 'bn'
+        ? 'কল সেবায় ডেটাবেস অনুমতিজনিত ত্রুটি দেখা দিয়েছে।'
+        : 'Calling service permission check failed. Please sign in again or contact support.';
+    case 'CALL_PARTICIPANT_INTEGRITY_ERROR':
+      return language === 'bn'
+        ? 'কলের অংশগ্রহণকারীর প্রোফাইল তথ্য ডেটাবেসে যাচাই করা যায়নি।'
+        : 'Call participant record could not be verified in the database.';
+    case 'INVALID_CALL_STATE':
+      return (
+        fallbackError ||
+        (language === 'bn'
+          ? 'কলটি আর রিং হচ্ছে না বা ইতিমধ্যে পরিবর্তিত হয়েছে।'
+          : 'This call is no longer in a ringable state.')
+      );
+    case 'CALL_ALREADY_TERMINAL':
+      return language === 'bn' ? 'এই কলটি ইতিমধ্যে শেষ হয়েছে।' : 'This call has already ended.';
     default:
       return fallbackError || (language === 'bn' ? 'কল শুরু করা যায়নি।' : 'Unable to start call.');
   }

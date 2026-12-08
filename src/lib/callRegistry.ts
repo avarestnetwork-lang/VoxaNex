@@ -70,22 +70,38 @@ function getDbHeaders(serviceKey: string, extra: Record<string, string> = {}): R
   };
 }
 
-function classifyCallDbError(httpStatus: number, bodyText: string): {
+export function isMissingOutcomeColumnError(httpStatus: number, bodyText: string): boolean {
+  if (httpStatus !== 400 && httpStatus !== 404) return false;
+  const lower = (bodyText || '').toLowerCase();
+  return (
+    lower.includes('outcome') &&
+    (lower.includes('42703') ||
+      lower.includes('pgrst204') ||
+      lower.includes('does not exist') ||
+      lower.includes('schema cache') ||
+      lower.includes('could not find'))
+  );
+}
+
+export function classifyCallDbError(httpStatus: number, bodyText: string): {
   status: number;
   code: string;
   error: string;
 } {
   const lower = (bodyText || '').toLowerCase();
+  const referencesCoreCallTable =
+    lower.includes('call_sessions') ||
+    lower.includes('webrtc_signals') ||
+    lower.includes('call_active_reservations') ||
+    lower.includes('profiles') ||
+    lower.includes('guest_sessions');
+
+  // 1. Missing required table / relation (Postgres 42P01 or missing core call table)
   if (
     lower.includes('42p01') ||
-    lower.includes('pgrst205') ||
-    lower.includes('42703') ||
-    lower.includes('pgrst204') ||
-    ((lower.includes('call_sessions') ||
-      lower.includes('webrtc_signals') ||
-      lower.includes('call_active_reservations') ||
-      lower.includes('outcome')) &&
-      (lower.includes('does not exist') || lower.includes('schema cache') || lower.includes('could not find')))
+    (lower.includes('relation') && lower.includes('does not exist')) ||
+    (lower.includes('pgrst205') && (referencesCoreCallTable || lower.includes('table'))) ||
+    (referencesCoreCallTable && lower.includes('does not exist') && !lower.includes('column'))
   ) {
     return {
       status: 503,
@@ -93,6 +109,49 @@ function classifyCallDbError(httpStatus: number, bodyText: string): {
       error: 'Durable calling tables or reservation schema are not provisioned.',
     };
   }
+
+  // 2. PostgREST schema cache mismatch (PGRST204 / PGRST205 / stale schema cache)
+  if (
+    lower.includes('pgrst204') ||
+    lower.includes('pgrst205') ||
+    lower.includes('schema cache') ||
+    lower.includes('could not find the')
+  ) {
+    return {
+      status: 503,
+      code: 'CALL_REGISTRY_SCHEMA_CACHE_ERROR',
+      error: 'Call database schema cache is out of sync with PostgreSQL. Reload PostgREST schema cache or apply pending migrations.',
+    };
+  }
+
+  // 3. Column mismatch (Postgres 42703 or explicit missing column error)
+  if (lower.includes('42703') || (lower.includes('column') && lower.includes('does not exist'))) {
+    return {
+      status: 503,
+      code: 'CALL_REGISTRY_COLUMN_MISMATCH',
+      error: 'Call database column mismatch detected.',
+    };
+  }
+
+  // 4. Permission / RLS / Auth error
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    lower.includes('42501') ||
+    lower.includes('permission denied') ||
+    lower.includes('row-level security') ||
+    lower.includes('insufficient_privilege') ||
+    lower.includes('invalid api key') ||
+    lower.includes('jwt')
+  ) {
+    return {
+      status: httpStatus === 401 ? 401 : 403,
+      code: 'CALL_REGISTRY_PERMISSION_DENIED',
+      error: 'Call database permission or row-level security check failed.',
+    };
+  }
+
+  // 5. Constraints, triggers, foreign key integrity & terminal signaling state guards
   if (
     lower.includes('23514') ||
     lower.includes('cannot add signaling data to a terminal call') ||
@@ -104,11 +163,70 @@ function classifyCallDbError(httpStatus: number, bodyText: string): {
       error: 'Cannot signal on a call that has already ended.',
     };
   }
+
+  if (
+    lower.includes('23503') ||
+    lower.includes('foreign key') ||
+    lower.includes('invalid initiator_id') ||
+    lower.includes('invalid callee_id') ||
+    lower.includes('p0001')
+  ) {
+    return {
+      status: 400,
+      code: 'CALL_PARTICIPANT_INTEGRITY_ERROR',
+      error: 'Call participant integrity check failed in database.',
+    };
+  }
+
+  if (lower.includes('23505') || lower.includes('duplicate key') || lower.includes('unique constraint')) {
+    return {
+      status: 409,
+      code: 'CALL_STATE_CONFLICT',
+      error: 'Call state conflict detected.',
+    };
+  }
+
+  if (lower.includes('22p02') || lower.includes('invalid input syntax')) {
+    return {
+      status: 400,
+      code: 'CALL_INVALID_INPUT',
+      error: 'Invalid identifier or field value in call database request.',
+    };
+  }
+
   return {
     status: httpStatus >= 400 && httpStatus < 500 ? httpStatus : 502,
     code: 'CALL_REGISTRY_ERROR',
     error: `Call registry operation failed (HTTP ${httpStatus}).`,
   };
+}
+
+async function patchCallSessionWithOutcomeFallback(
+  url: string,
+  serviceKey: string,
+  payload: Record<string, unknown>,
+  prefer: 'return=representation' | 'return=minimal' = 'return=representation'
+): Promise<Response> {
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: getDbHeaders(serviceKey, { Prefer: prefer }),
+    body: JSON.stringify(payload),
+  });
+  if (res.ok || !('outcome' in payload)) {
+    return res;
+  }
+
+  const errText = await res.clone().text().catch(() => '');
+  if (!isMissingOutcomeColumnError(res.status, errText)) {
+    return res;
+  }
+
+  const { outcome: _omitOutcome, ...fallbackPayload } = payload;
+  return fetch(url, {
+    method: 'PATCH',
+    headers: getDbHeaders(serviceKey, { Prefer: prefer }),
+    body: JSON.stringify(fallbackPayload),
+  });
 }
 
 function mapRowStatus(row: any): CallSessionStatus {
@@ -641,18 +759,19 @@ export async function reapStaleCalls(
       `?status=eq.active&signaling_state=in.(initiated,ringing)&started_at=lte.${encodeURIComponent(ringCutoffIso)}` +
       userFilter;
 
-    const ringRes = await fetch(ringPatchUrl, {
-      method: 'PATCH',
-      headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
-      body: JSON.stringify({
+    const ringRes = await patchCallSessionWithOutcomeFallback(
+      ringPatchUrl,
+      db.key,
+      {
         status: 'ended',
         signaling_state: 'missed',
         ended_at: nowIso,
         ended_reason: 'No answer (timed out)',
         outcome: 'no_answer',
         duration_seconds: 0,
-      }),
-    });
+      },
+      'return=representation'
+    );
 
     if (ringRes.ok) {
       const updatedRows: any = await ringRes.json().catch(() => []);
@@ -1148,7 +1267,14 @@ export async function createDurableCallSession(
     if (!insertRes.ok) {
       let errText = await insertRes.text().catch(() => '');
       let classified = classifyCallDbError(insertRes.status, errText);
-      if (classified.code === 'CALL_REGISTRY_SCHEMA_MISSING') {
+      if (
+        classified.code === 'CALL_REGISTRY_SCHEMA_MISSING' ||
+        classified.code === 'CALL_REGISTRY_SCHEMA_CACHE_ERROR' ||
+        classified.code === 'CALL_REGISTRY_COLUMN_MISMATCH' ||
+        classified.code === 'CALL_REGISTRY_PERMISSION_DENIED' ||
+        classified.code === 'CALL_PARTICIPANT_INTEGRITY_ERROR' ||
+        classified.code === 'CALL_INVALID_INPUT'
+      ) {
         return { ok: false, ...classified, timedOutCalls };
       }
 
@@ -1400,20 +1526,18 @@ export async function getDurableCallById(
       (row.signaling_state === 'ringing' || row.signaling_state === 'initiated');
     if (isRinging && nowMs - startedMs >= CALL_RING_TIMEOUT_MS) {
       const nowIso = new Date(nowMs).toISOString();
-      const patchRes = await fetch(
+      const patchRes = await patchCallSessionWithOutcomeFallback(
         `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(cleanId)}&status=eq.active&signaling_state=in.(initiated,ringing)`,
+        db.key,
         {
-          method: 'PATCH',
-          headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
-          body: JSON.stringify({
-            status: 'ended',
-            signaling_state: 'missed',
-            ended_at: nowIso,
-            ended_reason: 'No answer (timed out)',
-            outcome: 'no_answer',
-            duration_seconds: 0,
-          }),
-        }
+          status: 'ended',
+          signaling_state: 'missed',
+          ended_at: nowIso,
+          ended_reason: 'No answer (timed out)',
+          outcome: 'no_answer',
+          duration_seconds: 0,
+        },
+        'return=representation'
       );
       if (patchRes.ok) {
         const patched: any = await patchRes.json().catch(() => []);
@@ -1502,17 +1626,15 @@ export async function acceptDurableCall(
   const nowIso = new Date(nowMs).toISOString();
   const ringCutoffIso = new Date(nowMs - CALL_RING_TIMEOUT_MS).toISOString();
   try {
-    const res = await fetch(
+    const res = await patchCallSessionWithOutcomeFallback(
       `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&callee_id=eq.${encodeURIComponent(calleeId)}&status=eq.active&signaling_state=in.(initiated,ringing)&started_at=gt.${encodeURIComponent(ringCutoffIso)}`,
+      db.key,
       {
-        method: 'PATCH',
-        headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
-        body: JSON.stringify({
-          signaling_state: 'connecting',
-          started_at: nowIso,
-          outcome: 'accepted',
-        }),
-      }
+        signaling_state: 'connecting',
+        started_at: nowIso,
+        outcome: 'accepted',
+      },
+      'return=representation'
     );
 
     if (!res.ok) {
@@ -1614,20 +1736,18 @@ export async function rejectDurableCall(
   try {
     // Authoritative reservation cleanup is performed atomically by PostgreSQL trigger
     // trg_sync_call_active_reservation_update ONLY when status transitions from 'active' -> 'ended'.
-    const res = await fetch(
+    const res = await patchCallSessionWithOutcomeFallback(
       `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&status=eq.active&signaling_state=in.(initiated,ringing)`,
+      db.key,
       {
-        method: 'PATCH',
-        headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
-        body: JSON.stringify({
-          status: 'ended',
-          signaling_state: isCallee ? 'rejected' : 'ended',
-          ended_at: nowIso,
-          ended_reason: cleanReason,
-          outcome,
-          duration_seconds: 0,
-        }),
-      }
+        status: 'ended',
+        signaling_state: isCallee ? 'rejected' : 'ended',
+        ended_at: nowIso,
+        ended_reason: cleanReason,
+        outcome,
+        duration_seconds: 0,
+      },
+      'return=representation'
     );
 
     if (!res.ok) {
@@ -1749,20 +1869,18 @@ export async function endDurableCall(
     // trg_sync_call_active_reservation_update ONLY when status transitions from 'active' -> 'ended'.
     // When ending a ringing call, guard on signaling_state so a concurrent accept cannot be overwritten with 'cancelled'.
     const stateGuard = wasRinging ? '&signaling_state=in.(initiated,ringing)' : '';
-    const res = await fetch(
+    const res = await patchCallSessionWithOutcomeFallback(
       `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&status=eq.active${stateGuard}`,
+      db.key,
       {
-        method: 'PATCH',
-        headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
-        body: JSON.stringify({
-          status: 'ended',
-          signaling_state: signalingState,
-          ended_at: nowIso,
-          ended_reason: cleanReason,
-          outcome,
-          duration_seconds: durationSeconds,
-        }),
-      }
+        status: 'ended',
+        signaling_state: signalingState,
+        ended_at: nowIso,
+        ended_reason: cleanReason,
+        outcome,
+        duration_seconds: durationSeconds,
+      },
+      'return=representation'
     );
 
     if (!res.ok) {
@@ -1800,20 +1918,18 @@ export async function endDurableCall(
         const activeDuration = latest.data.startedAt
           ? Math.max(0, Math.floor((nowMs - latest.data.startedAt) / 1000))
           : 0;
-        const hangupRes = await fetch(
+        const hangupRes = await patchCallSessionWithOutcomeFallback(
           `${db.url}/rest/v1/call_sessions?id=eq.${encodeURIComponent(callId)}&status=eq.active&signaling_state=in.(connecting,accepted,active)`,
+          db.key,
           {
-            method: 'PATCH',
-            headers: getDbHeaders(db.key, { Prefer: 'return=representation' }),
-            body: JSON.stringify({
-              status: 'ended',
-              signaling_state: 'ended',
-              ended_at: nowIso,
-              ended_reason: 'Call ended',
-              outcome: 'accepted',
-              duration_seconds: activeDuration,
-            }),
-          }
+            status: 'ended',
+            signaling_state: 'ended',
+            ended_at: nowIso,
+            ended_reason: 'Call ended',
+            outcome: 'accepted',
+            duration_seconds: activeDuration,
+          },
+          'return=representation'
         );
         if (hangupRes.ok) {
           const hangupRows: any = await hangupRes.json().catch(() => []);
@@ -2175,10 +2291,25 @@ export async function getMissedCallsForUserDurable(
       `&ended_at=gt.${encodeURIComponent(sinceIso)}` +
       `&order=ended_at.desc&limit=${safeLimit}&select=*`;
 
-    const res = await fetch(queryUrl, { headers: getDbHeaders(db.key) });
+    let res = await fetch(queryUrl, { headers: getDbHeaders(db.key) });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      return { ok: false, ...classifyCallDbError(res.status, errText) };
+      if (isMissingOutcomeColumnError(res.status, errText)) {
+        const fallbackQueryUrl =
+          `${db.url}/rest/v1/call_sessions` +
+          `?callee_id=eq.${encodeURIComponent(userId)}` +
+          `&status=eq.ended` +
+          `&signaling_state=eq.missed` +
+          `&ended_at=gt.${encodeURIComponent(sinceIso)}` +
+          `&order=ended_at.desc&limit=${safeLimit}&select=*`;
+        res = await fetch(fallbackQueryUrl, { headers: getDbHeaders(db.key) });
+        if (!res.ok) {
+          const fallbackErrText = await res.text().catch(() => '');
+          return { ok: false, ...classifyCallDbError(res.status, fallbackErrText) };
+        }
+      } else {
+        return { ok: false, ...classifyCallDbError(res.status, errText) };
+      }
     }
 
     const rows: any = await res.json().catch(() => []);

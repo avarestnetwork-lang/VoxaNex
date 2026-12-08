@@ -10,7 +10,14 @@ import { HorizontalVastVideoAd } from '../components/ads/HorizontalVastVideoAd';
 import { AvatarView } from '../components/common/AvatarView';
 import { UserProfileModal, UserProfileModalMember } from '../components/chat/UserProfileModal';
 import { resolveConnectionState } from '../utils/profilePrivacy';
-import { BlockedUserEntry, UserConnection } from '../types';
+import {
+  CALLER_TUNE_OPTIONS,
+  RINGTONE_OPTIONS,
+  getSharedCallAudioController,
+  normalizeCallerTune,
+  normalizeRingtone,
+} from '../lib/callAudio';
+import { BlockedUserEntry, CallerTuneId, RingtoneId, UserConnection } from '../types';
 import {
   User,
   Settings,
@@ -44,6 +51,11 @@ import {
   Clock,
   UserCheck,
   UserMinus,
+  Volume2,
+  Play,
+  Square,
+  Music,
+  Bell,
 } from 'lucide-react';
 
 const INTERESTS_OPTIONS = [
@@ -129,6 +141,10 @@ export const MemberDashboardPage: React.FC = () => {
   const [sounds, setSounds] = useState(user.notificationSounds);
   const [audioCallEnabled, setAudioCallEnabled] = useState<boolean>(user.audioCallEnabled !== false);
   const [videoCallEnabled, setVideoCallEnabled] = useState<boolean>(user.videoCallEnabled !== false);
+  const [callerTune, setCallerTune] = useState<CallerTuneId>(() => normalizeCallerTune(user.callerTune, 'default'));
+  const [ringtone, setRingtone] = useState<RingtoneId>(() => normalizeRingtone(user.ringtone, 'default'));
+  const [previewingKind, setPreviewingKind] = useState<'caller_tune' | 'ringtone' | null>(null);
+  const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Dirty-tracking to sync async session restoration without overwriting unsaved edits
   const [hasUnsavedIdentityChanges, setHasUnsavedIdentityChanges] = useState(false);
@@ -173,14 +189,56 @@ export const MemberDashboardPage: React.FC = () => {
   const [terminationError, setTerminationError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
-  // Cleanup timers and object URLs on unmount
+  // Cleanup timers and previews on unmount
+  const stopAudioPreview = useCallback(() => {
+    if (previewTimerRef.current) {
+      clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    const controller = getSharedCallAudioController();
+    const snap = controller.getState();
+    if (snap.mode === 'preview_caller_tune' || snap.mode === 'preview_ringtone') {
+      controller.stopAll();
+    }
+    setPreviewingKind(null);
+  }, []);
+
+  const handleTogglePreview = useCallback(
+    (kind: 'caller_tune' | 'ringtone', tuneId: CallerTuneId | RingtoneId) => {
+      if (previewingKind === kind) {
+        stopAudioPreview();
+        return;
+      }
+      if (tuneId === 'off') {
+        stopAudioPreview();
+        return;
+      }
+      stopAudioPreview();
+      const controller = getSharedCallAudioController();
+      controller.startPreview(kind, tuneId, 4200);
+      setPreviewingKind(kind);
+      previewTimerRef.current = setTimeout(() => {
+        setPreviewingKind(null);
+        previewTimerRef.current = null;
+      }, 4300);
+    },
+    [previewingKind, stopAudioPreview]
+  );
+
+  useEffect(() => {
+    if (activeTab !== 'privacy') {
+      stopAudioPreview();
+    }
+  }, [activeTab, stopAudioPreview]);
+
   useEffect(() => {
     return () => {
       if (saveSuccessTimerRef.current) {
         clearTimeout(saveSuccessTimerRef.current);
       }
+      stopAudioPreview();
     };
-  }, []);
+  }, [stopAudioPreview]);
 
   useEffect(() => {
     return () => {
@@ -214,6 +272,8 @@ export const MemberDashboardPage: React.FC = () => {
       setSounds(user.notificationSounds);
       setAudioCallEnabled(user.audioCallEnabled !== false);
       setVideoCallEnabled(user.videoCallEnabled !== false);
+      setCallerTune(normalizeCallerTune(user.callerTune, 'default'));
+      setRingtone(normalizeRingtone(user.ringtone, 'default'));
     }
   }, [user, hasUnsavedIdentityChanges, hasUnsavedPrivacyChanges]);
 
@@ -452,6 +512,8 @@ export const MemberDashboardPage: React.FC = () => {
         notificationSounds: sounds,
         audioCallEnabled,
         videoCallEnabled,
+        callerTune,
+        ringtone,
       });
 
       if (!prefRes.success) {
@@ -1784,6 +1846,121 @@ export const MemberDashboardPage: React.FC = () => {
                     className="w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500 disabled:opacity-50"
                   />
                 </label>
+              </div>
+
+              {/* Caller Tune & Ringtone Audio Personalization */}
+              <div className="pt-3 grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* Outgoing Caller Tune */}
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#131b2e] space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <Music className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                        <span>{language === 'bn' ? 'আউটগোয়িং কলার টিউন' : 'Outgoing Caller Tune'}</span>
+                      </span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 block mt-0.5">
+                        {language === 'bn'
+                          ? 'আপনি কাউকে কল করলে রিং হওয়ার সময় এটি শুনবেন।'
+                          : 'Plays for you while your outgoing call rings.'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label={language === 'bn' ? 'আউটগোয়িং কলার টিউন' : 'Outgoing Caller Tune'}
+                      value={callerTune}
+                      onChange={(e) => {
+                        const next = normalizeCallerTune(e.target.value, 'default');
+                        setCallerTune(next);
+                        setHasUnsavedPrivacyChanges(true);
+                        if (previewingKind === 'caller_tune') stopAudioPreview();
+                      }}
+                      className="flex-1 min-w-0 bg-white dark:bg-[#0d1322] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-900 dark:text-white font-medium focus:outline-none focus:border-rose-500"
+                    >
+                      {CALLER_TUNE_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label[language === 'bn' ? 'bn' : 'en']}
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={callerTune === 'off' && previewingKind !== 'caller_tune'}
+                      onClick={() => handleTogglePreview('caller_tune', callerTune)}
+                      className="shrink-0"
+                    >
+                      {previewingKind === 'caller_tune' ? (
+                        <>
+                          <Square className="w-3 h-3 mr-1 fill-current" />
+                          <span>{language === 'bn' ? 'থামান' : 'Stop'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3 h-3 mr-1" />
+                          <span>{language === 'bn' ? 'শুনুন' : 'Preview'}</span>
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Incoming Ringtone */}
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#131b2e] space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <Bell className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                        <span>{language === 'bn' ? 'ইনকামিং কলের রিংটোন' : 'Incoming Call Ringtone'}</span>
+                      </span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 block mt-0.5">
+                        {language === 'bn'
+                          ? 'ইনকামিং কল রিং হওয়ার সময় বাজে (রিংটোন বন্ধ থাকলেও পপআপ দেখাবে)।'
+                          : 'Plays while an incoming call arrives (independent of popups).'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label={language === 'bn' ? 'ইনকামিং কলের রিংটোন' : 'Incoming Call Ringtone'}
+                      value={ringtone}
+                      onChange={(e) => {
+                        const next = normalizeRingtone(e.target.value, 'default');
+                        setRingtone(next);
+                        setHasUnsavedPrivacyChanges(true);
+                        if (previewingKind === 'ringtone') stopAudioPreview();
+                      }}
+                      className="flex-1 min-w-0 bg-white dark:bg-[#0d1322] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-900 dark:text-white font-medium focus:outline-none focus:border-cyan-500"
+                    >
+                      {RINGTONE_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label[language === 'bn' ? 'bn' : 'en']}
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={ringtone === 'off' && previewingKind !== 'ringtone'}
+                      onClick={() => handleTogglePreview('ringtone', ringtone)}
+                      className="shrink-0"
+                    >
+                      {previewingKind === 'ringtone' ? (
+                        <>
+                          <Square className="w-3 h-3 mr-1 fill-current" />
+                          <span>{language === 'bn' ? 'থামান' : 'Stop'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="w-3 h-3 mr-1" />
+                          <span>{language === 'bn' ? 'শুনুন' : 'Preview'}</span>
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                </div>
               </div>
             </div>
 

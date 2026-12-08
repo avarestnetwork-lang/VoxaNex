@@ -85,6 +85,8 @@ export interface UserProfile {
   notificationSounds: boolean;
   audioCallEnabled?: boolean;
   videoCallEnabled?: boolean;
+  callerTune?: CallerTuneId;
+  ringtone?: RingtoneId;
   role?: 'user' | 'moderator' | 'super_user' | 'admin';
   createdAt: string;
 }
@@ -481,6 +483,10 @@ export interface QueueTicket {
 }
 
 export type CallMediaKind = 'audio' | 'video';
+
+export type CallerTuneId = 'default' | 'soft_pulse' | 'warm_chime' | 'gentle_marimba' | 'off';
+
+export type RingtoneId = 'default' | 'crystal_bell' | 'modern_ring' | 'calm_chime' | 'off';
 
 export type CallSessionStatus =
   | 'idle'
