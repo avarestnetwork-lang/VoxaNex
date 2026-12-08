@@ -1141,15 +1141,19 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 <span className="truncate tabular-nums">
                   {callStatus === 'ringing'
                     ? language === 'bn'
-                      ? 'কল বাজছে...'
-                      : 'Ringing partner...'
+                      ? 'কল করা হচ্ছে...'
+                      : 'Calling...'
                     : callStatus === 'connecting' || connectionState === 'connecting'
                     ? language === 'bn'
                       ? 'সংযুক্ত হচ্ছে...'
                       : 'Connecting...'
                     : language === 'bn'
-                    ? `সংযুক্ত · ${formatTimer(callDuration)}`
-                    : `Connected · ${formatTimer(callDuration)}`}
+                    ? activeCall?.mediaKind === 'video'
+                      ? `ভিডিও কল · ${formatTimer(callDuration)}`
+                      : `অডিও কল · ${formatTimer(callDuration)}`
+                    : activeCall?.mediaKind === 'video'
+                    ? `Video Calling · ${formatTimer(callDuration)}`
+                    : `Audio Calling · ${formatTimer(callDuration)}`}
                 </span>
               </div>
               <h4 className="text-sm font-bold text-white truncate">
@@ -1230,16 +1234,20 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     <span>
                       {callStatus === 'ringing'
                         ? language === 'bn'
-                          ? 'কল বাজছে...'
-                          : 'Ringing partner...'
+                          ? 'কল করা হচ্ছে...'
+                          : 'Calling...'
                         : callStatus === 'connecting' || connectionState === 'connecting'
                         ? language === 'bn'
                           ? 'সংযুক্ত হচ্ছে...'
-                          : 'Negotiating WebRTC ICE & DTLS...'
+                          : 'Connecting...'
                         : connectionState === 'connected'
                         ? language === 'bn'
-                          ? `সংযুক্ত (${formatTimer(callDuration)})`
-                          : `Connected (${formatTimer(callDuration)})`
+                          ? activeCall.mediaKind === 'video'
+                            ? `ভিডিও কল (${formatTimer(callDuration)})`
+                            : `অডিও কল (${formatTimer(callDuration)})`
+                          : activeCall.mediaKind === 'video'
+                            ? `Video Calling (${formatTimer(callDuration)})`
+                            : `Audio Calling (${formatTimer(callDuration)})`
                         : callStatus === 'rejected'
                         ? formatCallOutcomeMessage(
                             activeCall.outcome || 'declined',
@@ -1266,8 +1274,6 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                           )
                         : callStatus}
                     </span>
-                    <span className="text-slate-600">·</span>
-                    <span className="text-slate-500">ICE: {connectionState}</span>
                   </div>
                 </div>
               </div>
@@ -1326,8 +1332,12 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     </h4>
                     <p className="text-xs text-slate-400 font-mono mt-1">
                       {connectionState === 'connected'
-                        ? `Audio stream connected · ${formatTimer(callDuration)}`
-                        : 'WebRTC Peer Signaling Active...'}
+                        ? language === 'bn'
+                          ? `অডিও কল · ${formatTimer(callDuration)}`
+                          : `Audio Calling · ${formatTimer(callDuration)}`
+                        : language === 'bn'
+                          ? 'সংযুক্ত হচ্ছে...'
+                          : 'Connecting...'}
                     </p>
                   </div>
                 </div>

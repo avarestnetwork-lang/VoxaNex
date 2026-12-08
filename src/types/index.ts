@@ -484,7 +484,7 @@ export interface QueueTicket {
 
 export type CallMediaKind = 'audio' | 'video';
 
-export type CallerTuneId = 'default' | 'soft_pulse' | 'warm_chime' | 'gentle_marimba' | 'off';
+export type CallerTuneId = 'default' | 'instagram_style' | 'soft_pulse' | 'warm_chime' | 'gentle_marimba' | 'off';
 
 export type RingtoneId = 'default' | 'crystal_bell' | 'modern_ring' | 'calm_chime' | 'off';
 

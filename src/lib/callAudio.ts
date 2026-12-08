@@ -12,7 +12,7 @@ export interface CallAudioPreset<T extends string> {
   };
 }
 
-export const CALLER_TUNE_IDS = ['default', 'soft_pulse', 'warm_chime', 'gentle_marimba', 'off'] as const;
+export const CALLER_TUNE_IDS = ['default', 'instagram_style', 'soft_pulse', 'warm_chime', 'gentle_marimba', 'off'] as const;
 export const RINGTONE_IDS = ['default', 'crystal_bell', 'modern_ring', 'calm_chime', 'off'] as const;
 
 export const CALLER_TUNE_OPTIONS: readonly CallAudioPreset<CallerTuneId>[] = [
@@ -22,6 +22,14 @@ export const CALLER_TUNE_OPTIONS: readonly CallAudioPreset<CallerTuneId>[] = [
     description: {
       en: 'Warm, gentle standard caller ringback tone.',
       bn: 'মৃদু ও পরিষ্কার স্ট্যান্ডার্ড কলার রিংব্যাক টোন।',
+    },
+  },
+  {
+    id: 'instagram_style',
+    label: { en: 'Instagram Style', bn: 'ইনস্টাগ্রাম স্টাইল' },
+    description: {
+      en: 'Instagram style caller tune preset.',
+      bn: 'ইনস্টাগ্রাম স্টাইল কলার টিউন প্রিসেট।',
     },
   },
   {
@@ -264,6 +272,14 @@ interface TunePattern {
 
 function getCallerTunePattern(tuneId: Exclude<CallerTuneId, 'off'>): TunePattern {
   switch (tuneId) {
+    case 'instagram_style':
+      return {
+        intervalMs: 2800,
+        notes: [
+          { freq: 523.25, freq2: 659.25, startSec: 0, durationSec: 0.45, gain: 0.06, type: 'sine' },
+          { freq: 783.99, freq2: 1046.5, startSec: 0.5, durationSec: 0.55, gain: 0.065, type: 'sine' },
+        ],
+      };
     case 'soft_pulse':
       return {
         intervalMs: 2600,
@@ -707,6 +723,9 @@ export function speakIncomingCallAnnouncement(params: {
     return () => {};
   }
 
+  let isCancelled = false;
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
   try {
     window.speechSynthesis.cancel();
     const cleanName = (params.callerName || '').trim() || (params.language === 'bn' ? 'অতিথি ব্যবহারকারী' : 'Guest user');
@@ -740,29 +759,39 @@ export function speakIncomingCallAnnouncement(params: {
       }
     }
 
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
+    const handleNaturalComplete = () => {
+      if (isCancelled) return;
+      isCancelled = true;
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
       params.onComplete?.();
     };
 
-    utterance.onend = finish;
-    utterance.onerror = finish;
+    utterance.onend = handleNaturalComplete;
+    utterance.onerror = handleNaturalComplete;
 
-    const safetyTimer = setTimeout(finish, 4500);
+    safetyTimer = setTimeout(handleNaturalComplete, 4500);
 
     window.speechSynthesis.speak(utterance);
 
     return () => {
-      clearTimeout(safetyTimer);
+      isCancelled = true;
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
       try {
         window.speechSynthesis.cancel();
       } catch {}
-      finish();
+      // Intentional cancellation: NEVER invoke onComplete or start ringtone
     };
   } catch {
-    params.onComplete?.();
+    if (!isCancelled) {
+      isCancelled = true;
+      params.onComplete?.();
+    }
     return () => {};
   }
 }
