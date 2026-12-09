@@ -2557,6 +2557,8 @@ export const PublicChatPage: React.FC = () => {
                 nickname: user.nickname,
                 avatar: user.avatar,
                 isGuest: user.isGuest,
+                callerTune: user.callerTune,
+                ringtone: user.ringtone,
               }}
               onClose={() => {
                 minimizeChat(activeMaximizedWindow.conversationId);

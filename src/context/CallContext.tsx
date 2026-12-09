@@ -43,9 +43,29 @@ import {
   X,
 } from 'lucide-react';
 
+export type CallPresentationMode = 'in_chat' | 'fullscreen';
+
+export interface ChatCallHostRegistration {
+  hostId: string;
+  conversationId: string;
+  resolvedConversationId?: string | null;
+  partnerId: string;
+}
+
+export interface CallPresentationOwnership {
+  incomingOwnerHostId: string | null;
+  activeOwnerHostId: string | null;
+  shouldRenderGlobalIncoming: boolean;
+  shouldRenderGlobalFullscreen: boolean;
+  shouldRenderGlobalMinimized: boolean;
+}
+
 interface CallContextType {
   activeCall: CallSessionData | null;
+  incomingCall: CallSessionData | null;
   callStatus: CallSessionStatus;
+  callDuration: number;
+  isAcceptingIncoming: boolean;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   cameraActive: boolean;
@@ -54,6 +74,13 @@ interface CallContextType {
   deviceError: string | null;
   callNotice: CallNoticePayload | null;
   audioAutoplayBlocked: boolean;
+  callPresentation: CallPresentationMode;
+  setCallPresentation: (mode: CallPresentationMode) => void;
+  incomingCallOwnerHostId: string | null;
+  activeCallOwnerHostId: string | null;
+  registerChatCallHost: (host: ChatCallHostRegistration) => () => void;
+  expandCallToFullscreen: () => void;
+  dockCallToChat: () => void;
   unlockCallAudio: () => Promise<boolean>;
   showCallNotice: (message: string, requiresRegistration?: boolean) => void;
   clearCallNotice: () => void;
@@ -63,11 +90,12 @@ interface CallContextType {
     calleeAvatar: string;
     mediaKind: CallMediaKind;
     conversationId?: string;
+    presentationMode?: CallPresentationMode;
     partnerIsGuest?: boolean;
     partnerAudioCallEnabled?: boolean;
     partnerVideoCallEnabled?: boolean;
   }) => Promise<{ success: boolean; code?: string; requiresRegistration?: boolean; error?: string }>;
-  acceptIncomingCall: () => Promise<void>;
+  acceptIncomingCall: (preferredPresentation?: CallPresentationMode) => Promise<void>;
   rejectIncomingCall: () => Promise<void>;
   endCurrentCall: (reason?: string) => Promise<void>;
   toggleCamera: () => void;
@@ -291,6 +319,104 @@ export function syncCallAudioForSessionState(params: {
   return 'idle';
 }
 
+/**
+ * Resolves the single mounted PrivateChatPane host that owns a call session.
+ * Strict association requires matching the remote participant AND exact conversation ID
+ * (either initial window conversationId or resolved canonical UUID).
+ */
+export function resolveMatchingChatHostId(
+  hosts: ChatCallHostRegistration[],
+  call: CallSessionData | null,
+  currentUserId?: string | null
+): string | null {
+  if (!call || !currentUserId || !Array.isArray(hosts) || hosts.length === 0) {
+    return null;
+  }
+
+  const isParticipant =
+    call.initiator?.id === currentUserId || call.callee?.id === currentUserId;
+  if (!isParticipant) {
+    return null;
+  }
+
+  const otherParticipantId =
+    call.initiator?.id === currentUserId ? call.callee?.id : call.initiator?.id;
+  if (!otherParticipantId) {
+    return null;
+  }
+
+  for (const host of hosts) {
+    if (!host || host.partnerId !== otherParticipantId) continue;
+    if (call.conversationId) {
+      if (
+        host.conversationId === call.conversationId ||
+        (host.resolvedConversationId && host.resolvedConversationId === call.conversationId)
+      ) {
+        return host.hostId;
+      }
+    } else {
+      return host.hostId;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes deterministic presentation ownership across in-chat windows and global fallback UI
+ * so the same call is never rendered in two places simultaneously.
+ */
+export function deriveCallPresentationOwnership(params: {
+  hosts: ChatCallHostRegistration[];
+  incomingCall: CallSessionData | null;
+  activeCall: CallSessionData | null;
+  callStatus: CallSessionStatus;
+  callPresentation: CallPresentationMode;
+  isCallModalOpen: boolean;
+  currentUserId?: string | null;
+}): CallPresentationOwnership {
+  const {
+    hosts,
+    incomingCall,
+    activeCall,
+    callStatus,
+    callPresentation,
+    isCallModalOpen,
+    currentUserId,
+  } = params;
+
+  const incomingOwnerHostId = resolveMatchingChatHostId(hosts, incomingCall, currentUserId);
+  const activeOwnerHostId = resolveMatchingChatHostId(hosts, activeCall, currentUserId);
+
+  const isOngoingActiveCall = Boolean(
+    activeCall &&
+      (callStatus === 'ringing' || callStatus === 'connecting' || callStatus === 'active')
+  );
+
+  const activeOwnedInChat = Boolean(
+    activeCall && callPresentation === 'in_chat' && activeOwnerHostId
+  );
+
+  const shouldRenderGlobalIncoming = Boolean(incomingCall && !incomingOwnerHostId);
+  const shouldRenderGlobalFullscreen = Boolean(
+    activeCall && isCallModalOpen && !activeOwnedInChat
+  );
+  const shouldRenderGlobalMinimized = Boolean(
+    isOngoingActiveCall &&
+      !incomingCall &&
+      !shouldRenderGlobalFullscreen &&
+      !activeOwnedInChat
+  );
+
+  return {
+    incomingOwnerHostId,
+    activeOwnerHostId,
+    shouldRenderGlobalIncoming,
+    shouldRenderGlobalFullscreen,
+    shouldRenderGlobalMinimized,
+  };
+}
+
 const CallContext = createContext<CallContextType | undefined>(undefined);
 
 export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -314,14 +440,62 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isCallingInProgress, setIsCallingInProgress] = useState(false);
   const [isAcceptingIncoming, setIsAcceptingIncoming] = useState(false);
   const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
+  const [callPresentation, setCallPresentationState] = useState<CallPresentationMode>('fullscreen');
+  const [registeredChatHosts, setRegisteredChatHosts] = useState<ChatCallHostRegistration[]>([]);
 
   const [callDuration, setCallDuration] = useState(0);
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const modalCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoOpenedCallIdRef = useRef<string | null>(null);
   const acceptingCallIdRef = useRef<string | null>(null);
+  const callPresentationRef = useRef<CallPresentationMode>('fullscreen');
+  const chatHostsRef = useRef<ChatCallHostRegistration[]>([]);
   const languageRef = useRef(language);
   const userIdRef = useRef<string | undefined>(user?.id);
+
+  const setCallPresentation = useCallback((mode: CallPresentationMode) => {
+    callPresentationRef.current = mode;
+    setCallPresentationState(mode);
+  }, []);
+
+  const registerChatCallHost = useCallback((host: ChatCallHostRegistration) => {
+    setRegisteredChatHosts((prev) => {
+      const idx = prev.findIndex((h) => h.hostId === host.hostId);
+      if (
+        idx >= 0 &&
+        prev[idx].conversationId === host.conversationId &&
+        prev[idx].resolvedConversationId === host.resolvedConversationId &&
+        prev[idx].partnerId === host.partnerId
+      ) {
+        return prev;
+      }
+      const next =
+        idx >= 0
+          ? prev.map((h, i) => (i === idx ? host : h))
+          : [...prev, host];
+      chatHostsRef.current = next;
+      return next;
+    });
+
+    return () => {
+      setRegisteredChatHosts((prev) => {
+        if (!prev.some((h) => h.hostId === host.hostId)) return prev;
+        const next = prev.filter((h) => h.hostId !== host.hostId);
+        chatHostsRef.current = next;
+        return next;
+      });
+    };
+  }, []);
+
+  const expandCallToFullscreen = useCallback(() => {
+    setCallPresentation('fullscreen');
+    setIsCallModalOpen(true);
+  }, [setCallPresentation]);
+
+  const dockCallToChat = useCallback(() => {
+    setCallPresentation('in_chat');
+    setIsCallModalOpen(false);
+  }, [setCallPresentation]);
 
   useEffect(() => {
     languageRef.current = language;
@@ -456,6 +630,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIncomingCall(null);
       setCallStatus('idle');
       setIsCallModalOpen(false);
+      setCallPresentation('fullscreen');
       setIsCallingInProgress(false);
       setIsAcceptingIncoming(false);
       acceptingCallIdRef.current = null;
@@ -525,6 +700,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         modalCloseTimerRef.current = setTimeout(() => {
           setIsCallModalOpen(false);
+          setCallPresentation('fullscreen');
           setActiveCall(null);
           setCallStatus('idle');
           setDeviceError(null);
@@ -540,7 +716,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           autoOpenedCallIdRef.current !== call.callId
         ) {
           autoOpenedCallIdRef.current = call.callId;
-          setIsCallModalOpen(true);
+          if (callPresentationRef.current === 'fullscreen') {
+            setIsCallModalOpen(true);
+          }
         }
       }
     });
@@ -602,14 +780,21 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [user?.id, user?.isGuest, hasActiveSession]);
 
-  // Bind local stream to video ref
+  // Keep global remoteAudioRef bound across both in-chat and fullscreen presentations
   useEffect(() => {
-    if (localVideoRef.current && localStream) {
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = remoteStream || null;
+    }
+  }, [remoteStream]);
+
+  // Bind local stream to global fullscreen video ref when visible
+  useEffect(() => {
+    if (isCallModalOpen && localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
     }
-  }, [localStream]);
+  }, [isCallModalOpen, callPresentation, localStream]);
 
-  // Bind remote stream to video/audio refs when modal opens
+  // Bind remote stream to global fullscreen video ref when modal opens
   useEffect(() => {
     if (isCallModalOpen && remoteStream) {
       if (remoteVideoRef.current) {
@@ -619,7 +804,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         remoteAudioRef.current.srcObject = remoteStream;
       }
     }
-  }, [isCallModalOpen, remoteStream]);
+  }, [isCallModalOpen, callPresentation, remoteStream]);
 
   // Logout / unmount / beforeunload cleanup
   useEffect(() => {
@@ -660,6 +845,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       calleeAvatar: string;
       mediaKind: CallMediaKind;
       conversationId?: string;
+      presentationMode?: CallPresentationMode;
       partnerIsGuest?: boolean;
       partnerAudioCallEnabled?: boolean;
       partnerVideoCallEnabled?: boolean;
@@ -733,10 +919,13 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsCallingInProgress(false);
 
       if (res.success && res.call) {
+        const nextPresentation: CallPresentationMode =
+          params.presentationMode === 'in_chat' ? 'in_chat' : 'fullscreen';
+        setCallPresentation(nextPresentation);
         autoOpenedCallIdRef.current = res.call.callId;
         setActiveCall(res.call);
         setCallStatus('ringing');
-        setIsCallModalOpen(true);
+        setIsCallModalOpen(nextPresentation === 'fullscreen');
         await webrtcService.initPeerConnection(res.call.callId, user.id);
         return { success: true };
       } else {
@@ -768,10 +957,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   /**
    * Recipient accepts call
    */
-  const handleAcceptIncomingCall = useCallback(async () => {
-    if (!incomingCall) return;
-    const targetCall = incomingCall;
-    if (acceptingCallIdRef.current === targetCall.callId) return;
+  const handleAcceptIncomingCall = useCallback(
+    async (preferredPresentation?: CallPresentationMode) => {
+      if (!incomingCall) return;
+      const targetCall = incomingCall;
+      if (acceptingCallIdRef.current === targetCall.callId) return;
 
     const gate = evaluateIncomingCallAcceptGate({
       currentUser: user,
@@ -827,11 +1017,17 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const res = await webrtcService.acceptCall(targetCall.callId, user.id);
       if (res.success && res.call) {
+        const hasOpenOwner = Boolean(
+          resolveMatchingChatHostId(chatHostsRef.current, res.call, user.id)
+        );
+        const nextPresentation: CallPresentationMode =
+          preferredPresentation ?? (hasOpenOwner ? 'in_chat' : 'fullscreen');
+        setCallPresentation(nextPresentation);
         autoOpenedCallIdRef.current = res.call.callId;
         setActiveCall(res.call);
         setCallStatus('connecting');
         setIncomingCall((prev) => (prev?.callId === targetCall.callId ? null : prev));
-        setIsCallModalOpen(true);
+        setIsCallModalOpen(nextPresentation === 'fullscreen');
       } else {
         const mappedError = mapCallServerErrorMessage(res.code, res.error, language);
         const needsReg = res.code === 'GUEST_VIDEO_CALL_FORBIDDEN';
@@ -851,7 +1047,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       setIsAcceptingIncoming(false);
     }
-  }, [incomingCall, user, hasActiveSession, language, router, setCallNotice]);
+  }, [incomingCall, user, hasActiveSession, language, router, setCallNotice, setCallPresentation]);
 
   /**
    * Recipient rejects call
@@ -885,13 +1081,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setLocalStream(null);
       setRemoteStream(null);
       setIsCallModalOpen(false);
+      setCallPresentation('fullscreen');
       setIsCallingInProgress(false);
       if (durationTimerRef.current) {
         clearInterval(durationTimerRef.current);
         durationTimerRef.current = null;
       }
     },
-    [activeCall, incomingCall, user.id]
+    [activeCall, incomingCall, user.id, setCallPresentation]
   );
 
   const toggleCamera = () => {
@@ -916,11 +1113,15 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     noticeHandlerRef.current?.clearNotice();
   }, []);
 
-  const isMinimizedCallVisible = Boolean(
-    !isCallModalOpen &&
-      activeCall &&
-      (callStatus === 'ringing' || callStatus === 'connecting' || callStatus === 'active')
-  );
+  const ownership = deriveCallPresentationOwnership({
+    hosts: registeredChatHosts,
+    incomingCall,
+    activeCall,
+    callStatus,
+    callPresentation,
+    isCallModalOpen,
+    currentUserId: user?.id,
+  });
 
   const minimizedPartner =
     activeCall && activeCall.initiator.id === user.id ? activeCall.callee : activeCall?.initiator;
@@ -929,7 +1130,10 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     <CallContext.Provider
       value={{
         activeCall,
+        incomingCall,
         callStatus,
+        callDuration,
+        isAcceptingIncoming,
         localStream,
         remoteStream,
         cameraActive,
@@ -938,6 +1142,13 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         deviceError,
         callNotice,
         audioAutoplayBlocked,
+        callPresentation,
+        setCallPresentation,
+        incomingCallOwnerHostId: ownership.incomingOwnerHostId,
+        activeCallOwnerHostId: ownership.activeOwnerHostId,
+        registerChatCallHost,
+        expandCallToFullscreen,
+        dockCallToChat,
         unlockCallAudio,
         showCallNotice: (message: string, requiresRegistration?: boolean) =>
           setCallNotice({ message, requiresRegistration }),
@@ -1002,8 +1213,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         </div>
       )}
 
-      {/* Stable Floating Incoming Call Notification */}
-      {incomingCall && (
+      {/* Stable Floating Incoming Call Notification (Fallback when no matching chat window owns the call) */}
+      {ownership.shouldRenderGlobalIncoming && incomingCall && (
         <div
           key={incomingCall.callId}
           role="dialog"
@@ -1082,7 +1293,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 size="md"
                 disabled={isAcceptingIncoming}
                 className="flex-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60"
-                onClick={handleAcceptIncomingCall}
+                onClick={() => void handleAcceptIncomingCall('fullscreen')}
               >
                 <PhoneCall className="w-4 h-4 mr-1.5 shrink-0" />
                 <span>
@@ -1110,8 +1321,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         </div>
       )}
 
-      {/* Stable Floating Minimized Outgoing / Active Call Card */}
-      {isMinimizedCallVisible && activeCall && !incomingCall && (
+      {/* Stable Floating Minimized Outgoing / Active Call Card (Fallback when in fullscreen/unmounted chat window) */}
+      {ownership.shouldRenderGlobalMinimized && activeCall && (
         <div
           key={`mini_${activeCall.callId}`}
           role="region"
@@ -1199,8 +1410,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         </div>
       )}
 
-      {/* Active Call Modal */}
-      {isCallModalOpen && activeCall && (
+      {/* Active Call Modal (Fallback / Explicit Full-Screen Mode) */}
+      {ownership.shouldRenderGlobalFullscreen && activeCall && (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
           <div className="w-full max-w-4xl bg-[#080d1a] border border-slate-800 rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
             <div className="p-4 bg-[#0d1424] border-b border-slate-800 flex items-center justify-between">
@@ -1292,6 +1503,16 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                       <span>{language === 'bn' ? 'টিউন শুনুন' : 'Enable Tune'}</span>
                     </button>
                   )}
+                {ownership.activeOwnerHostId && (
+                  <button
+                    type="button"
+                    onClick={dockCallToChat}
+                    className="px-3 py-1 text-xs rounded-lg border border-cyan-700/60 bg-cyan-950/40 text-cyan-200 hover:text-white cursor-pointer"
+                    title={language === 'bn' ? 'চ্যাটে ফিরুন' : 'Return to chat window'}
+                  >
+                    {language === 'bn' ? 'চ্যাটে ফিরুন' : 'In Chat'}
+                  </button>
+                )}
                 <button
                   onClick={() => setIsCallModalOpen(false)}
                   className="px-3 py-1 text-xs rounded-lg border border-slate-800 text-slate-400 hover:text-white cursor-pointer"

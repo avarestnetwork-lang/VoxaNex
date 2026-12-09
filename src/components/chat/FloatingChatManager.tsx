@@ -2,6 +2,7 @@ import React from 'react';
 import { usePrivateChat, FloatingChatWindow } from '../../context/PrivateChatContext';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
+import { useOptionalCall } from '../../context/CallContext';
 import { PrivateChatPane } from './PrivateChatPane';
 import { AvatarView } from '../common/AvatarView';
 import {
@@ -13,9 +14,20 @@ export const FloatingChatWindowView: React.FC<{ window: FloatingChatWindow }> = 
   const { user } = useAuth();
   const { closeChat, minimizeChat, maximizeChat } = usePrivateChat();
   const { language } = useLanguage();
+  const callCtx = useOptionalCall();
 
   // Rule 5 & 7: Only render when isOpen AND displayMode === 'floating'
   if (!win.isOpen || win.displayMode !== 'floating') return null;
+
+  const hasMatchingCall = Boolean(
+    (callCtx?.incomingCall &&
+      callCtx.incomingCall.conversationId === win.conversationId) ||
+      (callCtx?.activeCall &&
+        callCtx.activeCall.conversationId === win.conversationId &&
+        (callCtx.callStatus === 'ringing' ||
+          callCtx.callStatus === 'connecting' ||
+          callCtx.callStatus === 'active'))
+  );
 
   // Minimized view: small tab at bottom-right
   if (win.isMinimized) {
@@ -35,10 +47,22 @@ export const FloatingChatWindowView: React.FC<{ window: FloatingChatWindow }> = 
               <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
               <span className="truncate">{win.partnerNickname}</span>
             </div>
-            {win.unreadCount > 0 && (
-              <span className="text-[10px] text-rose-400 font-semibold truncate block">
-                {win.unreadCount} new message{win.unreadCount > 1 ? 's' : ''}
+            {hasMatchingCall ? (
+              <span className="text-[10px] text-cyan-300 font-semibold truncate block">
+                {callCtx?.incomingCall?.conversationId === win.conversationId
+                  ? language === 'bn'
+                    ? 'ইনকামিং কল — খুলতে ক্লিক করুন'
+                    : 'Incoming call — click to restore'
+                  : language === 'bn'
+                  ? 'কল চলছে — চ্যাটে ফিরুন'
+                  : 'Call in progress — click to restore'}
               </span>
+            ) : (
+              win.unreadCount > 0 && (
+                <span className="text-[10px] text-rose-400 font-semibold truncate block">
+                  {win.unreadCount} new message{win.unreadCount > 1 ? 's' : ''}
+                </span>
+              )
             )}
           </div>
         </div>
@@ -90,6 +114,8 @@ export const FloatingChatWindowView: React.FC<{ window: FloatingChatWindow }> = 
           nickname: user.nickname,
           avatar: user.avatar,
           isGuest: user.isGuest,
+          callerTune: user.callerTune,
+          ringtone: user.ringtone,
         }}
         onClose={() => closeChat(win.conversationId)}
         onMinimize={() => minimizeChat(win.conversationId)}

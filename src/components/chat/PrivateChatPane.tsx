@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useId } from 'react';
 import { ChatMessage } from '../../types';
 import { messagingService, LinkPreviewData, GifItem } from '../../services/messagingService';
 import { formatDhakaTime } from '../../utils/date';
@@ -8,6 +8,7 @@ import { GifPicker } from './GifPicker';
 import { TypingIndicator } from './TypingIndicator';
 import { SecureMediaRenderer } from './SecureMediaRenderer';
 import { ComposerAttachmentPreview } from './ComposerAttachmentPreview';
+import { InChatCallPanel } from './InChatCallPanel';
 import { useChatMediaAttachment } from '../../hooks/useChatMediaAttachment';
 import {
   IMAGE_ACCEPT_ATTRIBUTE,
@@ -18,6 +19,7 @@ import {
 import { Button } from '../ui/Button';
 import { AvatarView } from '../common/AvatarView';
 import { useCall } from '../../context/CallContext';
+import { useOptionalRouter } from '../../context/RouterContext';
 import {
   Send,
   ArrowLeft,
@@ -52,6 +54,8 @@ interface PrivateChatPaneProps {
     nickname: string;
     avatar: string;
     isGuest?: boolean;
+    callerTune?: string;
+    ringtone?: string;
   };
   onClose: () => void;
   onMinimize?: () => void;
@@ -86,14 +90,57 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
 
-  const { initiateCall, activeCall, isCallModalOpen, showCallNotice } = useCall();
+  const hostId = useId();
+  const router = useOptionalRouter();
+  const {
+    initiateCall,
+    activeCall,
+    incomingCall,
+    callStatus,
+    callDuration,
+    isAcceptingIncoming,
+    localStream,
+    remoteStream,
+    cameraActive,
+    micActive,
+    connectionState,
+    deviceError,
+    audioAutoplayBlocked,
+    callPresentation,
+    incomingCallOwnerHostId,
+    activeCallOwnerHostId,
+    registerChatCallHost,
+    expandCallToFullscreen,
+    acceptIncomingCall,
+    rejectIncomingCall,
+    endCurrentCall,
+    toggleCamera,
+    toggleMic,
+    unlockCallAudio,
+    isCallModalOpen,
+    showCallNotice,
+  } = useCall();
   const [isStartingCall, setIsStartingCall] = useState<'audio' | 'video' | null>(null);
+
+  useEffect(() => {
+    return registerChatCallHost({
+      hostId,
+      conversationId,
+      resolvedConversationId: activeConversationId,
+      partnerId: partner.id,
+    });
+  }, [registerChatCallHost, hostId, conversationId, activeConversationId, partner.id]);
 
   const isGuestUser = currentUser.isGuest === true;
   const isPartnerKnownGuest = partner.isGuest === true;
-  const isCallBlocked = Boolean(activeCall) || isCallModalOpen || Boolean(isStartingCall);
+  const isCallBlocked = Boolean(activeCall || incomingCall || isCallModalOpen || isStartingCall);
   const canInitiateAudio = !isCallBlocked;
   const canInitiateVideo = !isGuestUser && !isPartnerKnownGuest && !isCallBlocked;
+
+  const ownsIncomingCall = Boolean(incomingCall && incomingCallOwnerHostId === hostId);
+  const ownsActiveCall = Boolean(
+    activeCall && callPresentation === 'in_chat' && activeCallOwnerHostId === hostId
+  );
 
   const handleStartCall = async (mediaKind: 'audio' | 'video') => {
     if (isCallBlocked) {
@@ -110,6 +157,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
       calleeAvatar: partner.avatar,
       mediaKind,
       conversationId: activeConversationId || conversationId,
+      presentationMode: 'in_chat',
       partnerIsGuest: partner.isGuest,
     });
     setIsStartingCall(null);
@@ -553,6 +601,37 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
           </button>
         </div>
       </div>
+
+      {/* In-Chat Call Presentation Panel (Incoming or Active/Outgoing owned by this conversation) */}
+      {(ownsIncomingCall || ownsActiveCall) && (ownsIncomingCall ? incomingCall : activeCall) && (
+        <InChatCallPanel
+          mode={ownsIncomingCall ? 'incoming' : 'active'}
+          call={(ownsIncomingCall ? incomingCall : activeCall)!}
+          callStatus={callStatus}
+          connectionState={connectionState}
+          callDuration={callDuration}
+          localStream={localStream}
+          remoteStream={remoteStream}
+          cameraActive={cameraActive}
+          micActive={micActive}
+          deviceError={deviceError}
+          audioAutoplayBlocked={audioAutoplayBlocked}
+          isAcceptingIncoming={isAcceptingIncoming}
+          currentUser={currentUser}
+          language={language}
+          onAcceptIncoming={acceptIncomingCall}
+          onRejectIncoming={rejectIncomingCall}
+          onEndCall={endCurrentCall}
+          onToggleCamera={toggleCamera}
+          onToggleMic={toggleMic}
+          onUnlockAudio={unlockCallAudio}
+          onExpandToFullscreen={expandCallToFullscreen}
+          onRegisterForVideo={() => {
+            void rejectIncomingCall();
+            router?.navigate('/user/register');
+          }}
+        />
+      )}
 
       {/* Messages Scroll Area */}
       <div className="flex-1 overflow-y-auto p-4 space-y-3 scrollbar-thin scrollbar-thumb-slate-800 scrollbar-track-transparent">
