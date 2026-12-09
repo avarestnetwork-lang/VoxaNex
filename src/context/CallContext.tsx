@@ -242,6 +242,7 @@ export function syncCallAudioForSessionState(params: {
   incomingCall: CallSessionData | null;
   activeCall: CallSessionData | null;
   callStatus: CallSessionStatus;
+  connectionState?: RTCPeerConnectionState;
   callerTune?: CallerTuneId | null;
   ringtone?: RingtoneId | null;
   controller: Pick<
@@ -256,6 +257,7 @@ export function syncCallAudioForSessionState(params: {
     incomingCall,
     activeCall,
     callStatus,
+    connectionState,
     callerTune,
     ringtone,
     controller,
@@ -272,7 +274,8 @@ export function syncCallAudioForSessionState(params: {
     (callStatus === 'connecting' ||
       callStatus === 'active' ||
       activeCall?.status === 'connecting' ||
-      activeCall?.status === 'active');
+      activeCall?.status === 'active' ||
+      connectionState === 'connected');
 
   if (hasLiveActiveCall) {
     controller.stopAll();
@@ -539,53 +542,37 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const speechCancelRef = useRef<(() => void) | null>(null);
+  const announcedIncomingCallIdsRef = useRef<Set<string>>(new Set());
 
-  // Synchronize caller tune & incoming ringtone with live call state & speech announcement
+  const notifyCallHistorySync = useCallback((conversationId?: string) => {
+    if (typeof window === 'undefined' || !conversationId) return;
+    try {
+      window.dispatchEvent(
+        new CustomEvent('vx:call-history-sync', { detail: { conversationId } })
+      );
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  // Synchronize repeating caller tune & incoming ringtone immediately from live call lifecycle state
   useEffect(() => {
     if (!audioControllerRef.current) return;
     const storedAudioPrefs = loadStoredCallAudioPreferences(user?.id, user?.isGuest);
     const effectiveCallerTune = normalizeCallerTune(user?.callerTune ?? storedAudioPrefs.callerTune, 'default');
     const effectiveRingtone = normalizeRingtone(user?.ringtone ?? storedAudioPrefs.ringtone, 'default');
 
-    const isCalleeIncomingRinging =
-      Boolean(incomingCall) &&
-      incomingCall?.callee?.id === user?.id &&
-      incomingCall?.status === 'ringing';
-
-    if (speechCancelRef.current) {
-      speechCancelRef.current();
-      speechCancelRef.current = null;
-    }
-
-    if (isCalleeIncomingRinging && incomingCall && effectiveRingtone !== 'off' && hasActiveSession && user?.id) {
-      speechCancelRef.current = speakIncomingCallAnnouncement({
-        callerName: incomingCall.initiator.nickname,
-        mediaKind: incomingCall.mediaKind,
-        language: languageRef.current,
-        onComplete: () => {
-          if (incomingCall && audioControllerRef.current) {
-            audioControllerRef.current.startRingtone(incomingCall.callId, effectiveRingtone);
-          }
-        },
-      });
-      return () => {
-        if (speechCancelRef.current) {
-          speechCancelRef.current();
-          speechCancelRef.current = null;
-        }
-      };
-    } else {
-      syncCallAudioForSessionState({
-        hasActiveSession,
-        userId: user?.id,
-        incomingCall,
-        activeCall,
-        callStatus,
-        callerTune: effectiveCallerTune,
-        ringtone: effectiveRingtone,
-        controller: audioControllerRef.current,
-      });
-    }
+    syncCallAudioForSessionState({
+      hasActiveSession,
+      userId: user?.id,
+      incomingCall,
+      activeCall,
+      callStatus,
+      connectionState,
+      callerTune: effectiveCallerTune,
+      ringtone: effectiveRingtone,
+      controller: audioControllerRef.current,
+    });
   }, [
     hasActiveSession,
     user?.id,
@@ -595,6 +582,72 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     incomingCall,
     activeCall,
     callStatus,
+    connectionState,
+  ]);
+
+  // Trigger optional incoming call voice announcement at most once per incoming callId without blocking or cancelling the repeating ringtone loop
+  useEffect(() => {
+    if (!hasActiveSession || !user?.id) {
+      announcedIncomingCallIdsRef.current.clear();
+      if (speechCancelRef.current) {
+        speechCancelRef.current();
+        speechCancelRef.current = null;
+      }
+      return;
+    }
+
+    const storedAudioPrefs = loadStoredCallAudioPreferences(user.id, user.isGuest);
+    const effectiveRingtone = normalizeRingtone(user.ringtone ?? storedAudioPrefs.ringtone, 'default');
+    const incomingStartedAt = incomingCall?.startedAt;
+    const isIncomingTimedOut =
+      typeof incomingStartedAt === 'number' &&
+      Date.now() - incomingStartedAt >= CALL_RING_TIMEOUT_MS;
+    const isCalleeIncomingRinging =
+      Boolean(incomingCall) &&
+      incomingCall?.callee?.id === user.id &&
+      incomingCall?.status === 'ringing' &&
+      !isIncomingTimedOut &&
+      callStatus !== 'connecting' &&
+      callStatus !== 'active' &&
+      connectionState !== 'connected';
+
+    if (!isCalleeIncomingRinging || !incomingCall || effectiveRingtone === 'off') {
+      if (speechCancelRef.current) {
+        speechCancelRef.current();
+        speechCancelRef.current = null;
+      }
+      return;
+    }
+
+    if (!announcedIncomingCallIdsRef.current.has(incomingCall.callId)) {
+      announcedIncomingCallIdsRef.current.add(incomingCall.callId);
+      if (announcedIncomingCallIdsRef.current.size > 50) {
+        const oldest = announcedIncomingCallIdsRef.current.values().next().value;
+        if (oldest) announcedIncomingCallIdsRef.current.delete(oldest);
+      }
+      if (speechCancelRef.current) {
+        speechCancelRef.current();
+        speechCancelRef.current = null;
+      }
+      speechCancelRef.current = speakIncomingCallAnnouncement({
+        callerName: incomingCall.initiator.nickname,
+        mediaKind: incomingCall.mediaKind,
+        language: languageRef.current,
+      });
+    }
+  }, [
+    hasActiveSession,
+    user?.id,
+    user?.isGuest,
+    user?.ringtone,
+    incomingCall?.callId,
+    incomingCall?.status,
+    incomingCall?.startedAt,
+    incomingCall?.callee?.id,
+    incomingCall?.initiator?.nickname,
+    incomingCall?.mediaKind,
+    callStatus,
+    connectionState,
   ]);
 
   // Recover seamlessly if browser blocked audio autoplay on first notification render
@@ -626,6 +679,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (!user || !user.id || !hasActiveSession) {
       audioControllerRef.current?.stopAll();
+      announcedIncomingCallIdsRef.current.clear();
       setActiveCall(null);
       setIncomingCall(null);
       setCallStatus('idle');
@@ -668,6 +722,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (cancelled) return;
       setIncomingCall((prev) => (prev?.callId === missedCall.callId ? null : prev));
       processMissedCalls([missedCall]);
+      notifyCallHistorySync(missedCall.conversationId);
     });
 
     const unsubStatus = webrtcService.onCallStatus((call) => {
@@ -681,6 +736,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCallStatus(call.status);
 
       if (isTerminal) {
+        audioControllerRef.current?.stopAll();
         if (autoOpenedCallIdRef.current === call.callId) {
           autoOpenedCallIdRef.current = null;
         }
@@ -694,6 +750,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         noticeHandlerRef.current?.handleTerminalCallStatus(call);
+        notifyCallHistorySync(call.conversationId);
 
         if (modalCloseTimerRef.current) {
           clearTimeout(modalCloseTimerRef.current);
@@ -940,6 +997,12 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const needsReg = res.code === 'GUEST_VIDEO_CALL_FORBIDDEN';
         setDeviceError(mappedError);
         setCallNotice({ message: mappedError, requiresRegistration: needsReg });
+        if (
+          params.conversationId &&
+          (res.code === 'CALLEE_BUSY' || res.code === 'CALLEE_CONNECTED_ELSEWHERE')
+        ) {
+          notifyCallHistorySync(params.conversationId);
+        }
         if (needsReg) {
           router?.navigate('/user/register');
         }
@@ -951,7 +1014,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       }
     },
-    [user, hasActiveSession, isCallingInProgress, language, router]
+    [user, hasActiveSession, isCallingInProgress, language, router, notifyCallHistorySync]
   );
 
   /**
@@ -1055,10 +1118,12 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const handleRejectIncomingCall = useCallback(async () => {
     if (!incomingCall) return;
     const targetCallId = incomingCall.callId;
+    const convId = incomingCall.conversationId;
     audioControllerRef.current?.stopAll();
     setIncomingCall((prev) => (prev?.callId === targetCallId ? null : prev));
     await webrtcService.rejectCall(targetCallId, user.id, 'Call declined');
-  }, [incomingCall, user.id]);
+    notifyCallHistorySync(convId);
+  }, [incomingCall, user.id, notifyCallHistorySync]);
 
   /**
    * End call
@@ -1067,10 +1132,16 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (reason = 'Call hung up') => {
       audioControllerRef.current?.stopAll();
       const call = activeCall || incomingCall;
+      const connectedDur =
+        connectionState === 'connected' || callDuration > 0 ? callDuration : undefined;
       if (call) {
         const finalReason =
           call.status === 'ringing' && call.initiator.id === user.id ? 'Call cancelled' : reason;
-        await webrtcService.endCall(call.callId, user.id, finalReason);
+        await webrtcService.endCall(call.callId, user.id, finalReason, {
+          connectedAtMs: call.connectedAt,
+          ...(connectedDur !== undefined ? { connectedDurationSeconds: connectedDur } : {}),
+        });
+        notifyCallHistorySync(call.conversationId);
       }
       webrtcService.cleanupPeerConnection();
       acceptingCallIdRef.current = null;
@@ -1088,7 +1159,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         durationTimerRef.current = null;
       }
     },
-    [activeCall, incomingCall, user.id, setCallPresentation]
+    [activeCall, incomingCall, user.id, connectionState, callDuration, setCallPresentation, notifyCallHistorySync]
   );
 
   const toggleCamera = () => {

@@ -26,6 +26,7 @@ export class WebRTCService {
   private ringTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private activeUserId: string | null = null;
   private activeIsGuest: boolean | undefined = undefined;
+  private connectedAtMs: number | null = null;
 
   // Callbacks
   private onRemoteStreamCallbacks: Set<(stream: MediaStream) => void> = new Set();
@@ -52,6 +53,7 @@ export class WebRTCService {
     }
     this.clearRingTimeoutTimer();
     this.stopRecoveryLoop();
+    this.connectedAtMs = null;
   }
 
   private clearRingTimeoutTimer() {
@@ -382,6 +384,7 @@ export class WebRTCService {
           startedAt: startedAtMs,
         };
         this.currentCall = incomingSession;
+        this.connectedAtMs = null;
         this.ensureRecoveryLoop(userId);
         this.scheduleRingTimeout(incomingSession, userId);
         this.onIncomingCallCallbacks.forEach((cb) => cb(incomingSession));
@@ -698,6 +701,10 @@ export class WebRTCService {
     pc.onconnectionstatechange = () => {
       this.onConnectionStateCallbacks.forEach((cb) => cb(pc.connectionState));
       if (pc.connectionState === 'connected' && this.currentCall) {
+        if (this.connectedAtMs === null) {
+          this.connectedAtMs = Date.now();
+        }
+        this.currentCall.connectedAt = this.connectedAtMs;
         this.currentCall.status = 'active';
         this.stopRecoveryLoop();
         this.onCallStatusCallbacks.forEach((cb) => cb(this.currentCall!));
@@ -857,6 +864,7 @@ export class WebRTCService {
         error?: string;
       };
       if (data.success && data.call) {
+        this.connectedAtMs = null;
         this.currentCall = data.call;
         this.ensureRecoveryLoop(params.initiatorId);
         this.scheduleRingTimeout(data.call, params.initiatorId);
@@ -894,6 +902,7 @@ export class WebRTCService {
         error?: string;
       };
       if (data.success && data.call) {
+        this.connectedAtMs = null;
         this.currentCall = data.call;
         this.ensureRecoveryLoop(calleeId);
         void this.syncCallSignals(callId);
@@ -933,7 +942,27 @@ export class WebRTCService {
   /**
    * End call
    */
-  public async endCall(callId: string, userId: string, reason?: string): Promise<boolean> {
+  public async endCall(
+    callId: string,
+    userId: string,
+    reason?: string,
+    options?: { connectedAtMs?: number; connectedDurationSeconds?: number }
+  ): Promise<boolean> {
+    const matchingConnectedAt =
+      this.currentCall && this.currentCall.callId === callId
+        ? this.connectedAtMs ?? this.currentCall.connectedAt ?? null
+        : null;
+    const effectiveConnectedAtMs =
+      typeof options?.connectedAtMs === 'number' && Number.isFinite(options.connectedAtMs)
+        ? options.connectedAtMs
+        : matchingConnectedAt ?? undefined;
+    const effectiveDurationSeconds =
+      typeof options?.connectedDurationSeconds === 'number' && Number.isFinite(options.connectedDurationSeconds)
+        ? Math.max(0, Math.floor(options.connectedDurationSeconds))
+        : effectiveConnectedAtMs !== undefined
+        ? Math.max(0, Math.floor((Date.now() - effectiveConnectedAtMs) / 1000))
+        : undefined;
+
     this.markTerminalCall(callId);
     if (this.currentCall && this.currentCall.callId === callId) {
       this.currentCall = null;
@@ -943,7 +972,13 @@ export class WebRTCService {
       const res = await fetch('/api/webrtc/call/end', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ callId, userId, reason }),
+        body: JSON.stringify({
+          callId,
+          userId,
+          reason,
+          ...(effectiveConnectedAtMs !== undefined ? { connectedAtMs: effectiveConnectedAtMs } : {}),
+          ...(effectiveDurationSeconds !== undefined ? { connectedDurationSeconds: effectiveDurationSeconds } : {}),
+        }),
         keepalive: true,
       });
       const data = (await res.json()) as { success?: boolean };
@@ -961,6 +996,7 @@ export class WebRTCService {
   public cleanupPeerConnection() {
     this.clearRingTimeoutTimer();
     this.stopRecoveryLoop();
+    this.connectedAtMs = null;
     if (this.peerConnection) {
       this.peerConnection.ontrack = null;
       this.peerConnection.onicecandidate = null;

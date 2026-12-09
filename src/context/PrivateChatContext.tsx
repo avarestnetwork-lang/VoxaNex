@@ -4,6 +4,7 @@ import { useAuth } from './AuthContext';
 import { messagingService } from '../services/messagingService';
 import { guestSessionService } from '../services/guestSessionService';
 import { databaseService } from '../services/databaseService';
+import { formatCallHistoryText, CallActivityMetadata } from '../lib/callHistory';
 
 export type ConversationDisplayMode = 'closed' | 'floating' | 'maximized';
 
@@ -573,6 +574,28 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
       });
     }
 
+    const isSystemCallActivity = Boolean(msg.isSystem && msg.linkPreview?.callActivity);
+    const callActivityMeta = msg.linkPreview?.callActivity as CallActivityMetadata | undefined;
+    const previewLastMsg = isSystemCallActivity && callActivityMeta
+      ? formatCallHistoryText(callActivityMeta, user.id, 'en', partnerNickname)
+      : (msg.content || (msg.mediaType ? `[${msg.mediaType}]` : ''));
+
+    const existingIndexForSys = openWindows.findIndex((w) => w.conversationId === conversationId || w.partnerId === partnerId);
+    if (isSystemCallActivity && existingIndexForSys < 0) {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId || (partnerId && c.partnerId === partnerId)
+            ? {
+                ...c,
+                lastMessage: previewLastMsg,
+                lastMessageTimestamp: msg.timestamp || c.lastMessageTimestamp,
+              }
+            : c
+        )
+      );
+      return;
+    }
+
     setConversations((prev) =>
       prev.map((c) =>
         c.id === conversationId || (partnerId && c.partnerId === partnerId)
@@ -580,7 +603,7 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
               ...c,
               partnerNickname: partnerNickname || c.partnerNickname,
               partnerAvatar: partnerAvatar || c.partnerAvatar,
-              lastMessage: msg.content || (msg.mediaType ? `[${msg.mediaType}]` : c.lastMessage),
+              lastMessage: previewLastMsg,
               lastMessageTimestamp: msg.timestamp || c.lastMessageTimestamp,
             }
           : c

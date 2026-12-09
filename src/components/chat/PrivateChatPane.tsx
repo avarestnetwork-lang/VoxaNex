@@ -37,8 +37,10 @@ import {
   X,
   Phone,
   Video,
+  PhoneOff,
   Minus,
 } from 'lucide-react';
+import { formatCallHistoryText, CallActivityMetadata, sortMessagesChronologically } from '../../lib/callHistory';
 
 interface PrivateChatPaneProps {
   conversationId: string;
@@ -222,7 +224,7 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
 
       if (res.success) {
         if (res.messages.length > 0) {
-          setMessages(res.messages);
+          setMessages(sortMessagesChronologically(res.messages));
           // Mark newest incoming message as read
           const incoming = res.messages.filter((m) => m.senderId === partner.id);
           if (incoming.length > 0) {
@@ -260,11 +262,11 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
           onMessage: (newMsg) => {
             setMessages((prev) => {
               const cleaned = prev.filter((m) => !m.id.startsWith('welcome_'));
-              if (cleaned.some((m) => m.id === newMsg.id)) return cleaned;
+              if (cleaned.some((m) => m.id === newMsg.id)) return sortMessagesChronologically(cleaned);
               if (newMsg.clientNonce && cleaned.some((m) => m.clientNonce === newMsg.clientNonce)) {
-                return cleaned.map((m) => (m.clientNonce === newMsg.clientNonce ? newMsg : m));
+                return sortMessagesChronologically(cleaned.map((m) => (m.clientNonce === newMsg.clientNonce ? newMsg : m)));
               }
-              return [...cleaned, newMsg];
+              return sortMessagesChronologically([...cleaned, newMsg]);
             });
 
             if (newMsg.senderId === partner.id) {
@@ -307,6 +309,29 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
       if (unsubscribeFn) unsubscribeFn();
     };
   }, [conversationId, partner.id, currentUser.id, currentUser.isGuest, language]);
+
+  useEffect(() => {
+    const handleSync = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const targetConvId = detail?.conversationId;
+      if (activeConversationId && (!targetConvId || targetConvId === activeConversationId)) {
+        const userOpts = { isGuest: currentUser.isGuest, userId: currentUser.id };
+        void messagingService.fetchConversationMessages(activeConversationId, currentUser.id, userOpts).then((res) => {
+          if (res.success && res.messages.length > 0) {
+            setMessages(sortMessagesChronologically(res.messages));
+          }
+        });
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('vx:call-history-sync', handleSync as EventListener);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('vx:call-history-sync', handleSync as EventListener);
+      }
+    };
+  }, [activeConversationId, currentUser.id, currentUser.isGuest]);
 
   const isComposerDisabled = loading || Boolean(initError) || !activeConversationId;
 
@@ -645,6 +670,31 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
           <div className="py-12 text-center text-xs text-slate-400 animate-pulse">Loading conversation history...</div>
         ) : (
           messages.map((msg, idx) => {
+            const callMeta = msg.linkPreview?.callActivity as CallActivityMetadata | undefined;
+            if (msg.isSystem && callMeta) {
+              const text = formatCallHistoryText(callMeta, currentUser.id, language, partner.nickname);
+              const isVideo = callMeta.mediaKind === 'video';
+              const isMissedOrDeclinedOrBusy = ['no_answer', 'declined', 'busy', 'connected_elsewhere'].includes(callMeta.outcome);
+
+              return (
+                <div key={`${msg.id}-${idx}`} className="flex justify-center my-2">
+                  <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#131b2e] border border-slate-800 text-slate-300 text-xs shadow-sm max-w-sm">
+                    {isVideo ? (
+                      <Video className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                    ) : isMissedOrDeclinedOrBusy ? (
+                      <PhoneOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                    ) : (
+                      <Phone className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    )}
+                    <span className="font-medium truncate">{text}</span>
+                    <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                      {formatDhakaTime(msg.timestamp, language).split(' ').slice(-1)[0]}
+                    </span>
+                  </div>
+                </div>
+              );
+            }
+
             const isMe = msg.senderId === currentUser.id;
             const isDelivered = msg.status === 'delivered';
             const isSending = msg.status === 'sending';

@@ -377,6 +377,15 @@ async function fetchProfilesMap(
   return map;
 }
 
+export async function fetchCallParticipantSummaries(
+  dbEnv: CallDbEnv,
+  userIds: string[]
+): Promise<Map<string, ProfileSummary>> {
+  const envCheck = validateDbEnv(dbEnv);
+  if (!envCheck.ok) return new Map();
+  return fetchProfilesMap({ url: envCheck.url, key: envCheck.key }, userIds);
+}
+
 export async function fetchParticipantCallCapabilities(
   dbEnv: CallDbEnv,
   userId: string,
@@ -1811,7 +1820,8 @@ export async function endDurableCall(
   callId: string,
   userId: string,
   reason: string = 'Call ended',
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options?: { connectedAtMs?: number; connectedDurationSeconds?: number }
 ): Promise<CallRegistryResult<CallSessionData>> {
   const existing = await getDurableCallById(dbEnv, callId, nowMs);
   if (!existing.ok || !existing.data) return existing;
@@ -1859,10 +1869,16 @@ export async function endDurableCall(
   }
 
   const nowIso = new Date(nowMs).toISOString();
-  const durationSeconds =
-    wasRinging || !call.startedAt
-      ? 0
-      : Math.max(0, Math.floor((nowMs - call.startedAt) / 1000));
+  let durationSeconds = 0;
+  if (!wasRinging) {
+    if (typeof options?.connectedDurationSeconds === 'number' && Number.isFinite(options.connectedDurationSeconds)) {
+      durationSeconds = Math.max(0, Math.floor(options.connectedDurationSeconds));
+    } else if (typeof options?.connectedAtMs === 'number' && Number.isFinite(options.connectedAtMs)) {
+      durationSeconds = Math.max(0, Math.floor((nowMs - options.connectedAtMs) / 1000));
+    } else if (call.startedAt) {
+      durationSeconds = Math.max(0, Math.floor((nowMs - call.startedAt) / 1000));
+    }
+  }
 
   try {
     // Authoritative reservation cleanup is performed atomically by PostgreSQL trigger

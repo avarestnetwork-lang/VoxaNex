@@ -398,6 +398,8 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
   let previewTimeout: ReturnType<typeof setTimeout> | null = null;
   let activeNodes: Set<MinimalAudioNodeLike> = new Set();
   let cycleCount = 0;
+  let playbackGeneration = 0;
+  let disposed = false;
 
   const getContextFactory = (): (() => MinimalAudioContextLike | null) => {
     if (deps.createAudioContext) return deps.createAudioContext;
@@ -455,6 +457,7 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
   };
 
   const ensureAudioContext = async (): Promise<MinimalAudioContextLike | null> => {
+    if (disposed) return null;
     if (!audioCtx || audioCtx.state === 'closed') {
       try {
         audioCtx = getContextFactory()();
@@ -473,6 +476,10 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
       }
     }
 
+    if (disposed || audioCtx.state === 'closed') {
+      return null;
+    }
+
     if (audioCtx.state === 'suspended') {
       setAutoplayBlocked(true);
       return null;
@@ -482,9 +489,17 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
     return audioCtx;
   };
 
-  const schedulePatternOnce = async (pattern: TunePattern): Promise<boolean> => {
+  const schedulePatternOnce = async (
+    pattern: TunePattern,
+    expectedGeneration: number = playbackGeneration
+  ): Promise<boolean> => {
+    if (disposed || (mode as string) === 'idle' || expectedGeneration !== playbackGeneration) {
+      return false;
+    }
     const ctx = await ensureAudioContext();
-    if (!ctx) return false;
+    if (!ctx || disposed || (mode as string) === 'idle' || expectedGeneration !== playbackGeneration) {
+      return false;
+    }
 
     const now = typeof ctx.currentTime === 'number' ? ctx.currentTime : 0;
     cycleCount += 1;
@@ -551,6 +566,7 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
   };
 
   const stopAll = () => {
+    playbackGeneration += 1;
     clearTimers();
     cleanupActiveNodes();
     if (mode !== 'idle' || activeCallId !== null || activeTuneId !== null || autoplayBlocked) {
@@ -573,11 +589,36 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
     return null;
   };
 
+  const startIntervalLoop = (
+    targetMode: 'caller_tune' | 'ringtone',
+    cleanCallId: string,
+    pattern: TunePattern,
+    loopGeneration: number
+  ) => {
+    if (loopTimer) {
+      clearInterval(loopTimer);
+      loopTimer = null;
+    }
+    loopTimer = setInterval(() => {
+      if (
+        disposed ||
+        mode !== targetMode ||
+        activeCallId !== cleanCallId ||
+        loopGeneration !== playbackGeneration
+      ) {
+        stopAll();
+        return;
+      }
+      void schedulePatternOnce(pattern, loopGeneration);
+    }, pattern.intervalMs);
+  };
+
   const startLoop = (
     targetMode: 'caller_tune' | 'ringtone',
     callId: string,
     tuneId: CallerTuneId | RingtoneId
   ) => {
+    if (disposed) return;
     const cleanCallId = (callId || '').trim();
     if (!cleanCallId || tuneId === 'off') {
       stopAll();
@@ -589,6 +630,8 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
       return;
     }
 
+    playbackGeneration += 1;
+    const loopGeneration = playbackGeneration;
     clearTimers();
     cleanupActiveNodes();
 
@@ -603,14 +646,8 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
       return;
     }
 
-    void schedulePatternOnce(pattern);
-    loopTimer = setInterval(() => {
-      if (mode !== targetMode || activeCallId !== cleanCallId) {
-        stopAll();
-        return;
-      }
-      void schedulePatternOnce(pattern);
-    }, pattern.intervalMs);
+    void schedulePatternOnce(pattern, loopGeneration);
+    startIntervalLoop(targetMode, cleanCallId, pattern, loopGeneration);
   };
 
   const startCallerTune = (callId: string, tuneId: CallerTuneId = 'default') => {
@@ -628,11 +665,14 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
     tuneId: CallerTuneId | RingtoneId,
     maxDurationMs: number = 4200
   ) => {
+    if (disposed) return;
     const cleanTune =
       kind === 'caller_tune'
         ? normalizeCallerTune(tuneId, 'default')
         : normalizeRingtone(tuneId, 'default');
 
+    playbackGeneration += 1;
+    const previewGeneration = playbackGeneration;
     clearTimers();
     cleanupActiveNodes();
 
@@ -656,27 +696,47 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
       return;
     }
 
-    void schedulePatternOnce(pattern);
+    void schedulePatternOnce(pattern, previewGeneration);
     loopTimer = setInterval(() => {
-      void schedulePatternOnce(pattern);
+      if (disposed || previewGeneration !== playbackGeneration || mode === 'idle') {
+        stopAll();
+        return;
+      }
+      void schedulePatternOnce(pattern, previewGeneration);
     }, pattern.intervalMs);
 
     previewTimeout = setTimeout(() => {
-      stopAll();
+      if (previewGeneration === playbackGeneration) {
+        stopAll();
+      }
     }, maxDurationMs);
   };
 
   const unlockAudio = async (): Promise<boolean> => {
+    if (disposed) return false;
+    const gen = playbackGeneration;
     const ctx = await ensureAudioContext();
-    if (!ctx) return false;
+    if (!ctx || disposed) return false;
+    if (gen !== playbackGeneration || mode === 'idle') {
+      return true;
+    }
     const pattern = getPatternForCurrentState();
     if (pattern) {
-      await schedulePatternOnce(pattern);
+      await schedulePatternOnce(pattern, gen);
+      if (
+        !disposed &&
+        gen === playbackGeneration &&
+        (mode === 'caller_tune' || mode === 'ringtone') &&
+        activeCallId
+      ) {
+        startIntervalLoop(mode, activeCallId, pattern, gen);
+      }
     }
     return true;
   };
 
   const dispose = () => {
+    disposed = true;
     stopAll();
     if (audioCtx && typeof audioCtx.close === 'function' && audioCtx.state !== 'closed') {
       void audioCtx.close().catch(() => {});

@@ -38,9 +38,17 @@ import {
   getActiveCallForUserDurable,
   getCallSignalsDurable,
   getMissedCallsForUserDurable,
+  fetchCallParticipantSummaries,
   ALLOWED_SIGNAL_TYPES,
   AllowedSignalType,
 } from './lib/callRegistry';
+import {
+  CallActivityMetadata,
+  CallHistoryOutcome,
+  deterministicCallHistoryMessageId,
+  formatCallHistoryText,
+  getCallHistoryNeutralContent,
+} from './lib/callHistory';
 import { isValidCallerTuneId, isValidRingtoneId } from './lib/callAudio';
 import {
   buildAuditFailureResponse,
@@ -5581,7 +5589,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
           const latestMsgByConv = new Map<string, any>();
           try {
             const msgRes = await fetch(
-              `${baseSupabaseUrl}/rest/v1/messages?conversation_id=in.(${encodedConvIds})&order=created_at.desc&select=id,conversation_id,sender_user_id,sender_guest_id,sender_nickname,sender_avatar,content,media_type,created_at`,
+              `${baseSupabaseUrl}/rest/v1/messages?conversation_id=in.(${encodedConvIds})&order=created_at.desc&select=id,conversation_id,sender_user_id,sender_guest_id,sender_nickname,sender_avatar,content,media_type,is_system,link_preview,created_at`,
               { headers: serviceHeaders }
             );
             if (msgRes.ok) {
@@ -5605,7 +5613,10 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             const gst = partner && partner.isGuest ? guestProfileMap.get(partner.id) : undefined;
             const latest = latestMsgByConv.get(cId);
             const latestSenderId = latest?.sender_user_id || latest?.sender_guest_id || '';
-            const lastMessage = latest?.content || (latest?.media_type ? `[${latest.media_type}]` : '');
+            const lastMessage =
+              latest?.is_system && latest?.link_preview?.callActivity
+                ? formatCallHistoryText(latest.link_preview.callActivity, userId, 'en')
+                : (latest?.content || (latest?.media_type ? `[${latest.media_type}]` : ''));
             const lastMessageTimestamp = latest?.created_at || new Date(0).toISOString();
 
             return {
@@ -6383,16 +6394,17 @@ async function authorizeConversationAccess(
             const rawMessages = data.map((m: any) => ({
               id: m.id,
               conversationId: convSlug || convId,
-              senderId: m.sender_user_id || m.sender_guest_id || 'anonymous',
-              senderNickname: m.sender_nickname,
-              senderAvatar: m.sender_avatar,
-              senderType: m.sender_user_id ? 'registered' : 'guest',
+              senderId: m.is_system ? 'system' : (m.sender_user_id || m.sender_guest_id || 'anonymous'),
+              senderNickname: m.is_system ? 'System' : m.sender_nickname,
+              senderAvatar: m.is_system ? '🤖' : m.sender_avatar,
+              senderType: m.is_system ? 'system' : (m.sender_user_id ? 'registered' : 'guest'),
               content: m.content,
               mediaUrl: m.media_url,
               mediaType: m.media_type,
               linkPreview: m.link_preview,
               clientNonce: m.client_nonce,
               timestamp: m.created_at,
+              isSystem: Boolean(m.is_system),
               isDirect: true,
               status: 'delivered',
             }));
@@ -8224,10 +8236,98 @@ async function authorizeConversationAccess(
       }
     };
 
+    const recordAndBroadcastCallHistory = async (
+      dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string },
+      supabaseClient: any,
+      call: any,
+      outcome: CallHistoryOutcome,
+      durationSeconds?: number
+    ) => {
+      if (!dbEnv.supabaseUrl || !dbEnv.supabaseServiceKey || !call || !call.callId || !call.conversationId) return;
+      const meta: CallActivityMetadata = {
+        callId: call.callId,
+        mediaKind: call.mediaKind || 'audio',
+        outcome,
+        initiator: call.initiator,
+        callee: call.callee,
+        durationSeconds: durationSeconds ?? call.durationSeconds ?? 0,
+        endedReason: call.endedReason,
+      };
+      const messageId = deterministicCallHistoryMessageId(call.callId);
+      const neutralContent = getCallHistoryNeutralContent(meta, 'en');
+      const nowIso = new Date().toISOString();
+
+      const msgRecord = {
+        id: messageId,
+        conversation_id: call.conversationId,
+        sender_user_id: null,
+        sender_guest_id: null,
+        sender_nickname: 'System',
+        sender_avatar: '🤖',
+        is_system: true,
+        content: neutralContent,
+        link_preview: { callActivity: meta },
+        created_at: call.endedAt ? new Date(call.endedAt).toISOString() : nowIso,
+      };
+
+      try {
+        const res = await fetch(`${dbEnv.supabaseUrl}/rest/v1/messages`, {
+          method: 'POST',
+          headers: {
+            apikey: dbEnv.supabaseServiceKey,
+            Authorization: `Bearer ${dbEnv.supabaseServiceKey}`,
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=ignore-duplicates,return=representation',
+          },
+          body: JSON.stringify(msgRecord),
+        });
+
+        if (res.ok) {
+          const rows = await res.json().catch(() => []);
+          if (Array.isArray(rows) && rows.length > 0) {
+            const message: any = {
+              id: messageId,
+              conversationId: call.conversationId,
+              senderId: 'system',
+              senderNickname: 'System',
+              senderAvatar: '🤖',
+              senderType: 'system',
+              content: neutralContent,
+              linkPreview: { callActivity: meta },
+              timestamp: msgRecord.created_at,
+              isSystem: true,
+              isDirect: true,
+              status: 'delivered',
+            };
+
+            broadcastToConversation(call.conversationId, 'new_dm', message);
+            if (call.initiator?.id) {
+              broadcastToUser(call.initiator.id, 'incoming_dm', { conversationId: call.conversationId, message });
+            }
+            if (call.callee?.id) {
+              broadcastToUser(call.callee.id, 'incoming_dm', { conversationId: call.conversationId, message });
+            }
+
+            if (supabaseClient) {
+              await Promise.all([
+                databaseService.broadcastDM(call.conversationId, call.initiator?.id, message, supabaseClient).catch(() => {}),
+                databaseService.broadcastDM(call.conversationId, call.callee?.id, message, supabaseClient).catch(() => {}),
+                databaseService.broadcastToUser(call.initiator?.id, 'incoming_dm', { conversationId: call.conversationId, message }, supabaseClient).catch(() => {}),
+                databaseService.broadcastToUser(call.callee?.id, 'incoming_dm', { conversationId: call.conversationId, message }, supabaseClient).catch(() => {}),
+              ]).catch(() => {});
+            }
+          }
+        }
+      } catch (e) {
+        console.error('[Worker] recordAndBroadcastCallHistory error:', e);
+      }
+    };
+
     const emitTimedOutCallEvents = async (timedOutCalls?: any[]) => {
       if (!Array.isArray(timedOutCalls) || timedOutCalls.length === 0) return;
       const ringTimeoutSec = Math.round(CALL_RING_TIMEOUT_MS / 1000);
       for (const tc of timedOutCalls) {
+        await recordAndBroadcastCallHistory(getCallDbEnv(), supabaseClient, tc, 'no_answer', 0);
         const timeoutPayload = {
           callId: tc.callId,
           conversationId: tc.conversationId,
@@ -8360,6 +8460,25 @@ async function authorizeConversationAccess(
               : createRes.code === 'CALLEE_BUSY' || createRes.code === 'INITIATOR_BUSY'
               ? 'busy'
               : undefined);
+
+          if (createRes.code === 'CALLEE_BUSY' || createRes.code === 'CALLEE_CONNECTED_ELSEWHERE') {
+            const summaryMap = await fetchCallParticipantSummaries(getCallDbEnv(), [initiatorId, cleanCalleeId]);
+            const initSum = summaryMap.get(initiatorId) || { nickname: 'User', avatar: '👤' };
+            const calleeSum = summaryMap.get(cleanCalleeId) || { nickname: 'User', avatar: '👤' };
+            const busyCall = {
+              callId: crypto.randomUUID(),
+              conversationId: conversationId.trim(),
+              initiator: { id: initiatorId, nickname: initSum.nickname, avatar: initSum.avatar },
+              callee: { id: cleanCalleeId, nickname: calleeSum.nickname, avatar: calleeSum.avatar },
+              mediaKind: effectiveMediaKind,
+              endedReason: createRes.error,
+              endedAt: Date.now(),
+              durationSeconds: 0,
+            };
+            const outcome = createRes.code === 'CALLEE_CONNECTED_ELSEWHERE' ? 'connected_elsewhere' : 'busy';
+            await recordAndBroadcastCallHistory(getCallDbEnv(), supabaseClient, busyCall, outcome, 0);
+          }
+
           return jsonResponse(
             {
               success: false,
@@ -8467,12 +8586,16 @@ async function authorizeConversationAccess(
 
         const call = rejectRes.data;
         if (!rejectRes.alreadyTerminal) {
+          const outcome = call.outcome || (call.callee.id === authResult.verifiedUserId ? 'declined' : 'cancelled');
+          const historyOutcome = (outcome === 'accepted' ? 'completed' : outcome) as any;
+          await recordAndBroadcastCallHistory(getCallDbEnv(), supabaseClient, call, historyOutcome, 0);
+
           const notifyTarget =
             call.callee.id === authResult.verifiedUserId ? call.initiator.id : call.callee.id;
           await dispatchWebRTCEvent(notifyTarget, 'call_rejected', {
             callId: call.callId,
             reason: call.endedReason || 'Call declined',
-            outcome: call.outcome || 'declined',
+            outcome,
             calleeNickname: call.callee.nickname,
             timestamp: new Date().toISOString(),
           });
@@ -8498,7 +8621,7 @@ async function authorizeConversationAccess(
 
       try {
         const body: any = await request.json();
-        const { callId, reason } = body;
+        const { callId, reason, connectedAtMs, connectedDurationSeconds } = body;
         if (!callId || typeof callId !== 'string') {
           return jsonResponse({ success: false, error: 'Valid callId is required.' }, 400);
         }
@@ -8507,7 +8630,12 @@ async function authorizeConversationAccess(
           getCallDbEnv(),
           callId.trim(),
           authResult.verifiedUserId,
-          reason
+          reason,
+          Date.now(),
+          {
+            ...(typeof connectedAtMs === 'number' ? { connectedAtMs } : {}),
+            ...(typeof connectedDurationSeconds === 'number' ? { connectedDurationSeconds } : {}),
+          }
         );
         await emitTimedOutCallEvents(endRes.timedOutCalls);
 
@@ -8520,13 +8648,16 @@ async function authorizeConversationAccess(
 
         const call = endRes.data;
         if (!endRes.alreadyTerminal) {
+          const outcome = call.outcome === 'declined' ? 'declined' : call.outcome === 'cancelled' ? 'cancelled' : call.status === 'rejected' ? 'declined' : 'completed';
+          await recordAndBroadcastCallHistory(getCallDbEnv(), supabaseClient, call, outcome, call.durationSeconds);
+
           const otherUserId =
             call.initiator.id === authResult.verifiedUserId ? call.callee.id : call.initiator.id;
           await dispatchWebRTCEvent(otherUserId, 'call_ended', {
             callId: call.callId,
             endedBy: authResult.verifiedUserId,
             reason: call.endedReason || 'Call ended',
-            outcome: call.outcome || (call.status === 'rejected' ? 'declined' : 'ended'),
+            outcome,
             durationSeconds: call.durationSeconds,
             timestamp: new Date().toISOString(),
           });

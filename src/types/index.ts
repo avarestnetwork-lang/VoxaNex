@@ -523,6 +523,7 @@ export interface CallSessionData {
   mediaKind: CallMediaKind;
   status: CallSessionStatus;
   startedAt?: number;
+  connectedAt?: number;
   endedAt?: number;
   durationSeconds?: number;
   endedReason?: string;
