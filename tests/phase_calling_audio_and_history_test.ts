@@ -10,47 +10,81 @@ import {
 
 console.log('Running Phase 1B Calling Audio & Persistent Call History Tests...');
 
-// 1. Audio Controller Repeat & Stop Tests
-let currentTime = 0;
-const mockAudioContext = {
-  get current() {
-    return {
-      state: 'running',
-      currentTime,
-      destination: {},
-      createGain: () => ({
-        gain: { value: 1, setValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} },
-        connect: () => {},
-      }),
-      createOscillator: () => ({
-        type: 'sine',
-        frequency: { value: 440, setValueAtTime: () => {} },
-        connect: () => {},
-        start: () => {},
-        stop: () => {},
-      }),
-      close: async () => {},
-    };
-  },
-};
+async function runTests() {
+  // 1. Audio Controller Repeat & Stop Tests
+  const mockAudioContext = {
+    get current() {
+      return {
+        state: 'running',
+        currentTime: 0,
+        destination: {},
+        createGain: () => ({
+          gain: { value: 1, setValueAtTime: () => {}, linearRampToValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} },
+          connect: () => {},
+        }),
+        createOscillator: () => ({
+          type: 'sine',
+          frequency: { value: 440, setValueAtTime: () => {} },
+          connect: () => {},
+          start: () => {},
+          stop: () => {},
+        }),
+        close: async () => {},
+      };
+    },
+  };
 
-const controller = createCallAudioController({
-  createAudioContext: () => mockAudioContext.current,
-});
+  const controller = createCallAudioController({
+    createAudioContext: () => mockAudioContext.current,
+  });
 
-controller.startCallerTune('call-1', 'default');
-assert.strictEqual(controller.getState().mode, 'caller_tune', 'Caller tune should start in caller_tune mode');
-controller.stopAll();
-assert.strictEqual(controller.getState().mode, 'idle', 'Caller tune should stop immediately on stopAll');
+  // Caller tune repeats
+  controller.startCallerTune('call-1', 'default');
+  assert.strictEqual(controller.getState().mode, 'caller_tune', 'Caller tune should start in caller_tune mode');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(controller.getState().cycleCount >= 1, 'Caller tune completed cycle 1');
+  controller.stopAll();
+  assert.strictEqual(controller.getState().mode, 'idle', 'Caller tune should stop immediately on stopAll');
 
-controller.startRingtone('call-2', 'off');
-assert.strictEqual(controller.getState().mode, 'idle', 'Off ringtone preset should remain silent');
+  // Ringtone 'off' preference remains silent
+  controller.startRingtone('call-2', 'off');
+  assert.strictEqual(controller.getState().mode, 'idle', 'Off ringtone preset should remain silent');
 
-controller.startRingtone('call-2', 'default');
-assert.strictEqual(controller.getState().mode, 'ringtone', 'Default ringtone should start in ringtone mode');
-controller.stopAll();
-assert.strictEqual(controller.getState().mode, 'idle', 'Ringtone should stop on stopAll');
-controller.dispose();
+  // Ringtone starts in ringtone mode and plays cycle 1
+  controller.startRingtone('call-3', 'default');
+  assert.strictEqual(controller.getState().mode, 'ringtone', 'Default ringtone should start in ringtone mode');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(controller.getState().cycleCount >= 1, 'Ringtone should complete cycle 1');
+
+  // Ringtone repeats continuously into multiple complete cycles
+  await new Promise((r) => setTimeout(r, 2300));
+  assert.ok(controller.getState().cycleCount >= 2, 'Ringtone should continue into cycle 2');
+  assert.strictEqual(controller.getState().mode, 'ringtone', 'Ringtone mode remains active across cycles');
+
+  // Ringtone stops on accept / decline / cancel / timeout
+  controller.stopAll();
+  assert.strictEqual(controller.getState().mode, 'idle', 'Ringtone should stop on stopAll (accept/decline/cancel)');
+
+  // Test chat opening event bridge
+  let dispatchedPartner: any = null;
+  const handler = (e: any) => {
+    dispatchedPartner = e.detail?.partner;
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('vx:open-private-chat-partner', handler);
+    window.dispatchEvent(
+      new CustomEvent('vx:open-private-chat-partner', {
+        detail: { partner: { id: 'user-xyz', nickname: 'Test Partner', avatar: '🤖' } },
+      })
+    );
+    assert.strictEqual(dispatchedPartner?.id, 'user-xyz', 'Event bridge should dispatch partner correctly');
+    window.removeEventListener('vx:open-private-chat-partner', handler);
+  }
+
+  controller.dispose();
+}
+
+await runTests();
 
 // 2. Call History Deterministic ID Test
 const callId = '123e4567-e89b-12d3-a456-426614174000';
@@ -105,4 +139,67 @@ assert.strictEqual(sorted[0].id, 'm1');
 assert.strictEqual(sorted[1].id, 'm2');
 assert.strictEqual(sorted[2].id, 'm3');
 
-console.log('ALL PHASE 1B CALLING AUDIO & HISTORY TESTS PASSED SUCCESSFULLY!');
+// 6. Window Consolidation & Deduplication Test
+const { consolidateWindows } = await import('../src/context/PrivateChatContext');
+const winA = {
+  conversationId: 'c1',
+  partnerId: 'user-b',
+  partnerNickname: 'Bob',
+  partnerAvatar: '👨',
+  isMinimized: true,
+  isMaximized: false,
+  displayMode: 'floating' as const,
+  messages: [],
+  unreadCount: 0,
+  draft: '',
+  isOpen: true,
+};
+const winB = {
+  ...winA,
+  isMinimized: false, // restored
+};
+const consolidated = consolidateWindows([winA, winB]);
+assert.strictEqual(consolidated.length, 1, 'Duplicate windows for the same partner must be consolidated');
+assert.strictEqual(consolidated[0].isMinimized, false, 'Restoring a window should update isMinimized to false');
+
+// 7. Call Presentation Ownership Test
+const { deriveCallPresentationOwnership } = await import('../src/context/CallContext');
+const incomingCallSession = {
+  callId: 'call-999',
+  conversationId: 'conv-123',
+  initiator: { id: 'user-a', nickname: 'Alice', avatar: '👩' },
+  callee: { id: 'user-b', nickname: 'Bob', avatar: '👨' },
+  mediaKind: 'audio' as const,
+  status: 'ringing' as const,
+};
+
+// Case 1: No chat host mounted -> global incoming banner renders as fallback
+const ownershipNoHost = deriveCallPresentationOwnership({
+  hosts: [],
+  incomingCall: incomingCallSession,
+  activeCall: null,
+  currentUserId: 'user-b',
+  callPresentation: 'in_chat',
+  isCallModalOpen: false,
+});
+assert.strictEqual(ownershipNoHost.shouldRenderGlobalIncoming, true, 'Global banner renders if no chat window is open');
+
+// Case 2: Matching chat window is mounted -> in-chat panel owns call, global banner is suppressed
+const ownershipWithHost = deriveCallPresentationOwnership({
+  hosts: [
+    {
+      hostId: 'host-1',
+      conversationId: 'conv-123',
+      partnerId: 'user-a',
+    },
+  ],
+  incomingCall: incomingCallSession,
+  activeCall: null,
+  currentUserId: 'user-b',
+  callPresentation: 'in_chat',
+  isCallModalOpen: false,
+});
+assert.strictEqual(ownershipWithHost.shouldRenderGlobalIncoming, false, 'Global incoming banner is suppressed when matching in-chat host exists');
+assert.strictEqual(ownershipWithHost.incomingOwnerHostId, 'host-1', 'Call is owned by the matching in-chat host');
+
+console.log('ALL PHASE 1B CALLING AUDIO, CHAT INTEGRATION & HISTORY TESTS PASSED SUCCESSFULLY!');

@@ -471,7 +471,9 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
       try {
         await audioCtx.resume();
       } catch {
-        setAutoplayBlocked(true);
+        if (cycleCount === 0) {
+          setAutoplayBlocked(true);
+        }
         return null;
       }
     }
@@ -481,7 +483,9 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
     }
 
     if (audioCtx.state === 'suspended') {
-      setAutoplayBlocked(true);
+      if (cycleCount === 0) {
+        setAutoplayBlocked(true);
+      }
       return null;
     }
 
@@ -506,7 +510,7 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
 
     for (const step of pattern.notes) {
       try {
-        const startAt = now + step.startSec;
+        const startAt = now + step.startSec + 0.025;
         const stopAt = startAt + step.durationSec + 0.05;
 
         const gainNode = ctx.createGain();
@@ -539,13 +543,11 @@ export function createCallAudioController(deps: CallAudioControllerDeps = {}) {
             } catch {
               // ignore
             }
-            if (!step.freq2) {
-              activeNodes.delete(gainNode);
-              try {
-                gainNode.disconnect?.();
-              } catch {
-                // ignore
-              }
+            activeNodes.delete(gainNode);
+            try {
+              gainNode.disconnect?.();
+            } catch {
+              // ignore
             }
           };
           osc.start?.(startAt);

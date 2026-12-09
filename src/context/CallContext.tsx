@@ -633,6 +633,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         callerName: incomingCall.initiator.nickname,
         mediaKind: incomingCall.mediaKind,
         language: languageRef.current,
+        onComplete: () => {
+          if (audioControllerRef.current) {
+            void audioControllerRef.current.unlockAudio();
+          }
+        },
       });
     }
   }, [
@@ -712,6 +717,20 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
       setIncomingCall(call);
+      if (call.initiator && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('vx:open-private-chat-partner', {
+            detail: {
+              partner: {
+                id: call.initiator.id,
+                nickname: call.initiator.nickname,
+                avatar: call.initiator.avatar,
+                isGuest: call.initiator.isGuest,
+              },
+            },
+          })
+        );
+      }
     });
 
     const unsubClearIncoming = webrtcService.onClearIncoming(() => {
@@ -976,8 +995,22 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsCallingInProgress(false);
 
       if (res.success && res.call) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('vx:open-private-chat-partner', {
+              detail: {
+                partner: {
+                  id: params.calleeId,
+                  nickname: params.calleeNickname,
+                  avatar: params.calleeAvatar,
+                  isGuest: params.partnerIsGuest,
+                },
+              },
+            })
+          );
+        }
         const nextPresentation: CallPresentationMode =
-          params.presentationMode === 'in_chat' ? 'in_chat' : 'fullscreen';
+          params.presentationMode === 'fullscreen' ? 'fullscreen' : 'in_chat';
         setCallPresentation(nextPresentation);
         autoOpenedCallIdRef.current = res.call.callId;
         setActiveCall(res.call);

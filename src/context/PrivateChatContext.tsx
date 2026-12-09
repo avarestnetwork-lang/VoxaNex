@@ -356,6 +356,20 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
     });
   }, [user.id]);
 
+  // Listen for call-initiated / incoming call chat popup events
+  useEffect(() => {
+    const handleOpenPartner = (e: Event) => {
+      const customEvent = e as CustomEvent<{ partner: { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean } }>;
+      if (customEvent.detail?.partner) {
+        void openChat(customEvent.detail.partner);
+      }
+    };
+    window.addEventListener('vx:open-private-chat-partner', handleOpenPartner as EventListener);
+    return () => {
+      window.removeEventListener('vx:open-private-chat-partner', handleOpenPartner as EventListener);
+    };
+  }, [openChat]);
+
   const closeChat = useCallback((conversationId: string) => {
     closedConversationIdsRef.current.add(conversationId);
     setOpenWindows((prev) =>
