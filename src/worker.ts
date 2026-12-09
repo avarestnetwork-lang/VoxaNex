@@ -122,6 +122,138 @@ interface GuestSession {
   expiresAt: number;
 }
 
+interface CachedMemberProfile {
+  nickname?: string;
+  avatarUrl?: string;
+  deletedAt?: string | null;
+  accountStatus?: string | null;
+  hasStandingFields: boolean;
+  hasProfileFields: boolean;
+}
+
+type AuthenticateRequestResult =
+  | {
+      verifiedUserId: string;
+      isGuestCaller: boolean;
+      guestSession?: GuestSession;
+      memberGender?: string;
+      memberCountry?: string;
+      memberShowCountry?: boolean;
+      memberAgeDeclarationAccepted?: boolean;
+      memberIs18Verified?: boolean;
+      cachedMemberProfile?: CachedMemberProfile;
+    }
+  | { errorResponse: Response };
+
+// Strictly request-scoped coalescing (garbage collected when Request finishes; zero cross-request caching)
+const requestAuthPromiseCache = new WeakMap<Request, Map<string, Promise<AuthenticateRequestResult>>>();
+
+const workerRouteTelemetry = {
+  startedAt: new Date().toISOString(),
+  totalRequests: 0,
+  categories: {
+    chatRooms: 0,
+    chatDm: 0,
+    sseStreams: 0,
+    webrtc: 0,
+    broadcast: 0,
+    videosPublic: 0,
+    videosAuthOrWrite: 0,
+    media: 0,
+    authAndGuest: 0,
+    admin: 0,
+    sitemaps: 0,
+    staticAssets: 0,
+    otherApi: 0,
+  },
+  cacheHits: {
+    sitemaps: 0,
+    videosPublic: 0,
+  },
+};
+
+const PUBLIC_VIDEO_CACHEABLE_PATHS = new Set([
+  '/api/videos',
+  '/api/videos/settings',
+  '/api/videos/categories',
+  '/api/videos/tags',
+  '/api/videos/creators',
+  '/api/videos/ad-settings',
+]);
+
+function recordWorkerRouteCategory(method: string, pathname: string): void {
+  workerRouteTelemetry.totalRequests += 1;
+  const clean = pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+  if (clean === '/sitemap.xml' || clean === '/sitemap-videos.xml') {
+    workerRouteTelemetry.categories.sitemaps += 1;
+    return;
+  }
+  if (clean !== '/api' && !clean.startsWith('/api/')) {
+    workerRouteTelemetry.categories.staticAssets += 1;
+    return;
+  }
+  if (
+    /^\/api\/chat\/(?:rooms|conversations|user)\/[^/]+\/events$/.test(clean) ||
+    /^\/api\/webrtc\/events\/[^/]+$/.test(clean)
+  ) {
+    workerRouteTelemetry.categories.sseStreams += 1;
+    return;
+  }
+  if (clean.startsWith('/api/chat/rooms')) {
+    workerRouteTelemetry.categories.chatRooms += 1;
+    return;
+  }
+  if (clean.startsWith('/api/chat/conversations') || clean.startsWith('/api/chat/user')) {
+    workerRouteTelemetry.categories.chatDm += 1;
+    return;
+  }
+  if (clean.startsWith('/api/webrtc')) {
+    workerRouteTelemetry.categories.webrtc += 1;
+    return;
+  }
+  if (clean.startsWith('/api/broadcast')) {
+    workerRouteTelemetry.categories.broadcast += 1;
+    return;
+  }
+  if (clean === '/api/videos' || clean.startsWith('/api/videos/')) {
+    if (method === 'GET' && PUBLIC_VIDEO_CACHEABLE_PATHS.has(clean)) {
+      workerRouteTelemetry.categories.videosPublic += 1;
+    } else {
+      workerRouteTelemetry.categories.videosAuthOrWrite += 1;
+    }
+    return;
+  }
+  if (clean.startsWith('/api/media') || clean.startsWith('/api/profile/avatar')) {
+    workerRouteTelemetry.categories.media += 1;
+    return;
+  }
+  if (clean === '/api/admin' || clean.startsWith('/api/admin/')) {
+    workerRouteTelemetry.categories.admin += 1;
+    return;
+  }
+  if (
+    clean.startsWith('/api/guest') ||
+    clean.startsWith('/api/auth') ||
+    clean.startsWith('/api/connections') ||
+    clean.startsWith('/api/profiles') ||
+    clean.startsWith('/api/profile')
+  ) {
+    workerRouteTelemetry.categories.authAndGuest += 1;
+    return;
+  }
+  workerRouteTelemetry.categories.otherApi += 1;
+}
+
+function getWorkerTelemetrySnapshot() {
+  return {
+    startedAt: workerRouteTelemetry.startedAt,
+    uptimeSeconds: Math.max(0, Math.round((Date.now() - Date.parse(workerRouteTelemetry.startedAt)) / 1000)),
+    totalRequests: workerRouteTelemetry.totalRequests,
+    categories: { ...workerRouteTelemetry.categories },
+    cacheHits: { ...workerRouteTelemetry.cacheHits },
+  };
+}
+
 const ADULT_ROOM_IDENTIFIERS = new Set<string>(
   ROOMS_CONFIG.filter((r) => r.is18Plus).flatMap((r) => [
     r.slug.toLowerCase(),
@@ -820,7 +952,7 @@ async function authenticateRequest(
   supabaseClient?: any,
   env?: any,
   bodyToken?: string
-): Promise<{ verifiedUserId: string; isGuestCaller: boolean; guestSession?: GuestSession; memberGender?: string; memberCountry?: string; memberShowCountry?: boolean; memberAgeDeclarationAccepted?: boolean; memberIs18Verified?: boolean } | { errorResponse: Response }> {
+): Promise<AuthenticateRequestResult> {
   const authHeader = request.headers.get('Authorization');
   const bearerToken = authHeader && authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
@@ -830,168 +962,227 @@ async function authenticateRequest(
   const memberJwt = bearerToken && !bearerToken.startsWith('vx_gst_') ? bearerToken : null;
   const effectiveBodyToken = bodyToken && bodyToken.startsWith('vx_gst_') ? bodyToken : null;
 
-  // Registered member priority
-  if (memberJwt) {
-    if (!dbEnv.supabaseUrl && !guestSecretInfo.isDevFallback) {
+  const reqCacheKey = memberJwt
+    ? `member:${memberJwt}`
+    : `${headerGuestToken || ''}|${effectiveBodyToken || ''}`;
+  let perReqMap = requestAuthPromiseCache.get(request);
+  if (!perReqMap) {
+    perReqMap = new Map();
+    requestAuthPromiseCache.set(request, perReqMap);
+  }
+  const existingAuthPromise = perReqMap.get(reqCacheKey);
+  if (existingAuthPromise) {
+    const cachedRes = await existingAuthPromise;
+    return 'errorResponse' in cachedRes
+      ? { errorResponse: cachedRes.errorResponse.clone() }
+      : cachedRes;
+  }
+
+  const computePromise = (async (): Promise<AuthenticateRequestResult> => {
+    // Registered member priority
+    if (memberJwt) {
+      if (!dbEnv.supabaseUrl && !guestSecretInfo.isDevFallback) {
+        return {
+          errorResponse: jsonResponse({
+            success: false,
+            error: 'Server configuration error: Database bindings missing in production.',
+          }, 503)
+        };
+      }
+
+      let verifiedUserId: string | null = null;
+      let verifiedMemberGender: string | undefined;
+      let verifiedMemberCountry: string | undefined;
+      let verifiedMemberShowCountry = true;
+      let memberAgeDeclarationAccepted = false;
+      let memberIs18Verified = false;
+      let cachedMemberProfile: CachedMemberProfile | undefined;
+
+      if (dbEnv.supabaseUrl) {
+        try {
+          const userRes = await fetch(`${dbEnv.supabaseUrl}/auth/v1/user`, {
+            headers: {
+              'apikey': dbEnv.supabaseAnonKey || dbEnv.supabaseServiceKey || '',
+              'Authorization': `Bearer ${memberJwt}`,
+            },
+          });
+          if (userRes.ok) {
+            const userData: any = await userRes.json();
+            if (userData && userData.id) {
+              verifiedUserId = userData.id;
+              verifiedMemberGender = normalizeVerifiedGender(userData?.user_metadata?.gender);
+              verifiedMemberCountry = normalizeCountryCode(userData?.user_metadata?.country);
+              verifiedMemberShowCountry =
+                userData?.user_metadata?.showCountry !== false &&
+                userData?.user_metadata?.show_country !== false;
+              memberAgeDeclarationAccepted = Boolean(
+                userData?.user_metadata?.ageDeclarationAccepted === true ||
+                userData?.user_metadata?.age_declaration_accepted === true
+              );
+              // SECURITY: Never trust mutable user_metadata for trusted third-party 18+ verification.
+              // memberIs18Verified MUST come strictly from PostgreSQL profiles.is_18_verified.
+              memberIs18Verified = false;
+            }
+          }
+
+          if (verifiedUserId) {
+            try {
+              const profHeaders = {
+                'apikey': dbEnv.supabaseServiceKey || dbEnv.supabaseAnonKey || '',
+                'Authorization': `Bearer ${dbEnv.supabaseServiceKey || dbEnv.supabaseAnonKey || ''}`,
+              };
+              let profRes = await fetch(
+                `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=is_18_verified,nickname,avatar_url,deleted_at,account_status`,
+                { headers: profHeaders }
+              );
+              if (!profRes.ok) {
+                const errText = await profRes.clone().text().catch(() => '');
+                if (
+                  isMissingColumnError(profRes.status, errText, 'account_status') ||
+                  isMissingColumnError(profRes.status, errText, 'deleted_at') ||
+                  isMissingColumnError(profRes.status, errText, 'nickname') ||
+                  isMissingColumnError(profRes.status, errText, 'avatar_url')
+                ) {
+                  profRes = await fetch(
+                    `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=is_18_verified`,
+                    { headers: profHeaders }
+                  );
+                }
+              }
+              if (profRes.ok) {
+                const rows: any = await profRes.json().catch(() => []);
+                if (Array.isArray(rows) && rows.length > 0) {
+                  const row = rows[0] || {};
+                  memberIs18Verified = Boolean(row.is_18_verified === true);
+                  const hasStandingFields = 'deleted_at' in row || 'account_status' in row;
+                  const hasProfileFields = 'nickname' in row || 'avatar_url' in row;
+                  if (hasStandingFields || hasProfileFields) {
+                    cachedMemberProfile = {
+                      nickname: typeof row.nickname === 'string' && row.nickname ? row.nickname : undefined,
+                      avatarUrl: typeof row.avatar_url === 'string' && row.avatar_url ? row.avatar_url : undefined,
+                      deletedAt: row.deleted_at ?? null,
+                      accountStatus: row.account_status ?? null,
+                      hasStandingFields,
+                      hasProfileFields,
+                    };
+                  }
+                }
+              }
+            } catch {
+              // Leave memberIs18Verified = false (fail closed)
+            }
+          }
+        } catch (err) {
+          console.warn('[Worker] Supabase member verification fetch exception:', err);
+        }
+      }
+
+      if (!verifiedUserId && supabaseClient) {
+        try {
+          const { data: userData, error: userErr } = await supabaseClient.auth.getUser(memberJwt);
+          if (!userErr && userData?.user?.id) {
+            verifiedUserId = userData.user.id;
+            verifiedMemberGender = normalizeVerifiedGender(userData.user?.user_metadata?.gender);
+            verifiedMemberCountry = normalizeCountryCode(userData.user?.user_metadata?.country);
+            verifiedMemberShowCountry =
+              userData.user?.user_metadata?.showCountry !== false &&
+              userData.user?.user_metadata?.show_country !== false;
+            memberAgeDeclarationAccepted = Boolean(
+              userData.user?.user_metadata?.ageDeclarationAccepted === true ||
+              userData.user?.user_metadata?.age_declaration_accepted === true
+            );
+            memberIs18Verified = false;
+          }
+          if (verifiedUserId && typeof supabaseClient.from === 'function') {
+            const { data: profData } = await supabaseClient.from('profiles').select('is_18_verified').eq('id', verifiedUserId).single();
+            if (profData) {
+              memberIs18Verified = Boolean(profData.is_18_verified === true);
+            }
+          }
+        } catch {
+          // Leave memberIs18Verified = false (fail closed)
+        }
+      }
+
+      if (verifiedUserId) {
+        return {
+          verifiedUserId,
+          isGuestCaller: false,
+          memberGender: verifiedMemberGender,
+          memberCountry: verifiedMemberCountry,
+          memberShowCountry: verifiedMemberShowCountry,
+          memberAgeDeclarationAccepted,
+          memberIs18Verified,
+          cachedMemberProfile,
+        };
+      }
+
+      // If a member JWT was provided but could not be verified, reject immediately.
+      // Do not fallback to guest authentication to prevent silent downgrades.
       return {
         errorResponse: jsonResponse({
           success: false,
-          error: 'Server configuration error: Database bindings missing in production.',
-        }, 503)
+          error: 'Unauthorized: Invalid or expired member authentication token.',
+        }, 401)
       };
     }
 
-    let verifiedUserId: string | null = null;
-    let verifiedMemberGender: string | undefined;
-    let verifiedMemberCountry: string | undefined;
-    let verifiedMemberShowCountry = true;
-    let memberAgeDeclarationAccepted = false;
-    let memberIs18Verified = false;
+    // Guest token handling
+    const finalGuestToken = headerGuestToken || effectiveBodyToken;
 
-    if (dbEnv.supabaseUrl) {
-      try {
-        const userRes = await fetch(`${dbEnv.supabaseUrl}/auth/v1/user`, {
-          headers: {
-            'apikey': dbEnv.supabaseAnonKey || dbEnv.supabaseServiceKey || '',
-            'Authorization': `Bearer ${memberJwt}`,
-          },
-        });
-        if (userRes.ok) {
-          const userData: any = await userRes.json();
-          if (userData && userData.id) {
-            verifiedUserId = userData.id;
-            verifiedMemberGender = normalizeVerifiedGender(userData?.user_metadata?.gender);
-            verifiedMemberCountry = normalizeCountryCode(userData?.user_metadata?.country);
-            verifiedMemberShowCountry =
-              userData?.user_metadata?.showCountry !== false &&
-              userData?.user_metadata?.show_country !== false;
-            memberAgeDeclarationAccepted = Boolean(
-              userData?.user_metadata?.ageDeclarationAccepted === true ||
-              userData?.user_metadata?.age_declaration_accepted === true
-            );
-            // SECURITY: Never trust mutable user_metadata for trusted third-party 18+ verification.
-            // memberIs18Verified MUST come strictly from PostgreSQL profiles.is_18_verified.
-            memberIs18Verified = false;
-          }
-        }
-
-        if (verifiedUserId) {
-          try {
-            const profRes = await fetch(
-              `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=is_18_verified`,
-              {
-                headers: {
-                  'apikey': dbEnv.supabaseServiceKey || dbEnv.supabaseAnonKey || '',
-                  'Authorization': `Bearer ${dbEnv.supabaseServiceKey || dbEnv.supabaseAnonKey || ''}`,
-                },
-              }
-            );
-            if (profRes.ok) {
-              const rows: any = await profRes.json().catch(() => []);
-              if (Array.isArray(rows) && rows.length > 0) {
-                memberIs18Verified = Boolean(rows[0].is_18_verified === true);
-              }
-            }
-          } catch {
-            // Leave memberIs18Verified = false (fail closed)
-          }
-        }
-      } catch (err) {
-        console.warn('[Worker] Supabase member verification fetch exception:', err);
+    if (finalGuestToken) {
+      // If both exist, they must match
+      if (headerGuestToken && effectiveBodyToken && headerGuestToken !== effectiveBodyToken) {
+        return {
+          errorResponse: jsonResponse({
+            success: false,
+            error: 'Conflicting guest authentication tokens in header and body.',
+          }, 400)
+        };
       }
-    }
 
-    if (!verifiedUserId && supabaseClient) {
-      try {
-        const { data: userData, error: userErr } = await supabaseClient.auth.getUser(memberJwt);
-        if (!userErr && userData?.user?.id) {
-          verifiedUserId = userData.user.id;
-          verifiedMemberGender = normalizeVerifiedGender(userData.user?.user_metadata?.gender);
-          verifiedMemberCountry = normalizeCountryCode(userData.user?.user_metadata?.country);
-          verifiedMemberShowCountry =
-            userData.user?.user_metadata?.showCountry !== false &&
-            userData.user?.user_metadata?.show_country !== false;
-          memberAgeDeclarationAccepted = Boolean(
-            userData.user?.user_metadata?.ageDeclarationAccepted === true ||
-            userData.user?.user_metadata?.age_declaration_accepted === true
-          );
-          memberIs18Verified = false;
-        }
-        if (verifiedUserId && typeof supabaseClient.from === 'function') {
-          const { data: profData } = await supabaseClient.from('profiles').select('is_18_verified').eq('id', verifiedUserId).single();
-          if (profData) {
-            memberIs18Verified = Boolean(profData.is_18_verified === true);
-          }
-        }
-      } catch {
-        // Leave memberIs18Verified = false (fail closed)
+      const authCheck = await verifyGuestToken(finalGuestToken, guestSecretInfo, dbEnv);
+      if (!authCheck.valid || !authCheck.session) {
+        const status = (authCheck as any).isConfigError ? 503 : 401;
+        return {
+          errorResponse: jsonResponse({
+            success: false,
+            error: (authCheck as any).isConfigError
+              ? authCheck.reason
+              : `Unauthorized: ${authCheck.reason || 'Invalid or expired guest session token.'}`,
+          }, status)
+        };
       }
+      return { verifiedUserId: authCheck.session.id, isGuestCaller: true, guestSession: authCheck.session };
     }
 
-    if (verifiedUserId) {
-      return {
-        verifiedUserId,
-        isGuestCaller: false,
-        memberGender: verifiedMemberGender,
-        memberCountry: verifiedMemberCountry,
-        memberShowCountry: verifiedMemberShowCountry,
-        memberAgeDeclarationAccepted,
-        memberIs18Verified,
-      };
-    }
-    
-    // If a member JWT was provided but could not be verified, reject immediately.
-    // Do not fallback to guest authentication to prevent silent downgrades.
     return {
       errorResponse: jsonResponse({
         success: false,
-        error: 'Unauthorized: Invalid or expired member authentication token.',
+        error: 'Unauthorized: Authentication required.',
       }, 401)
     };
-  }
+  })();
 
-  // Guest token handling
-  const finalGuestToken = headerGuestToken || effectiveBodyToken;
-
-  if (finalGuestToken) {
-    // If both exist, they must match
-    if (headerGuestToken && effectiveBodyToken && headerGuestToken !== effectiveBodyToken) {
-      return {
-        errorResponse: jsonResponse({
-          success: false,
-          error: 'Conflicting guest authentication tokens in header and body.',
-        }, 400)
-      };
-    }
-
-    const authCheck = await verifyGuestToken(finalGuestToken, guestSecretInfo, dbEnv);
-    if (!authCheck.valid || !authCheck.session) {
-      const status = (authCheck as any).isConfigError ? 503 : 401;
-      return {
-        errorResponse: jsonResponse({
-          success: false,
-          error: (authCheck as any).isConfigError
-            ? authCheck.reason
-            : `Unauthorized: ${authCheck.reason || 'Invalid or expired guest session token.'}`,
-        }, status)
-      };
-    }
-    return { verifiedUserId: authCheck.session.id, isGuestCaller: true, guestSession: authCheck.session };
-  }
-
-  return {
-    errorResponse: jsonResponse({
-      success: false,
-      error: 'Unauthorized: Authentication required.',
-    }, 401)
-  };
+  perReqMap.set(reqCacheKey, computePromise);
+  const resolved = await computePromise;
+  return 'errorResponse' in resolved
+    ? { errorResponse: resolved.errorResponse.clone() }
+    : resolved;
 }
 
 async function fetchMemberProfile(
   userId: string,
-  dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string }
+  dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string },
+  cachedProfile?: CachedMemberProfile
 ): Promise<{ nickname: string; avatar: string }> {
   const fallback = { nickname: 'User', avatar: '👤' };
+  if (cachedProfile?.hasProfileFields) {
+    return {
+      nickname: cachedProfile.nickname || fallback.nickname,
+      avatar: cachedProfile.avatarUrl || fallback.avatar,
+    };
+  }
   if (!dbEnv.supabaseUrl || !dbEnv.supabaseServiceKey) return fallback;
   try {
     const res = await fetch(`${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=nickname,avatar_url`, {
@@ -1115,7 +1306,8 @@ async function enforceActiveAccountStanding(
   verifiedUserId: string,
   isGuestCaller: boolean,
   dbEnv: { supabaseUrl?: string; supabaseServiceKey?: string },
-  scope: 'all' | 'rooms' | 'direct_messages' | 'matching' | 'calls' = 'all'
+  scope: 'all' | 'rooms' | 'direct_messages' | 'matching' | 'calls' = 'all',
+  cachedProfile?: CachedMemberProfile
 ): Promise<Response | null> {
   if (!dbEnv.supabaseUrl || !dbEnv.supabaseServiceKey || !verifiedUserId) {
     return null;
@@ -1128,48 +1320,71 @@ async function enforceActiveAccountStanding(
 
   // 1. Registered members: check soft deactivation (deleted_at) and account_status
   if (!isGuestCaller) {
-    try {
-      let profRes = await fetch(
-        `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=id,deleted_at,account_status`,
-        { headers: serviceHeaders }
-      );
-      if (!profRes.ok) {
-        const errText = await profRes.text().catch(() => '');
-        if (isMissingColumnError(profRes.status, errText, 'account_status')) {
-          profRes = await fetch(
-            `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=id,deleted_at`,
-            { headers: serviceHeaders }
-          );
-        }
+    if (cachedProfile?.hasStandingFields) {
+      if (cachedProfile.deletedAt || cachedProfile.accountStatus === 'deactivated') {
+        return jsonResponse(
+          {
+            success: false,
+            code: 'ACCOUNT_DEACTIVATED',
+            error: 'Forbidden: Account has been deactivated.',
+          },
+          403
+        );
       }
-      if (profRes.ok) {
-        const rows: any = await profRes.json().catch(() => []);
-        if (Array.isArray(rows) && rows.length === 1) {
-          const prof = rows[0];
-          if (prof?.deleted_at || prof?.account_status === 'deactivated') {
-            return jsonResponse(
-              {
-                success: false,
-                code: 'ACCOUNT_DEACTIVATED',
-                error: 'Forbidden: Account has been deactivated.',
-              },
-              403
-            );
-          }
-          if (prof?.account_status === 'banned') {
-            return jsonResponse(
-              {
-                success: false,
-                code: 'ACCOUNT_BANNED',
-                error: 'Forbidden: Account is permanently banned.',
-              },
-              403
+      if (cachedProfile.accountStatus === 'banned') {
+        return jsonResponse(
+          {
+            success: false,
+            code: 'ACCOUNT_BANNED',
+            error: 'Forbidden: Account is permanently banned.',
+          },
+          403
+        );
+      }
+    } else {
+      try {
+        let profRes = await fetch(
+          `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=id,deleted_at,account_status`,
+          { headers: serviceHeaders }
+        );
+        if (!profRes.ok) {
+          const errText = await profRes.text().catch(() => '');
+          if (isMissingColumnError(profRes.status, errText, 'account_status')) {
+            profRes = await fetch(
+              `${dbEnv.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(verifiedUserId)}&select=id,deleted_at`,
+              { headers: serviceHeaders }
             );
           }
         }
+        if (profRes.ok) {
+          const rows: any = await profRes.json().catch(() => []);
+          if (Array.isArray(rows) && rows.length === 1) {
+            const prof = rows[0];
+            if (prof?.deleted_at || prof?.account_status === 'deactivated') {
+              return jsonResponse(
+                {
+                  success: false,
+                  code: 'ACCOUNT_DEACTIVATED',
+                  error: 'Forbidden: Account has been deactivated.',
+                },
+                403
+              );
+            }
+            if (prof?.account_status === 'banned') {
+              return jsonResponse(
+                {
+                  success: false,
+                  code: 'ACCOUNT_BANNED',
+                  error: 'Forbidden: Account is permanently banned.',
+                },
+                403
+              );
+            }
+          }
+        }
+      } catch {
+        // Non-fatal in minimal test mocks
       }
-    } catch {
-      // Non-fatal in minimal test mocks
     }
   }
 
@@ -2102,6 +2317,7 @@ function sanitizeIceServers(candidate: any): any[] {
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx: any): Promise<Response> {
     const url = new URL(request.url);
+    recordWorkerRouteCategory(request.method, url.pathname);
 
     const isApiRoute = url.pathname === '/api' || url.pathname.startsWith('/api/');
 
@@ -2121,10 +2337,18 @@ export default {
     ) {
       const baseSupabaseUrl = normalizeSupabaseBaseUrl(env?.SUPABASE_URL || env?.VITE_SUPABASE_URL || '');
       const supabaseServiceKey = normalizeCredentialValue(env?.SUPABASE_SERVICE_ROLE_KEY);
-      const sitemapRes = await handleDynamicSitemapRequest(url.pathname, {
-        baseSupabaseUrl,
-        supabaseServiceKey,
-      });
+      const sitemapRes = await handleDynamicSitemapRequest(
+        url.pathname,
+        {
+          baseSupabaseUrl,
+          supabaseServiceKey,
+          onCacheHit: () => {
+            workerRouteTelemetry.cacheHits.sitemaps += 1;
+          },
+        },
+        request,
+        ctx
+      );
       if (sitemapRes) return sitemapRes;
     }
 
@@ -2822,6 +3046,7 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             reason,
           });
         },
+        getEdgeTelemetrySnapshot: () => getWorkerTelemetrySnapshot(),
       });
       if (governanceRes) {
         return governanceRes;
@@ -3635,7 +3860,8 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         authResult.verifiedUserId,
         authResult.isGuestCaller,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (uploadStandingBlock) return uploadStandingBlock;
 
@@ -4352,27 +4578,39 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
     // -------------------------------------------------------------------------
     // VIDEO PLATFORM API ENDPOINTS (Supabase + Private R2 Fail-Closed)
     // -------------------------------------------------------------------------
+    let videoReqCachedProfile: { userId: string; profile?: CachedMemberProfile } | null = null;
     const videoRouteResponse = await handlePublicVideoPlatformRoute(request, url, {
       baseSupabaseUrl,
       supabaseServiceKey,
       supabaseAnonKey,
       isDevMode: isRecognizedDevMode(env),
       env,
-      authenticateRequest: (req, u) =>
-        authenticateRequest(
+      execCtx: ctx,
+      onPublicCacheHit: (bucket) => {
+        if (bucket === 'sitemaps') workerRouteTelemetry.cacheHits.sitemaps += 1;
+        else workerRouteTelemetry.cacheHits.videosPublic += 1;
+      },
+      authenticateRequest: async (req, u) => {
+        const res = await authenticateRequest(
           req,
           u,
           guestSecretInfo,
           { supabaseUrl: baseSupabaseUrl, supabaseServiceKey, supabaseAnonKey },
           supabaseClient,
           env
-        ),
+        );
+        if (!('errorResponse' in res)) {
+          videoReqCachedProfile = { userId: res.verifiedUserId, profile: res.cachedMemberProfile };
+        }
+        return res;
+      },
       enforceActiveAccountStanding: (uid, isGuest, scope) =>
         enforceActiveAccountStanding(
           uid,
           isGuest,
           { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-          scope
+          scope,
+          videoReqCachedProfile?.userId === uid ? videoReqCachedProfile.profile : undefined
         ),
       isAuthorizedForAdultRoom,
       checkAdminCookieOrHeader: async (req) => {
@@ -4764,7 +5002,8 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             verifiedUserId,
             isGuestCaller,
             { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-            'rooms'
+            'rooms',
+            authResult.cachedMemberProfile
           );
           if (roomStandingBlock) return roomStandingBlock;
 
@@ -4807,7 +5046,11 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             verifiedNickname = guestSession.nickname;
             verifiedAvatar = guestSession.avatar;
           } else {
-            const profile = await fetchMemberProfile(verifiedUserId, { supabaseUrl: baseSupabaseUrl, supabaseServiceKey });
+            const profile = await fetchMemberProfile(
+              verifiedUserId,
+              { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+              authResult.cachedMemberProfile
+            );
             verifiedNickname = profile.nickname;
             verifiedAvatar = profile.avatar;
           }
@@ -4997,10 +5240,14 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
             verifiedGender = normalizeVerifiedGender(authResult.guestSession.gender);
             verifiedCountry = normalizeCountryCode(authResult.guestSession.country);
           } else {
-            const profile = await fetchMemberProfile(authResult.verifiedUserId, {
-              supabaseUrl: baseSupabaseUrl,
-              supabaseServiceKey,
-            });
+            const profile = await fetchMemberProfile(
+              authResult.verifiedUserId,
+              {
+                supabaseUrl: baseSupabaseUrl,
+                supabaseServiceKey,
+              },
+              authResult.cachedMemberProfile
+            );
             verifiedNickname = profile.nickname;
             verifiedAvatar = profile.avatar;
             verifiedGender = authResult.memberGender; // Authoritative Supabase user_metadata gender; undefined if unavailable (never fabricated)
@@ -5114,10 +5361,14 @@ async function handleApiFetch(request: Request, url: URL, env: WorkerEnv, ctx: a
         if (authResult.isGuestCaller && authResult.guestSession) {
           verifiedNickname = authResult.guestSession.nickname || 'Guest';
         } else {
-          const profile = await fetchMemberProfile(authResult.verifiedUserId, {
-            supabaseUrl: baseSupabaseUrl,
-            supabaseServiceKey,
-          });
+          const profile = await fetchMemberProfile(
+            authResult.verifiedUserId,
+            {
+              supabaseUrl: baseSupabaseUrl,
+              supabaseServiceKey,
+            },
+            authResult.cachedMemberProfile
+          );
           verifiedNickname = profile.nickname;
         }
 
@@ -6204,7 +6455,8 @@ async function authorizeConversationAccess(
             verifiedUserId,
             isGuestCaller,
             { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-            'direct_messages'
+            'direct_messages',
+            authResult.cachedMemberProfile
           );
           if (dmStandingBlock) return dmStandingBlock;
 
@@ -6267,7 +6519,11 @@ async function authorizeConversationAccess(
             verifiedNickname = guestSession.nickname;
             verifiedAvatar = guestSession.avatar;
           } else {
-            const profile = await fetchMemberProfile(verifiedUserId, { supabaseUrl: baseSupabaseUrl, supabaseServiceKey });
+            const profile = await fetchMemberProfile(
+              verifiedUserId,
+              { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
+              authResult.cachedMemberProfile
+            );
             verifiedNickname = profile.nickname;
             verifiedAvatar = profile.avatar;
           }
@@ -6438,10 +6694,14 @@ async function authorizeConversationAccess(
         if (isGuestCaller && guestSession) {
           verifiedNickname = guestSession.nickname || 'Guest';
         } else {
-          const profile = await fetchMemberProfile(verifiedUserId, {
-            supabaseUrl: baseSupabaseUrl,
-            supabaseServiceKey,
-          });
+          const profile = await fetchMemberProfile(
+            verifiedUserId,
+            {
+              supabaseUrl: baseSupabaseUrl,
+              supabaseServiceKey,
+            },
+            authResult.cachedMemberProfile
+          );
           verifiedNickname = profile.nickname || 'User';
         }
 
@@ -7237,7 +7497,8 @@ async function authorizeConversationAccess(
         authResult.verifiedUserId,
         authResult.isGuestCaller,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (standingBlock) return standingBlock;
 
@@ -7500,10 +7761,14 @@ async function authorizeConversationAccess(
       }
 
       // Authoritative profile fetch
-      const profile = await fetchMemberProfile(authResult.verifiedUserId, {
-        supabaseUrl: baseSupabaseUrl,
-        supabaseServiceKey,
-      });
+      const profile = await fetchMemberProfile(
+        authResult.verifiedUserId,
+        {
+          supabaseUrl: baseSupabaseUrl,
+          supabaseServiceKey,
+        },
+        authResult.cachedMemberProfile
+      );
 
       return jsonResponse({
         success: true,
@@ -7545,7 +7810,8 @@ async function authorizeConversationAccess(
         authResult.verifiedUserId,
         false,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (profileStandingBlock) return profileStandingBlock;
 
@@ -8897,7 +9163,8 @@ async function authorizeConversationAccess(
         authResult.verifiedUserId,
         false,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (bcastStandingBlock) return bcastStandingBlock;
 
@@ -8936,10 +9203,14 @@ async function authorizeConversationAccess(
         }
         const sfuSessionId = sessionRes.sessionId;
 
-        const broadcasterProfile = await fetchMemberProfile(authResult.verifiedUserId, {
-          supabaseUrl: baseSupabaseUrl,
-          supabaseServiceKey,
-        });
+        const broadcasterProfile = await fetchMemberProfile(
+          authResult.verifiedUserId,
+          {
+            supabaseUrl: baseSupabaseUrl,
+            supabaseServiceKey,
+          },
+          authResult.cachedMemberProfile
+        );
 
         const isLocalVideo = sourceType === 'local_video';
         const cleanFileName =
@@ -9841,7 +10112,8 @@ async function authorizeConversationAccess(
         authResult.verifiedUserId,
         false,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (standingBlock) return standingBlock;
 
@@ -9903,7 +10175,8 @@ async function authorizeConversationAccess(
         authResult.verifiedUserId,
         false,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (standingBlock) return standingBlock;
 
@@ -9958,7 +10231,8 @@ async function authorizeConversationAccess(
         authResult.verifiedUserId,
         false,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (standingBlock) return standingBlock;
 
@@ -10032,7 +10306,8 @@ async function authorizeConversationAccess(
         authResult.verifiedUserId,
         false,
         { supabaseUrl: baseSupabaseUrl, supabaseServiceKey },
-        'all'
+        'all',
+        authResult.cachedMemberProfile
       );
       if (standingBlock) return standingBlock;
 

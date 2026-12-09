@@ -20,6 +20,8 @@ export class WebRTCService {
   private processedLifecycleEvents = new Set<string>();
   private terminalCallIds = new Set<string>();
   private inFlightCallHydrations = new Set<string>();
+  private syncActiveCallInFlight = new Map<string, Promise<void>>();
+  private lastAutoSyncAtByUser = new Map<string, number>();
   private recoveryTimer: ReturnType<typeof setInterval> | null = null;
   private ringTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private activeUserId: string | null = null;
@@ -182,19 +184,36 @@ export class WebRTCService {
     }
   }
 
+  private triggerAutoSync(userId: string) {
+    if (!userId) return;
+    const now = Date.now();
+    const lastAt = this.lastAutoSyncAtByUser.get(userId) || 0;
+    if (now - lastAt < 2500) {
+      return;
+    }
+    this.lastAutoSyncAtByUser.set(userId, now);
+    void this.syncActiveCall(userId);
+  }
+
   /**
    * Recover any active/ringing call across isolate reconnects, reloads, or missed events
    */
   public async syncActiveCall(userId: string): Promise<void> {
     if (!userId) return;
-    try {
-      const headers = await this.getAuthHeaders();
-      const res = await fetch('/api/webrtc/call/active', { headers });
-      if (!res.ok) return;
-      const data = (await res.json()) as { success?: boolean; call?: CallSessionData | null };
-      if (!data?.success) return;
+    const existing = this.syncActiveCallInFlight.get(userId);
+    if (existing) {
+      return existing;
+    }
 
-      const serverCall = data.call || null;
+    const syncPromise = (async () => {
+      try {
+        const headers = await this.getAuthHeaders();
+        const res = await fetch('/api/webrtc/call/active', { headers });
+        if (!res.ok) return;
+        const data = (await res.json()) as { success?: boolean; call?: CallSessionData | null };
+        if (!data?.success) return;
+
+        const serverCall = data.call || null;
 
       if (!serverCall) {
         // Check whether local active/ringing call ended, rejected, or timed out on another isolate
@@ -287,10 +306,16 @@ export class WebRTCService {
           this.onCallStatusCallbacks.forEach((cb) => cb(serverCall));
         }
         await this.syncCallSignals(serverCall.callId);
+        }
+      } catch {
+        // Ignore transient network recovery errors
+      } finally {
+        this.syncActiveCallInFlight.delete(userId);
       }
-    } catch {
-      // Ignore transient network recovery errors
-    }
+    })();
+
+    this.syncActiveCallInFlight.set(userId, syncPromise);
+    return syncPromise;
   }
 
   private handleIncomingEvent = (eventName: string, dataObj: any, userId: string) => {
@@ -298,7 +323,7 @@ export class WebRTCService {
       if (!dataObj || typeof dataObj !== 'object') return;
 
       if (eventName === 'connected') {
-        void this.syncActiveCall(userId);
+        this.triggerAutoSync(userId);
         return;
       }
 
@@ -532,7 +557,7 @@ export class WebRTCService {
         },
         (status) => {
           if (status === 'SUBSCRIBED') {
-            void this.syncActiveCall(userId);
+            this.triggerAutoSync(userId);
           }
         }
       );
@@ -542,7 +567,7 @@ export class WebRTCService {
     }
 
     // 3. Initial active-call sync for reload / reconnect recovery
-    void this.syncActiveCall(userId);
+    this.triggerAutoSync(userId);
 
     return () => {
       if (this.customSseCleanup === cleanupSse) {

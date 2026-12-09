@@ -1268,11 +1268,19 @@ export const PublicChatPage: React.FC = () => {
     });
   }, [user?.id, user?.isGuest]);
 
-  // Hydrate Participants -> Private tab with persisted conversations on mount / identity change / Private tab focus
+  const initialDirectConvsUserIdRef = useRef<string | null>(null);
+  const lastDirectConvsLoadAtRef = useRef<number>(0);
+
+  // Hydrate Participants -> Private tab with persisted conversations on mount / identity change / explicit Private tab focus
   useEffect(() => {
     if (!user?.id || user.isGuest) return;
+    const isFirstForUser = initialDirectConvsUserIdRef.current !== user.id;
+    const isPrivateTabFocus = sidebarTab === 'private' && Date.now() - lastDirectConvsLoadAtRef.current >= 8000;
+    if (!isFirstForUser && !isPrivateTabFocus) return;
+    initialDirectConvsUserIdRef.current = user.id;
+    lastDirectConvsLoadAtRef.current = Date.now();
     void loadDirectConversations();
-  }, [loadDirectConversations, sidebarTab === 'private']);
+  }, [loadDirectConversations, sidebarTab, user?.id, user?.isGuest]);
 
   // Contextual Menus & Modals
   const [userActionMenu, setUserActionMenu] = useState<{
@@ -1335,6 +1343,9 @@ export const PublicChatPage: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const lastTypingSentAtRef = useRef<number>(0);
+  const typingActiveRef = useRef<boolean>(false);
+  const lastSyncedPresenceMetaRef = useRef<{ contextKey: string; snapshot: string } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
@@ -1717,6 +1728,16 @@ export const PublicChatPage: React.FC = () => {
     const isStealth = user.onlineVisibility === 'stealth_invisible';
     const nextAvatar = user.avatar || '👤';
     const nextNickname = user.nickname || 'You';
+    const contextKey = `${activeRoom.id}:${user.id}`;
+    const snapshot = `${nextNickname}|${nextAvatar}|${Boolean(user.isGuest)}|${user.gender || ''}|${user.onlineVisibility || ''}`;
+
+    const prevSync = lastSyncedPresenceMetaRef.current;
+    lastSyncedPresenceMetaRef.current = { contextKey, snapshot };
+
+    // On initial mount/room join Effect 3 already issues the initial heartbeat & trackPresence
+    if (!prevSync || prevSync.contextKey !== contextKey || prevSync.snapshot === snapshot) {
+      return;
+    }
 
     setOnlineMembers((prev) =>
       prev.map((m) =>
@@ -1766,7 +1787,22 @@ export const PublicChatPage: React.FC = () => {
     user.onlineVisibility,
   ]);
 
-  // Handle typing input with mention autocomplete detection
+  // Clear typing timer and reset typing indicator when room changes or component unmounts
+  useEffect(() => {
+    return () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      if (typingActiveRef.current && user?.id) {
+        typingActiveRef.current = false;
+        lastTypingSentAtRef.current = 0;
+        void messagingService.sendTyping(activeRoom.id, user.id, user.nickname, false);
+      }
+    };
+  }, [activeRoom.id, user?.id, user?.nickname]);
+
+  // Handle typing input with mention autocomplete detection and throttled typing indicators
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
     setInputText(val);
@@ -1784,10 +1820,30 @@ export const PublicChatPage: React.FC = () => {
     }
 
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-    messagingService.sendTyping(activeRoom.id, user.id, user.nickname, true);
+
+    if (!val.trim()) {
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        lastTypingSentAtRef.current = 0;
+        void messagingService.sendTyping(activeRoom.id, user.id, user.nickname, false);
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (!typingActiveRef.current || now - lastTypingSentAtRef.current >= 2000) {
+      typingActiveRef.current = true;
+      lastTypingSentAtRef.current = now;
+      void messagingService.sendTyping(activeRoom.id, user.id, user.nickname, true);
+    }
 
     typingTimeoutRef.current = setTimeout(() => {
-      messagingService.sendTyping(activeRoom.id, user.id, user.nickname, false);
+      typingTimeoutRef.current = null;
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        lastTypingSentAtRef.current = 0;
+        void messagingService.sendTyping(activeRoom.id, user.id, user.nickname, false);
+      }
     }, 2500);
   };
 
@@ -1865,6 +1921,15 @@ export const PublicChatPage: React.FC = () => {
     setMessages((prev) => [...prev, optimisticMsg]);
     setInputText('');
     setMentionQuery(null);
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (typingActiveRef.current) {
+      typingActiveRef.current = false;
+      lastTypingSentAtRef.current = 0;
+      void messagingService.sendTyping(activeRoom.id, user.id, user.nickname, false);
+    }
     markSent();
     setShowEmojiPicker(false);
     setShowGifPicker(false);

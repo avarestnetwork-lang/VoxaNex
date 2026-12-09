@@ -158,20 +158,71 @@ export interface CustomSSEOptions {
   onAuthError?: (status: number, message: string) => void;
 }
 
+const SSE_INITIAL_DELAY_MS = 1000;
+const SSE_MAX_DELAY_MS = 30000;
+const SSE_STABLE_OPEN_THRESHOLD_MS = 10000;
+
+function computeSseRetryDelay(currentDelay: number): number {
+  const jitter = currentDelay <= SSE_INITIAL_DELAY_MS
+    ? Math.floor(Math.random() * 250)
+    : Math.floor(Math.random() * Math.min(2000, currentDelay * 0.2));
+  return currentDelay + jitter;
+}
+
 export function connectCustomSSE(options: CustomSSEOptions): () => void {
   const { url, headers = {}, onOpen, onEvent, onError, onAuthError } = options;
   let isCancelled = false;
   let controller: AbortController | null = null;
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let reconnectTimeout: any = null;
-  let retryDelay = 1000;
+  let retryDelay = SSE_INITIAL_DELAY_MS;
+  let waitingForVisibility = false;
+
+  const scheduleReconnect = () => {
+    if (isCancelled) return;
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+
+    if (typeof document !== 'undefined' && document.hidden) {
+      waitingForVisibility = true;
+      return;
+    }
+
+    const waitMs = computeSseRetryDelay(retryDelay);
+    reconnectTimeout = setTimeout(() => {
+      reconnectTimeout = null;
+      retryDelay = Math.min(Math.round(retryDelay * 1.5), SSE_MAX_DELAY_MS);
+      startConnection();
+    }, waitMs);
+  };
+
+  const handleVisibilityChange = () => {
+    if (isCancelled || typeof document === 'undefined' || document.hidden) return;
+    if (waitingForVisibility) {
+      waitingForVisibility = false;
+      retryDelay = SSE_INITIAL_DELAY_MS;
+      startConnection();
+    }
+  };
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
 
   const startConnection = async () => {
     if (isCancelled) return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      waitingForVisibility = true;
+      return;
+    }
     controller = new AbortController();
+    let openedAt = 0;
 
     try {
       const resolvedHeaders = typeof headers === 'function' ? await headers() : headers;
+      if (isCancelled) return;
       const response = await fetch(url, {
         headers: {
           'Accept': 'text/event-stream',
@@ -183,22 +234,17 @@ export function connectCustomSSE(options: CustomSSEOptions): () => void {
       if (response.status === 401 || response.status === 403) {
         const errorText = await response.text().catch(() => '');
         onAuthError?.(response.status, errorText);
-        return; 
+        return;
       }
 
       if (!response.ok) {
         onError?.(new Error(`HTTP ${response.status}`));
-        if (!isCancelled) {
-          reconnectTimeout = setTimeout(() => {
-            retryDelay = Math.min(retryDelay * 1.5, 10000);
-            startConnection();
-          }, retryDelay);
-        }
+        scheduleReconnect();
         return;
       }
 
+      openedAt = Date.now();
       onOpen?.();
-      retryDelay = 1000;
 
       activeReader = response.body?.getReader();
       if (!activeReader) {
@@ -212,6 +258,10 @@ export function connectCustomSSE(options: CustomSSEOptions): () => void {
       while (!isCancelled) {
         const { done, value } = await activeReader.read();
         if (done) break;
+
+        if (openedAt > 0 && Date.now() - openedAt >= SSE_STABLE_OPEN_THRESHOLD_MS) {
+          retryDelay = SSE_INITIAL_DELAY_MS;
+        }
 
         buffer += decoder.decode(value, { stream: true });
 
@@ -242,30 +292,50 @@ export function connectCustomSSE(options: CustomSSEOptions): () => void {
           }
         }
       }
+
+      if (openedAt > 0 && Date.now() - openedAt >= SSE_STABLE_OPEN_THRESHOLD_MS) {
+        retryDelay = SSE_INITIAL_DELAY_MS;
+      }
     } catch (err: any) {
-      if (err.name === 'AbortError' || isCancelled) return;
+      if (err?.name === 'AbortError' || isCancelled) return;
       onError?.(err);
     } finally {
-      if (activeReader) await activeReader.cancel().catch(() => {});
+      if (activeReader) {
+        await activeReader.cancel().catch(() => {});
+        activeReader = undefined;
+      }
     }
 
-    if (!isCancelled) {
-      reconnectTimeout = setTimeout(() => {
-        retryDelay = Math.min(retryDelay * 1.5, 10000);
-        startConnection();
-      }, retryDelay);
-    }
+    scheduleReconnect();
   };
 
   startConnection();
 
   return () => {
     isCancelled = true;
-    if (reconnectTimeout) clearTimeout(reconnectTimeout);
+    waitingForVisibility = false;
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
     if (controller) controller.abort();
     activeReader?.cancel().catch(() => {});
   };
 }
+
+const inFlightConversationListRequests = new Map<
+  string,
+  Promise<{
+    success: boolean;
+    conversationIds: string[];
+    conversations: DirectConversation[];
+    error?: string;
+    status?: number;
+  }>
+>();
 
 export const messagingService = {
   /**
@@ -275,7 +345,8 @@ export const messagingService = {
   async fetchRoomHistory(
     roomId: string,
     limit = 50,
-    before?: string
+    before?: string,
+    signal?: AbortSignal
   ): Promise<{ success: boolean; messages: ChatMessage[]; error?: string }> {
     let workerError: string | undefined;
     let workerConfirmedEmpty = false;
@@ -293,7 +364,7 @@ export const messagingService = {
         headers['Authorization'] = `Bearer ${token}`;
       }
 
-      const res = await fetch(url.toString(), { headers });
+      const res = await fetch(url.toString(), { headers, ...(signal ? { signal } : {}) });
 
       // Never bypass adult-room or session authorization rejections via direct DB fallback
       if (res.status === 401 || res.status === 403) {
@@ -352,7 +423,10 @@ export const messagingService = {
         messages: [],
         error: workerError || 'Failed to load room message history',
       };
-    } catch {
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        return { success: false, messages: [], error: 'Aborted' };
+      }
       if (isSupabaseConfigured()) {
         const dbRes = await databaseService.getRoomMessagesDetailed(roomId, limit, before);
         if (dbRes.success) {
@@ -448,7 +522,11 @@ export const messagingService = {
     }
   ): () => void {
     let isClosed = false;
-    let syncInterval: NodeJS.Timeout | null = null;
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    let syncInFlight = false;
+    let syncAbortController: AbortController | null = null;
+    let sseConnected = false;
+    let lastSyncAt = Date.now();
     let broadcastChannel: BroadcastChannel | null = null;
 
     // Deduplication registry for incoming messages to prevent duplicate callbacks
@@ -463,6 +541,61 @@ export const messagingService = {
       }
       callbacks.onMessage(msg);
     };
+
+    const getSyncDelayMs = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      if (hidden) return 45000;
+      if (sseConnected) return 20000;
+      return 5000;
+    };
+
+    const scheduleNextSync = (delayMs = getSyncDelayMs()) => {
+      if (isClosed) return;
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void runBackgroundSync();
+      }, delayMs);
+    };
+
+    const runBackgroundSync = async () => {
+      if (isClosed || syncInFlight) return;
+      syncInFlight = true;
+      lastSyncAt = Date.now();
+      if (syncAbortController) {
+        syncAbortController.abort();
+      }
+      syncAbortController = new AbortController();
+      const signal = syncAbortController.signal;
+
+      try {
+        const historyRes = await messagingService.fetchRoomHistory(roomId, 15, undefined, signal);
+        if (!isClosed && historyRes.success && historyRes.messages.length > 0) {
+          for (const m of historyRes.messages) {
+            if (!processedIds.has(m.id)) {
+              emitUniqueMessage(m);
+            }
+          }
+        }
+      } catch {
+        // quiet background sync
+      } finally {
+        syncInFlight = false;
+        if (!isClosed) {
+          scheduleNextSync();
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (isClosed || typeof document === 'undefined' || document.hidden) return;
+      if (Date.now() - lastSyncAt >= 5000) {
+        scheduleNextSync(100);
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     // 1. Subscribe to Supabase Realtime (WebSocket Broadcast + Postgres Changes)
     let unsubSupabase = () => {};
@@ -502,10 +635,18 @@ export const messagingService = {
         return headers;
       },
       onOpen: () => {
+        sseConnected = true;
+        if (!syncInFlight) {
+          scheduleNextSync(getSyncDelayMs());
+        }
         callbacks.onStatusChange?.('connected');
       },
       onEvent: (eventName: string, dataStr: string) => {
         if (eventName === 'connected') {
+          sseConnected = true;
+          if (!syncInFlight) {
+            scheduleNextSync(getSyncDelayMs());
+          }
           callbacks.onStatusChange?.('connected');
         } else if (eventName === 'new_message' || eventName === 'message') {
           try {
@@ -531,11 +672,13 @@ export const messagingService = {
         }
       },
       onError: () => {
+        sseConnected = false;
         if (!isClosed) {
           callbacks.onStatusChange?.('reconnecting');
         }
       },
       onAuthError: (status, message) => {
+        sseConnected = false;
         console.warn(`[VX-Room] SSE authorization error ${status}:`, message);
         if (!isClosed) {
           callbacks.onStatusChange?.('disconnected');
@@ -543,26 +686,22 @@ export const messagingService = {
       },
     });
 
-    // 4. Background auto-sync interval (every 3.5s) to guarantee zero-refresh delivery across Cloudflare edge isolates
-    syncInterval = setInterval(async () => {
-      if (isClosed) return;
-      try {
-        const historyRes = await messagingService.fetchRoomHistory(roomId, 15);
-        if (historyRes.success && historyRes.messages.length > 0) {
-          for (const m of historyRes.messages) {
-            if (!processedIds.has(m.id)) {
-              emitUniqueMessage(m);
-            }
-          }
-        }
-      } catch {
-        // quiet background sync
-      }
-    }, 3500);
+    // 4. Adaptive background recovery sync (20s when SSE connected, 5s degraded, 45s background)
+    scheduleNextSync(sseConnected ? 20000 : 6000);
 
     return () => {
       isClosed = true;
-      if (syncInterval) clearInterval(syncInterval);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+      if (syncAbortController) {
+        syncAbortController.abort();
+        syncAbortController = null;
+      }
       if (broadcastChannel) {
         try {
           broadcastChannel.close();
@@ -692,7 +831,8 @@ export const messagingService = {
   async fetchConversationMessages(
     convId: string,
     userId: string,
-    options?: AuthTokenOptions | boolean
+    options?: AuthTokenOptions | boolean,
+    signal?: AbortSignal
   ): Promise<{ success: boolean; messages: ChatMessage[]; error?: string; status?: number }> {
     const opts = typeof options === 'boolean' ? { isGuest: options, userId } : { userId, ...options };
     const isGuestCaller = opts.isGuest === true || (typeof userId === 'string' && userId.startsWith('guest_'));
@@ -705,7 +845,7 @@ export const messagingService = {
       const url = `${API_BASE}/api/chat/conversations/${convId}/messages?userId=${encodeURIComponent(userId)}`;
       const headers: Record<string, string> = { 'Authorization': `Bearer ${token}` };
 
-      const res = await fetch(url, { headers });
+      const res = await fetch(url, { headers, ...(signal ? { signal } : {}) });
 
       let data: any = {};
       try {
@@ -735,6 +875,9 @@ export const messagingService = {
 
       return { success: false, messages: [], error: errorMsg, status: res.status };
     } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        return { success: false, messages: [], error: 'Aborted' };
+      }
       if (!isGuestCaller && isSupabaseConfigured()) {
         const dbRes = await databaseService.getConversationMessagesDetailed(convId, userId);
         if (dbRes.success) {
@@ -850,85 +993,108 @@ export const messagingService = {
   }> {
     const opts = typeof options === 'boolean' ? { isGuest: options, userId } : { userId, ...options };
     const isGuestCaller = opts.isGuest === true || (typeof userId === 'string' && userId.startsWith('guest_'));
+    const inflightKey = `${userId}:${isGuestCaller ? 'guest' : 'member'}`;
 
-    try {
-      const authToken = await getAuthToken(opts);
-      if (!authToken) {
-        return {
-          success: false,
-          conversationIds: [],
-          conversations: [],
-          error: 'Unauthorized: Authentication token required.',
-          status: 401,
-        };
-      }
+    const existingPromise = inFlightConversationListRequests.get(inflightKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
 
-      const url = `${API_BASE}/api/chat/conversations/list?userId=${encodeURIComponent(userId)}`;
-      const headers: Record<string, string> = { Authorization: `Bearer ${authToken}` };
-      const res = await fetch(url, { headers });
-      const data = (await res.json().catch(() => ({}))) as {
-        success?: boolean;
-        conversations?: string[];
-        conversationDetails?: Array<{
-          id: string;
-          partnerId?: string;
-          partnerNickname?: string;
-          partnerAvatar?: string;
-          partnerIsGuest?: boolean;
-          partnerGender?: string;
-          lastMessage?: string;
-          lastMessageTimestamp?: string;
-          unreadCount?: number;
-        }>;
-        error?: string;
-      };
-
-      if (res.ok && data.success) {
-        const ids = Array.isArray(data.conversations) ? data.conversations : [];
-        let conversations: DirectConversation[];
-
-        if (Array.isArray(data.conversationDetails)) {
-          conversations = data.conversationDetails.map((d) => ({
-            id: d.id,
-            partnerId: d.partnerId || '',
-            partnerNickname:
-              d.partnerNickname || (d.partnerId ? `User ${d.partnerId.slice(0, 6)}` : 'Direct Chat'),
-            partnerAvatar: d.partnerAvatar || '👤',
-            partnerOnlineStatus: 'idle',
-            lastMessage: d.lastMessage || '',
-            lastMessageTimestamp: d.lastMessageTimestamp || '',
-            unreadCount: d.unreadCount || 0,
-            partnerIsGuest: d.partnerIsGuest,
-            partnerGender: d.partnerGender,
-          }));
-        } else {
-          conversations = ids.map((cId) => {
-            let partnerId = '';
-            if (cId.startsWith('conv_')) {
-              const parts = cId.slice('conv_'.length).split('_');
-              partnerId = parts.find((p) => p !== userId) || '';
-            }
-            return {
-              id: cId,
-              partnerId,
-              partnerNickname: partnerId ? `User ${partnerId.slice(0, 6)}` : 'Direct Chat',
-              partnerAvatar: '👤',
-              partnerOnlineStatus: 'idle',
-              lastMessage: '',
-              lastMessageTimestamp: '',
-              unreadCount: 0,
-            };
-          });
+    const requestPromise = (async () => {
+      try {
+        const authToken = await getAuthToken(opts);
+        if (!authToken) {
+          return {
+            success: false,
+            conversationIds: [],
+            conversations: [],
+            error: 'Unauthorized: Authentication token required.',
+            status: 401,
+          };
         }
 
-        return {
-          success: true,
-          conversationIds: ids,
-          conversations,
+        const url = `${API_BASE}/api/chat/conversations/list?userId=${encodeURIComponent(userId)}`;
+        const headers: Record<string, string> = { Authorization: `Bearer ${authToken}` };
+        const res = await fetch(url, { headers });
+        const data = (await res.json().catch(() => ({}))) as {
+          success?: boolean;
+          conversations?: string[];
+          conversationDetails?: Array<{
+            id: string;
+            partnerId?: string;
+            partnerNickname?: string;
+            partnerAvatar?: string;
+            partnerIsGuest?: boolean;
+            partnerGender?: string;
+            lastMessage?: string;
+            lastMessageTimestamp?: string;
+            unreadCount?: number;
+          }>;
+          error?: string;
         };
-      }
 
-      if (res.status >= 400 && res.status < 500) {
+        if (res.ok && data.success) {
+          const ids = Array.isArray(data.conversations) ? data.conversations : [];
+          let conversations: DirectConversation[];
+
+          if (Array.isArray(data.conversationDetails)) {
+            conversations = data.conversationDetails.map((d) => ({
+              id: d.id,
+              partnerId: d.partnerId || '',
+              partnerNickname:
+                d.partnerNickname || (d.partnerId ? `User ${d.partnerId.slice(0, 6)}` : 'Direct Chat'),
+              partnerAvatar: d.partnerAvatar || '👤',
+              partnerOnlineStatus: 'idle',
+              lastMessage: d.lastMessage || '',
+              lastMessageTimestamp: d.lastMessageTimestamp || '',
+              unreadCount: d.unreadCount || 0,
+              partnerIsGuest: d.partnerIsGuest,
+              partnerGender: d.partnerGender,
+            }));
+          } else {
+            conversations = ids.map((cId) => {
+              let partnerId = '';
+              if (cId.startsWith('conv_')) {
+                const parts = cId.slice('conv_'.length).split('_');
+                partnerId = parts.find((p) => p !== userId) || '';
+              }
+              return {
+                id: cId,
+                partnerId,
+                partnerNickname: partnerId ? `User ${partnerId.slice(0, 6)}` : 'Direct Chat',
+                partnerAvatar: '👤',
+                partnerOnlineStatus: 'idle',
+                lastMessage: '',
+                lastMessageTimestamp: '',
+                unreadCount: 0,
+              };
+            });
+          }
+
+          return {
+            success: true,
+            conversationIds: ids,
+            conversations,
+          };
+        }
+
+        if (res.status >= 400 && res.status < 500) {
+          return {
+            success: false,
+            conversationIds: [],
+            conversations: [],
+            error: data.error || `Failed to load conversations (HTTP ${res.status})`,
+            status: res.status,
+          };
+        }
+
+        if (!isGuestCaller && isSupabaseConfigured()) {
+          const dbRes = await databaseService.getUserConversationsDetailed(userId);
+          if (dbRes.success) {
+            return dbRes;
+          }
+        }
+
         return {
           success: false,
           conversationIds: [],
@@ -936,36 +1102,26 @@ export const messagingService = {
           error: data.error || `Failed to load conversations (HTTP ${res.status})`,
           status: res.status,
         };
-      }
-
-      if (!isGuestCaller && isSupabaseConfigured()) {
-        const dbRes = await databaseService.getUserConversationsDetailed(userId);
-        if (dbRes.success) {
-          return dbRes;
+      } catch (err: any) {
+        if (!isGuestCaller && isSupabaseConfigured()) {
+          const dbRes = await databaseService.getUserConversationsDetailed(userId);
+          if (dbRes.success) {
+            return dbRes;
+          }
         }
+        return {
+          success: false,
+          conversationIds: [],
+          conversations: [],
+          error: err?.message || 'Failed to load conversations',
+        };
+      } finally {
+        inFlightConversationListRequests.delete(inflightKey);
       }
+    })();
 
-      return {
-        success: false,
-        conversationIds: [],
-        conversations: [],
-        error: data.error || `Failed to load conversations (HTTP ${res.status})`,
-        status: res.status,
-      };
-    } catch (err: any) {
-      if (!isGuestCaller && isSupabaseConfigured()) {
-        const dbRes = await databaseService.getUserConversationsDetailed(userId);
-        if (dbRes.success) {
-          return dbRes;
-        }
-      }
-      return {
-        success: false,
-        conversationIds: [],
-        conversations: [],
-        error: err?.message || 'Failed to load conversations',
-      };
-    }
+    inFlightConversationListRequests.set(inflightKey, requestPromise);
+    return requestPromise;
   },
 
   async fetchUserConversations(userId: string, options?: AuthTokenOptions | boolean): Promise<string[]> {
@@ -1038,7 +1194,11 @@ export const messagingService = {
     let isClosed = false;
     let unsubscribeSSE = () => {};
     let unsubSupabase = () => {};
-    let syncInterval: NodeJS.Timeout | null = null;
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    let syncInFlight = false;
+    let syncAbortController: AbortController | null = null;
+    let sseConnected = false;
+    let lastSyncAt = Date.now();
     let broadcastChannel: BroadcastChannel | null = null;
     const seenDmIds = new Set<string>();
 
@@ -1052,6 +1212,61 @@ export const messagingService = {
       }
       callbacks.onMessage(msg);
     };
+
+    const getSyncDelayMs = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      if (hidden) return 45000;
+      if (sseConnected) return 20000;
+      return 6000;
+    };
+
+    const scheduleNextSync = (delayMs = getSyncDelayMs()) => {
+      if (isClosed) return;
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void runBackgroundSync();
+      }, delayMs);
+    };
+
+    const runBackgroundSync = async () => {
+      if (isClosed || syncInFlight) return;
+      syncInFlight = true;
+      lastSyncAt = Date.now();
+      if (syncAbortController) {
+        syncAbortController.abort();
+      }
+      syncAbortController = new AbortController();
+      const signal = syncAbortController.signal;
+
+      try {
+        const res = await messagingService.fetchConversationMessages(convId, userId, options, signal);
+        if (!isClosed && res.success && res.messages.length > 0) {
+          for (const m of res.messages) {
+            if (!seenDmIds.has(m.id)) {
+              emitUniqueDm(m);
+            }
+          }
+        }
+      } catch {
+        // ignore
+      } finally {
+        syncInFlight = false;
+        if (!isClosed) {
+          scheduleNextSync();
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (isClosed || typeof document === 'undefined' || document.hidden) return;
+      if (Date.now() - lastSyncAt >= 6000) {
+        scheduleNextSync(100);
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     // 1. Cross-tab BroadcastChannel (local browser tabs)
     try {
@@ -1084,8 +1299,19 @@ export const messagingService = {
       const cleanup = connectCustomSSE({
         url: `${API_BASE}/api/chat/conversations/${convId}/events`,
         headers,
+        onOpen: () => {
+          sseConnected = true;
+          if (!syncInFlight) {
+            scheduleNextSync(getSyncDelayMs());
+          }
+        },
         onEvent: (eventName, dataStr) => {
-          if (eventName === 'new_dm' || eventName === 'message') {
+          if (eventName === 'connected') {
+            sseConnected = true;
+            if (!syncInFlight) {
+              scheduleNextSync(getSyncDelayMs());
+            }
+          } else if (eventName === 'new_dm' || eventName === 'message') {
             try {
               const msg = JSON.parse(dataStr);
               emitUniqueDm(msg);
@@ -1108,7 +1334,11 @@ export const messagingService = {
             }
           }
         },
+        onError: () => {
+          sseConnected = false;
+        },
         onAuthError: (status, message) => {
+          sseConnected = false;
           console.warn(`[VX-DM] SSE authorization error ${status}:`, message);
         },
       });
@@ -1133,29 +1363,25 @@ export const messagingService = {
         });
       }
 
-      // 3. Fallback auto-sync every 4s
+      // 3. Adaptive fallback recovery sync (20s when SSE connected, 6s degraded, 45s background)
       if (!isClosed) {
-        syncInterval = setInterval(async () => {
-          if (isClosed) return;
-          try {
-            const res = await messagingService.fetchConversationMessages(convId, userId, options);
-            if (res.success && res.messages.length > 0) {
-              for (const m of res.messages) {
-                if (!seenDmIds.has(m.id)) {
-                  emitUniqueDm(m);
-                }
-              }
-            }
-          } catch {
-            // ignore
-          }
-        }, 4000);
+        scheduleNextSync(sseConnected ? 20000 : 8000);
       }
     })();
 
     return () => {
       isClosed = true;
-      if (syncInterval) clearInterval(syncInterval);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+      if (syncAbortController) {
+        syncAbortController.abort();
+        syncAbortController = null;
+      }
       unsubscribeSSE();
       unsubSupabase();
       if (broadcastChannel) {

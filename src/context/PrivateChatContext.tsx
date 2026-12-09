@@ -161,7 +161,13 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const knownConversationIdsRef = useRef<Set<string>>(new Set());
   const closedConversationIdsRef = useRef<Set<string>>(new Set());
+  const openWindowsRef = useRef<FloatingChatWindow[]>([]);
+  const lastConvSnapshotRef = useRef<Map<string, string>>(new Map());
   const partnerByConvIdRef = useRef<Map<string, { id: string; nickname: string; avatar: string; gender?: string; isGuest?: boolean }>>(new Map());
+
+  useEffect(() => {
+    openWindowsRef.current = openWindows;
+  }, [openWindows]);
 
   // Play subtle notification sound
   const playBeep = () => {
@@ -222,6 +228,10 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
             const convById = new Map<string, typeof convRes.conversations[number]>();
             convRes.conversations.forEach((c) => {
               convById.set(c.id, c);
+              lastConvSnapshotRef.current.set(
+                c.id,
+                `${c.lastMessageTimestamp || ''}|${c.unreadCount || 0}|${c.lastMessage || ''}`
+              );
               if (c.partnerId) {
                 convByPartnerId.set(c.partnerId, c);
                 partnerByConvIdRef.current.set(c.id, {
@@ -257,20 +267,23 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
         // ignore
       }
 
-      // Seed seenMessageIdsRef with existing history so reload does not treat old messages as brand-new incoming messages
+      // Seed seenMessageIdsRef for active/recent conversations so reload does not treat old messages as brand-new
       const userOpts = { isGuest: user.isGuest, userId: user.id };
-      for (const convId of knownConversationIdsRef.current) {
-        try {
-          const res = await messagingService.fetchConversationMessages(convId, user.id, userOpts);
-          if (res.success && res.messages) {
-            res.messages.forEach((m) => {
-              if (m.id) seenMessageIdsRef.current.add(m.id);
-            });
+      const seedIds = Array.from(knownConversationIdsRef.current).slice(0, 8);
+      await Promise.all(
+        seedIds.map(async (convId) => {
+          try {
+            const res = await messagingService.fetchConversationMessages(convId, user.id, userOpts);
+            if (res.success && res.messages) {
+              res.messages.forEach((m) => {
+                if (m.id) seenMessageIdsRef.current.add(m.id);
+              });
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-      }
+        })
+      );
     }
     initConvs();
   }, [user.id, user.isGuest]);
@@ -663,50 +676,154 @@ export const PrivateChatProvider: React.FC<{ children: React.ReactNode }> = ({ c
   }, [user.id, user.isGuest, handleIncomingMessage]);
 
 
-  // Fix 3: Polling Sync
+  // Fix 3: Bounded, visibility-aware delta recovery sync (replaces blind 3s multi-conversation polling)
   useEffect(() => {
     if (!user.id) return;
-    const syncInterval = setInterval(async () => {
-      const allConvs = new Set<string>(knownConversationIdsRef.current);
-      openWindows.forEach((w) => allConvs.add(w.conversationId));
+    let isCancelled = false;
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    let syncInFlight = false;
+    let syncAbortController: AbortController | null = null;
+    let lastSyncAt = Date.now();
 
-      const userOpts = { isGuest: user.isGuest, userId: user.id };
-      for (const convId of allConvs) {
-        try {
-          const res = await messagingService.fetchConversationMessages(convId, user.id, userOpts);
-          if (res.success && res.messages.length > 0) {
-            for (const m of res.messages) {
-              if (!seenMessageIdsRef.current.has(m.id)) {
-                seenMessageIdsRef.current.add(m.id);
-                if (m.senderId !== user.id && !closedConversationIdsRef.current.has(convId)) {
-                  const existingWin = openWindows.find((w) => w.conversationId === convId);
-                  const cachedPartner = partnerByConvIdRef.current.get(convId);
-                  let partnerId = existingWin?.partnerId || cachedPartner?.id || '';
-                  if (!partnerId && convId.startsWith('conv_')) {
-                    const parts = convId.slice('conv_'.length).split('_');
-                    partnerId = parts.find((p) => p && p !== user.id) || '';
-                  }
-                  if (!partnerId) {
-                    partnerId = m.senderId;
-                  }
-                  handleIncomingMessage(m, convId, {
-                    id: partnerId,
-                    nickname: existingWin?.partnerNickname || cachedPartner?.nickname || m.senderNickname || 'User',
-                    avatar: existingWin?.partnerAvatar || cachedPartner?.avatar || m.senderAvatar || '👤',
-                    gender: existingWin?.partnerGender || cachedPartner?.gender,
-                  });
-                }
+    const getNextDelayMs = () => {
+      if (typeof document !== 'undefined' && document.hidden) return 60000;
+      return 20000;
+    };
+
+    const scheduleSync = (delayMs = getNextDelayMs()) => {
+      if (isCancelled) return;
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void runDeltaSync();
+      }, delayMs);
+    };
+
+    const runDeltaSync = async () => {
+      if (isCancelled || syncInFlight) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleSync(60000);
+        return;
+      }
+
+      syncInFlight = true;
+      lastSyncAt = Date.now();
+      if (syncAbortController) {
+        syncAbortController.abort();
+      }
+      syncAbortController = new AbortController();
+      const signal = syncAbortController.signal;
+
+      try {
+        const userOpts = { isGuest: user.isGuest, userId: user.id };
+        const convListRes = await messagingService.fetchUserConversationsDetailed(user.id, userOpts);
+        if (isCancelled) return;
+
+        const targetConvIds = new Set<string>();
+        if (convListRes.success) {
+          for (const c of convListRes.conversations) {
+            knownConversationIdsRef.current.add(c.id);
+            if (c.partnerId) {
+              partnerByConvIdRef.current.set(c.id, {
+                id: c.partnerId,
+                nickname: c.partnerNickname,
+                avatar: c.partnerAvatar,
+                gender: c.partnerGender,
+                isGuest: c.partnerIsGuest,
+              });
+            }
+            const nextSnap = `${c.lastMessageTimestamp || ''}|${c.unreadCount || 0}|${c.lastMessage || ''}`;
+            const prevSnap = lastConvSnapshotRef.current.get(c.id);
+            if (prevSnap === undefined || prevSnap !== nextSnap) {
+              lastConvSnapshotRef.current.set(c.id, nextSnap);
+              if (!closedConversationIdsRef.current.has(c.id)) {
+                targetConvIds.add(c.id);
               }
             }
           }
-        } catch {
-          // ignore
+          if (convListRes.conversations.length > 0) {
+            setConversations(convListRes.conversations);
+          }
+        }
+
+        // Also include currently open windows that are minimized (no active PrivateChatPane polling)
+        for (const w of openWindowsRef.current) {
+          if (w.isOpen && w.isMinimized) {
+            targetConvIds.add(w.conversationId);
+          }
+        }
+
+        const boundedIds = Array.from(targetConvIds).slice(0, 5);
+        for (const convId of boundedIds) {
+          if (isCancelled) break;
+          try {
+            const res = await messagingService.fetchConversationMessages(convId, user.id, userOpts, signal);
+            if (!isCancelled && res.success && res.messages.length > 0) {
+              for (const m of res.messages) {
+                if (!seenMessageIdsRef.current.has(m.id)) {
+                  seenMessageIdsRef.current.add(m.id);
+                  if (m.senderId !== user.id && !closedConversationIdsRef.current.has(convId)) {
+                    const existingWin = openWindowsRef.current.find((w) => w.conversationId === convId);
+                    const cachedPartner = partnerByConvIdRef.current.get(convId);
+                    let partnerId = existingWin?.partnerId || cachedPartner?.id || '';
+                    if (!partnerId && convId.startsWith('conv_')) {
+                      const parts = convId.slice('conv_'.length).split('_');
+                      partnerId = parts.find((p) => p && p !== user.id) || '';
+                    }
+                    if (!partnerId) {
+                      partnerId = m.senderId;
+                    }
+                    handleIncomingMessage(m, convId, {
+                      id: partnerId,
+                      nickname: existingWin?.partnerNickname || cachedPartner?.nickname || m.senderNickname || 'User',
+                      avatar: existingWin?.partnerAvatar || cachedPartner?.avatar || m.senderAvatar || '👤',
+                      gender: existingWin?.partnerGender || cachedPartner?.gender,
+                    });
+                  }
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore
+      } finally {
+        syncInFlight = false;
+        if (!isCancelled) {
+          scheduleSync();
         }
       }
-    }, 3000);
+    };
 
-    return () => clearInterval(syncInterval);
-  }, [user.id, user.isGuest, openWindows, handleIncomingMessage]);
+    const handleVisibilityChange = () => {
+      if (isCancelled || typeof document === 'undefined' || document.hidden) return;
+      if (Date.now() - lastSyncAt >= 10000) {
+        scheduleSync(150);
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    scheduleSync(20000);
+
+    return () => {
+      isCancelled = true;
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+      if (syncAbortController) {
+        syncAbortController.abort();
+        syncAbortController = null;
+      }
+    };
+  }, [user.id, user.isGuest, handleIncomingMessage]);
 
   const totalUnreadCount = openWindows.reduce((acc, w) => acc + w.unreadCount, 0);
 

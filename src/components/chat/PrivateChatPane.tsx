@@ -81,6 +81,8 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const lastTypingSentAtRef = useRef<number>(0);
+  const typingActiveRef = useRef<boolean>(false);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
 
@@ -239,6 +241,21 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
 
     return () => {
       cancel = true;
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      if (typingActiveRef.current && activeConversationId) {
+        typingActiveRef.current = false;
+        lastTypingSentAtRef.current = 0;
+        void messagingService.sendConversationTyping(
+          activeConversationId,
+          currentUser.id,
+          currentUser.nickname,
+          false,
+          { isGuest: currentUser.isGuest, userId: currentUser.id }
+        );
+      }
       if (unsubscribeFn) unsubscribeFn();
     };
   }, [conversationId, partner.id, currentUser.id, currentUser.isGuest, language]);
@@ -246,15 +263,52 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
   const isComposerDisabled = loading || Boolean(initError) || !activeConversationId;
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setInputText(e.target.value);
+    const val = e.target.value;
+    setInputText(val);
     if (isComposerDisabled || !activeConversationId) return;
 
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-    messagingService.sendConversationTyping(activeConversationId, currentUser.id, currentUser.nickname, true, { isGuest: currentUser.isGuest, userId: currentUser.id });
+
+    if (!val.trim()) {
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        lastTypingSentAtRef.current = 0;
+        void messagingService.sendConversationTyping(
+          activeConversationId,
+          currentUser.id,
+          currentUser.nickname,
+          false,
+          { isGuest: currentUser.isGuest, userId: currentUser.id }
+        );
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (!typingActiveRef.current || now - lastTypingSentAtRef.current >= 2000) {
+      typingActiveRef.current = true;
+      lastTypingSentAtRef.current = now;
+      void messagingService.sendConversationTyping(
+        activeConversationId,
+        currentUser.id,
+        currentUser.nickname,
+        true,
+        { isGuest: currentUser.isGuest, userId: currentUser.id }
+      );
+    }
 
     typingTimeoutRef.current = setTimeout(() => {
-      if (activeConversationId) {
-        messagingService.sendConversationTyping(activeConversationId, currentUser.id, currentUser.nickname, false, { isGuest: currentUser.isGuest, userId: currentUser.id });
+      typingTimeoutRef.current = null;
+      if (activeConversationId && typingActiveRef.current) {
+        typingActiveRef.current = false;
+        lastTypingSentAtRef.current = 0;
+        void messagingService.sendConversationTyping(
+          activeConversationId,
+          currentUser.id,
+          currentUser.nickname,
+          false,
+          { isGuest: currentUser.isGuest, userId: currentUser.id }
+        );
       }
     }, 2500);
   };
@@ -286,6 +340,21 @@ export const PrivateChatPane: React.FC<PrivateChatPaneProps> = ({
 
     setMessages((prev) => [...prev.filter((m) => !m.id.startsWith('welcome_')), optimisticMsg]);
     setInputText('');
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (typingActiveRef.current && activeConversationId) {
+      typingActiveRef.current = false;
+      lastTypingSentAtRef.current = 0;
+      void messagingService.sendConversationTyping(
+        activeConversationId,
+        currentUser.id,
+        currentUser.nickname,
+        false,
+        { isGuest: currentUser.isGuest, userId: currentUser.id }
+      );
+    }
     markSent();
     setShowEmojiPicker(false);
     setShowGifPicker(false);

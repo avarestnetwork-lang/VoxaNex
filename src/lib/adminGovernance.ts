@@ -16,6 +16,7 @@ export interface AdminGovernanceDbContext {
   getSettings: () => AdminPlatformSettings;
   setSettings: (next: AdminPlatformSettings) => void;
   onBroadcastEnded?: (roomId: string, broadcastId: string, reason: string) => void;
+  getEdgeTelemetrySnapshot?: () => Record<string, unknown>;
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -929,6 +930,8 @@ export async function handleWorkerAdminGovernanceRoute(
       ? 'operational'
       : 'degraded';
 
+    const edgeTelemetry = ctx.getEdgeTelemetrySnapshot ? ctx.getEdgeTelemetrySnapshot() : undefined;
+
     return adminJson({
       success: true,
       checkedAt,
@@ -955,6 +958,7 @@ export async function handleWorkerAdminGovernanceRoute(
         },
       },
       schemaChecks,
+      ...(edgeTelemetry ? { edgeTelemetry } : {}),
     });
   }
 
